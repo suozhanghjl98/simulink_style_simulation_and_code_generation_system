@@ -3,7 +3,7 @@
 **任务卡**：`docs/04-执行任务分解.md` 第 4 节 T24 / 第 6 节全局验收映射
 **依据**：`docs/02-初期设计与演进路线.md` 1.1 节 10 条验收口径、1.4.7 验收用例；`docs/03-简要方案.md` 3/4/6 节
 **独占写**：`tests/e2e/**`、`scripts/verify.ts`（未改其他路径）
-**最近运行**：2026-12-22（界面与运行时行为改造轮后复跑），`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `61 files / 726 passed / 0 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 34 passed / 0 skipped`；`pnpm -w run audit` C01–C10 10/10。
+**最近运行**：2026-12-22（界面与运行时行为改造轮后复跑），`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `61 files / 729 passed / 0 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 34 passed / 0 skipped`；`pnpm -w run audit` C01–C10 10/10。
 **显式验证入口**：`node scripts/verify.ts`（串联 `pnpm -w run typecheck|lint|test|test:e2e`，逐步 PASS/FAIL 汇总）；根 `package.json` 的 `verify` 脚本为等价串联，未修改。
 
 ---
@@ -68,11 +68,11 @@
 
 | 命令 | 结果 |
 |---|---|
-| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；61 文件 / 726 passed / 0 skipped / 0 failed） |
+| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；61 文件 / 729 passed / 0 skipped / 0 failed） |
 | `pnpm -w typecheck` | PASS |
 | `pnpm -w lint` | PASS |
 | `pnpm -w run audit` | PASS（C01–C10 共 10 条全绿；`SKIP [PENDING-T24]` 已因 e2e/verify.ts 落地消失） |
 | `pnpm -w test:e2e` | PASS（13 文件 / 34 passed / 0 skipped） |
 | `node scripts/verify.ts` | PASS（4 步逐步 PASS 汇总） |
 
-**备注（本轮浏览器验收证据，不新增验收 ID）**：真实 Chrome 158 headless + CDP 闭环覆盖停止时间（`stop-time` 初值 `0.3` → 设 `0.5` 后 `run ack.seq=1 停止于 t=0.5`、`GET /models/default/config` 回 `stop:0.5`、`GET /jobs/run` 作业 `status:"finished"` / `frameSeq:6`）、波形全量保留（`points:50`、`firstT:0.01`、`lastT:0.5`、`droppedPoints:0`、`appliedFrames:7`，切页再切回仍 50 点，再次运行重新累积）、端口外观（6 节点 `border-radius:0px`、四角 `onGrid:true`、12 个黑三角 handle 与 12 个端口名标签）与连线避让（7 边 / 15 段，`nonOrthogonal=0`、`overlaps=0`、`nodeCrossings=0`）。脚本 `/tmp/verify-new-features.mjs`、`/tmp/verify-ui.mjs` 不进仓库；拖块/连线编辑/参数面板/诊断定位仍无逐项验收记录。
+**备注（本轮浏览器验收证据，不新增验收 ID）**：真实 Chrome 158 headless + CDP 闭环覆盖停止时间（`stop-time` 初值 `0.3` → 设 `0.5` 后 `run ack.seq=1 停止于 t=0.5`、`GET /models/default/config` 回 `stop:0.5`、`GET /jobs/run` 作业 `status:"finished"` / `frameSeq:6`）、波形全量保留（`points:50`、`firstT:0.01`、`lastT:0.5`、`droppedPoints:0`、`appliedFrames:7`，切页再切回仍 50 点，再次运行重新累积）、端口外观（6 节点 `border-radius:0px`、四角 `onGrid:true`、12 个黑三角 handle 与 12 个端口名标签）与连线避让（7 边 / 15 段，`nonOrthogonal=0`、`overlaps=0`、`nodeCrossings=0`）。脚本 `/tmp/verify-new-features.mjs`、`/tmp/verify-ui.mjs` 不进仓库；拖块/连线编辑/参数面板/诊断定位仍无逐项验收记录。另：浏览器端背景格点与 20px flow 网格的对齐已由 Chrome 158 + CDP 实测覆盖（点阵随 viewport 变换、间距与相位同步跟随），属既有浏览器验收的补充证据，不新增验收 ID。

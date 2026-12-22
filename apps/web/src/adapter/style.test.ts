@@ -174,3 +174,84 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(source).toContain('flow.ports');
   });
 });
+
+/** 复刻 `Background` 的 pattern 几何：纯函数，用于断言相位与间距 */
+function backgroundPattern(
+  translate: readonly [number, number],
+  zoom: number,
+  gap: number = GRID_SIZE,
+  offset: number = -gap / 2,
+): { origin: [number, number]; size: [number, number]; transform: [number, number] } {
+  const scaledGap: [number, number] = [gap * zoom, gap * zoom];
+  const scaledOffset: [number, number] = [
+    offset * zoom + scaledGap[0] / 2,
+    offset * zoom + scaledGap[1] / 2,
+  ];
+  return {
+    origin: [translate[0] % scaledGap[0], translate[1] % scaledGap[1]],
+    size: scaledGap,
+    transform: [-scaledOffset[0], -scaledOffset[1]],
+  };
+}
+
+function congruent(a: number, b: number, modulus: number): boolean {
+  const residue = (((a - b) % modulus) + modulus) % modulus;
+  return residue < 1e-9 || Math.abs(residue - modulus) < 1e-9;
+}
+
+describe('背景点阵：由 viewport 变换驱动，与实际 flow 网格同相位', () => {
+  const css = readFileSync(HTML_PATH, 'utf8');
+  const source = readFileSync(XYFLOW_PATH, 'utf8');
+
+  it('结构：使用库的 Background/Dots，参数与 GRID_SIZE 同源', () => {
+    expect(source).toMatch(/createElement\(Background,\s*\{/);
+    expect(source).toContain('BackgroundVariant.Dots');
+    expect(source).toMatch(/gap:\s*GRID_SIZE\b/);
+    expect(source).toMatch(/offset:\s*-GRID_SIZE\s*\/\s*2\b/);
+    expect(source).toMatch(/size:\s*1\b/);
+    expect(source).toMatch(/snapGrid:\s*\[GRID_SIZE,\s*GRID_SIZE\]/);
+    expect(source).toMatch(/fitViewOptions: \{ padding: 0\.12, maxZoom: 1 \}/);
+  });
+
+  it('CSS：固定 CSS 点阵已移除，底色/边框/圆角/overflow 保留', () => {
+    expect(css).not.toMatch(/background-image:\s*radial-gradient/);
+    expect(css).not.toMatch(/background-size:\s*20px/);
+    const block = css.match(/\.editor-canvas\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(block).toContain('background: #fbfcff');
+    expect(block).toContain('border: 1px solid var(--line)');
+    expect(block).toContain('border-radius: 6px');
+    expect(block).toContain('overflow: hidden');
+  });
+
+  it('对齐公式：pattern 原点与 flow 网格点同余，且 offset*zoom 抵消半格', () => {
+    const offset = -GRID_SIZE / 2;
+    const zooms = [1, 0.788889, 0.5, 1.5];
+    const translates: Array<readonly [number, number]> = [
+      [0, 0],
+      [-31.5556, 182.667],
+      [47.3, -205.75],
+      [1000.25, -1000.25],
+    ];
+    for (const zoom of zooms) {
+      const scaledGap = GRID_SIZE * zoom;
+      expect(offset * zoom + scaledGap / 2).toBe(0);
+      for (const translate of translates) {
+        const pattern = backgroundPattern(translate, zoom);
+        // patternTransform = translate(-scaledOffset) 为 0，pattern 原点不再偏半格
+        expect(pattern.transform[0]).toBeCloseTo(0, 12);
+        expect(pattern.transform[1]).toBeCloseTo(0, 12);
+        expect(pattern.size).toEqual([scaledGap, scaledGap]);
+        for (const k of [-7, -3, -1, 0, 1, 2, 7]) {
+          // flow 网格点 k*GRID_SIZE 在屏幕上的坐标 = translate + k*GRID_SIZE*zoom
+          const gridX = translate[0] + k * GRID_SIZE * zoom;
+          const gridY = translate[1] + k * GRID_SIZE * zoom;
+          expect(congruent(pattern.origin[0], gridX, scaledGap)).toBe(true);
+          expect(congruent(pattern.origin[1], gridY, scaledGap)).toBe(true);
+        }
+      }
+      // 圆点圆心相对网格点仅偏 size*zoom/2，肉眼不可见；且间距随缩放变化
+      expect(1 * zoom / 2).toBeLessThan(1);
+      if (zoom !== 1) expect(scaledGap).not.toBe(GRID_SIZE);
+    }
+  });
+});

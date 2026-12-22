@@ -8,11 +8,15 @@
  *
  * 端口锚点通过 `Handle` 的 style 以节点内相对坐标给出，端口 id/name
  * 只来自 `BlockSpec.ports`（由 `CanvasNode.data.anchors` 传入）。
+ * 背景点阵用库的 `Background` 组件绘制：由 viewport 变换驱动，与实际
+ * `GRID_SIZE` flow 网格同源，缩放/平移时同步跟随（不再用固定 CSS 点阵）。
  * 冻结根 tsconfig 未开启 jsx，故用 createElement 而非 JSX。
  */
 import { createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  Background,
+  BackgroundVariant,
   BaseEdge,
   Handle,
   Position,
@@ -157,6 +161,20 @@ function OdeEdge(props: EdgeProps<FlowEdge>): ReactElement {
 const EDGE_TYPES: EdgeTypes = { 'ode-edge': OdeEdge };
 type FlowComponent = (props: ReactFlowProps<FlowNode, FlowEdge>) => ReactElement;
 const Flow = ReactFlow as unknown as FlowComponent;
+
+/**
+ * 与 snapGrid / gridAlignedRect 同用 `GRID_SIZE`（flow 单位）。
+ * `Background` 内部 `scaledOffset = offset*zoom + gap*zoom/2`，
+ * 取 offset = -GRID_SIZE/2 使 patternTransform 为 translate(0,0)，
+ * pattern 原点（transform[0..1] % gap*zoom）恰好落在 flow 网格点上。
+ */
+const GRID_BACKGROUND = createElement(Background, {
+  variant: BackgroundVariant.Dots,
+  gap: GRID_SIZE,
+  size: 1,
+  offset: -GRID_SIZE / 2,
+  color: '#dbe3f0',
+});
 
 /** CanvasModel → 受控 Node[]；不产生任何库内部状态 */
 export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): FlowNode[] {
@@ -333,7 +351,7 @@ export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBr
           snapGrid: [GRID_SIZE, GRID_SIZE],
           fitView: true,
           fitViewOptions: { padding: 0.12, maxZoom: 1 },
-        }),
+        }, GRID_BACKGROUND),
       );
     },
     destroy(): void {
