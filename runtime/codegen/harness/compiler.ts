@@ -73,28 +73,35 @@ export function skipReason(probed: readonly string[]): string {
     '改以「解释执行两侧 + 生成代码静态结构与语句序列比对」给出可复现证据。';
 }
 
-/** ModelIn 字段名（生成代码的 header 里 typedef struct ... ModelIn） */
-export function modelInFields(header: string): string[] {
-  const match = /typedef\s+struct\s*\{([\s\S]*?)\}\s*ModelIn\s*;/.exec(header);
-  if (!match) return [];
-  return [...match[1].matchAll(/\breal_t\s+(\w+)\s*;/g)]
+/**
+ * 单个 typedef struct 的字段体：[^}]* 禁止跨越右花括号。
+ * 用 [\s\S]*? 会从第一个 typedef 一直吃到目标结构体名，把前面结构体
+ * （ModelState / ModelIn）的字段误并入后续结构体，生成不存在成员名的 CLI 驱动器。
+ */
+function structBody(header: string, name: string): string {
+  return new RegExp(`typedef\\s+struct\\s*\\{([^}]*)\\}\\s*${name}\\s*;`).exec(header)?.[1] ?? '';
+}
+
+/** 结构体里的标量 real_t 字段名（排除数组与 _reserved 填充） */
+function scalarFields(body: string): string[] {
+  return [...body.matchAll(/\breal_t\s+(\w+)\s*;/g)]
     .map((m) => m[1])
     .filter((name) => !name.startsWith('_reserved'));
+}
+
+/** ModelIn 字段名（生成代码的 header 里 typedef struct ... ModelIn） */
+export function modelInFields(header: string): string[] {
+  return scalarFields(structBody(header, 'ModelIn'));
 }
 
 /** ModelOut 字段名 */
 export function modelOutFields(header: string): string[] {
-  const match = /typedef\s+struct\s*\{([\s\S]*?)\}\s*ModelOut\s*;/.exec(header);
-  if (!match) return [];
-  return [...match[1].matchAll(/\breal_t\s+(\w+)\s*;/g)]
-    .map((m) => m[1])
-    .filter((name) => !name.startsWith('_reserved'));
+  return scalarFields(structBody(header, 'ModelOut'));
 }
 
 /** ModelState 中 x_d / zoh 的数组长度 */
 export function modelStateSizes(header: string): { x_d: number; zoh: number } {
-  const state = /typedef\s+struct\s*\{([\s\S]*?)\}\s*ModelState\s*;/.exec(header);
-  const body = state?.[1] ?? '';
+  const body = structBody(header, 'ModelState');
   const size = (name: string): number => {
     const m = new RegExp(`\\breal_t\\s+${name}\\s*\\[(\\d+)\\]`).exec(body);
     return m ? Number(m[1]) : 0;
@@ -228,7 +235,8 @@ export function compileModelStep(
   if (!shared.ok) {
     return { status: 'error', compiler, probed, flags, workDir, reason: `共享库编译失败: ${shared.output}` };
   }
-  const exe = path.join(workDir, 'driver');
+  // Windows 的 CreateProcess 需要 .exe 后缀，否则 Node spawnSync 无法执行该 CLI 驱动器
+  const exe = path.join(workDir, process.platform === 'win32' ? 'driver.exe' : 'driver');
   const driver = run([...flags, '-o', exe, 'driver.c', `${modelName}.c`, '-lm']);
   return {
     status: driver.ok ? 'ok' : 'error',

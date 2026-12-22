@@ -57,6 +57,10 @@ describe('T15 编译器自动探测与 model_step 主机编译', () => {
     expect(source).toContain('STEPS');
     expect(source).toContain('in.ref');
     expect(source).toContain('in.sample');
+    expect(source).toContain('out.y');
+    expect(source).toContain('out.w');
+    expect(source).not.toContain('out.ref');
+    expect(source).not.toContain('out.sample');
     expect(source).not.toContain('malloc');
     // 合成驱动器输出可解析为逐位保真的轨迹
     const trace = parseDriverTrace(
@@ -132,6 +136,16 @@ describe('T15 四类用例：解释执行与生成代码输出/状态逐位一�
     expect(summary.allEquivalent).toBe(true);
     expect(summary.report).toHaveLength(4);
     for (const line of summary.report) expect(line).toContain('PASS');
+  });
+
+  it('有 C 编译器时四类用例必须由编译后的 model_step 实执行，不允许静默回退', () => {
+    if (!probeCCompiler()) return; // 无编译器时由 SKIP 分支与语句序列证据覆盖
+    for (const result of summary.results) {
+      expect(result.compiler.status, result.caseId).toBe('ok');
+      expect(result.generated.backend, result.caseId).toBe('compiled-driver');
+      expect(result.comparison.comparedValues, result.caseId).toBeGreaterThan(0);
+    }
+    expect(summary.compilerSkipped).toBe(false);
   });
 
   it('编译器缺失时明确回报 SKIP 原因，改以解释执行两侧给出可复现证据', () => {
@@ -216,6 +230,9 @@ describe('T15 生成代码静态结构与语句序列比对', () => {
     expect(modelInFields(generated.header)).toContain('ref');
     expect(modelInFields(generated.header)).toContain('sample');
     expect(modelOutFields(generated.header)).toContain('y');
+    // 精确字段集：结构体解析不得跨越右花括号，把 ModelIn 字段误并进 ModelOut
+    expect(modelInFields(generated.header)).toEqual(['ref', 'sample']);
+    expect(modelOutFields(generated.header)).toEqual(['y', 'w']);
     expect(model.slots).toBe(EQUIVALENCE_CASES[0].plan.slots);
     const lines = splitMaskedLines(generated.code);
     expect(lines.some((line) => line.maskBit !== null)).toBe(true);

@@ -3,7 +3,7 @@
 **任务卡**：`docs/04-执行任务分解.md` 第 4 节 T24 / 第 6 节全局验收映射
 **依据**：`docs/02-初期设计与演进路线.md` 1.1 节 10 条验收口径、1.4.7 验收用例；`docs/03-简要方案.md` 3/4/6 节
 **独占写**：`tests/e2e/**`、`scripts/verify.ts`（未改其他路径）
-**最近运行**：2026-12-22，`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `58 files / 685 passed / 2 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 33 passed / 1 skipped`。
+**最近运行**：2026-12-22，`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `58 files / 688 passed / 0 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 34 passed / 0 skipped`。
 **显式验证入口**：`node scripts/verify.ts`（串联 `pnpm -w run typecheck|lint|test|test:e2e`，逐步 PASS/FAIL 汇总）；根 `package.json` 的 `verify` 脚本为等价串联，未修改。
 
 ---
@@ -16,7 +16,7 @@
 | 2 | 混合 `1/s` + `ZOH` + `1/z` + `Compute` 闭环按固定步长推进，结果可重复、逐位一致 | `T24-A02`（+`T24-C03`） | `tests/e2e/hybrid-loop.test.ts` | PASS |
 | 3 | `Goto/From` 模型与等价直接连线模型产生完全相同的 `ComputePlan` | `T24-A03`（+`T24-C04`） | `tests/e2e/goto-from.test.ts` | PASS |
 | 4 | 不经状态元件的组合环在编译期报错并定位到块/端口；无隐式代数环求解 | `T24-A04`（+`T24-C08`、`T24-C09`） | `tests/e2e/loop-diagnostic.test.ts` | PASS |
-| 5 | 离散分区可生成 `model_step()` 并在主机编译运行，输出与解释执行逐位一致 | `T24-A05`（+`T24-C11`、`T24-C11-SKIP`、`T24-C11-HOST`） | `tests/e2e/codegen-equivalence.test.ts` | PASS（实编译分支 SKIP，见第 4 节） |
+| 5 | 离散分区可生成 `model_step()` 并在主机编译运行，输出与解释执行逐位一致 | `T24-A05`（+`T24-C11`、`T24-C11-SKIP`、`T24-C11-HOST`） | `tests/e2e/codegen-equivalence.test.ts` | PASS（实编译分支 PASS，走 `compiled-driver` 后端；见第 4 节） |
 | 6 | slot 复用后中间值槽位数小于连线数，生成代码无动态内存分配 | `T24-A06`（+`T24-C10`） | `tests/e2e/slot-reuse.test.ts` | PASS |
 | 7 | 多周期 gcd、整数倍校验、`default` 推断，非整数倍周期报 `E_RATE` | `T24-A07`（+`T24-C06`） | `tests/e2e/multirate.test.ts` | PASS |
 | 8 | 可静态展开流程无告警且执行时间上界确定；不可展开流程发 `W_DYNAMIC_FLOW` 但可编译/执行，两侧一致 | `T24-A08`（+`T24-C05`） | `tests/e2e/flow-control.test.ts` | PASS |
@@ -37,7 +37,7 @@
 | 组合环（不经过状态元件） | `T24-C08` | `loop-diagnostic.test.ts` | PASS |
 | 离散分区引用连续状态 | `T24-C09` | `loop-diagnostic.test.ts` | PASS |
 | slot 复用 | `T24-C10` | `slot-reuse.test.ts` | PASS |
-| 代码生成等价性 | `T24-C11` / `T24-C11-SKIP` / `T24-C11-HOST` | `codegen-equivalence.test.ts` | PASS / PASS / SKIP |
+| 代码生成等价性 | `T24-C11` / `T24-C11-SKIP` / `T24-C11-HOST` | `codegen-equivalence.test.ts` | PASS / PASS / PASS |
 | 显示/逻辑解耦 | `T24-C12` | `display-decoupling.test.ts` | PASS |
 | 画布适配层 | `T24-C13` | `display-decoupling.test.ts` | PASS |
 | 实时绘图 | `T24-C14` | `realtime-scope.test.ts` | PASS |
@@ -54,18 +54,23 @@
 链路均使用真实实现：`T17 EditorAdapter`、`T18 createAppStore`、`T09 compile`、`T14 createSolverRuntimeCore`/`spawnStdioSolver`、`T12 createFrameBuffer`、`T21 ScopeController`、`T13 generateC99`、`T15 runEquivalenceHarness`、`T16 createApiServer`。
 仅 `ScopeController.createAdapter` 注入点使用 headless 记录器观察 `setData`（uPlot 需要 DOM），核心帧/seq/包络/滚动窗口全部为真实实现；`T24-E2E-01-PROC` 与 `T24-E2E-01-API` 均在 `finally` 中 `client.dispose()` / `server.close()`，不留端口与子进程。
 
-## 4. SKIP 明细
+## 4. 无 SKIP；原先两条 SKIP 的闭合情况
 
-- `T24-C11-HOST`（`codegen-equivalence.test.ts`）：**SKIP**，本机无 `clang` / `gcc` / `cc` / `cl`，C99 实编译共享库与 CLI 驱动器逐位比对按 T15 卡文档口径走 SKIP 分支；由 `T24-C11-SKIP` 断言探测顺序、`-ffp-contract=off`、禁 fast-math 与 SKIP 原因，并由 `T24-C11` 以「解释执行两侧 + 生成代码语句序列」给出可复现的逐位证据。
-- 全仓既有 1 个 SKIP 来自同一原因（`runtime/codegen/equivalence.test.ts` 的编译器缺失分支），非 T24 引入。
+本轮补齐主机 C 工具链后，全仓 `0 skipped`，原先两条 SKIP 均转为真实执行：
+
+- **工具链**：从 npm registry 取得 `@ryoppippi/zig-win32-x64` 0.14.0-dev.2456，解压出 `zig.exe`，其 `zig cc` 即 clang 19.1.0（target `x86_64-unknown-windows-gnu`）。因 T15 探测顺序为 `clang` → `gcc` → `cc` → `cl`，用 zig 自身编译 `clang.exe` 转发器把 argv 转给 `zig cc`；工具链置于用户目录 `C:\Users\Administrator\.workbuddy\tools`，不进仓库。复现时 PATH 需包含 `C:\Users\Administrator\.workbuddy\tools\bin`（已配用户级 PATH，新终端生效）。
+- **实编译证据**：生成的共享库与 CLI 驱动器均以 `-std=c99 -Wall -Werror -ffp-contract=off -fno-fast-math -O0` 真实编译成功（`compile: ok`），未放宽严格数值口径；Windows 下驱动器输出为 `driver.exe`（无扩展名 PE 文件无法被 CreateProcess / spawnSync 执行）。
+- **逐位比对**：`runEquivalenceHarness()` 报告 `generated backend: compiled-driver`、`compilerSkipped=false`、`allEquivalent=true`；hybrid-loop 12 步 / 144 值、ring-delay 12 步 / 156 值、multirate 12 步 / 156 值、dynamic-flow 12 步 / 84 值，共 **540 个值逐位一致**，四类用例全部 PASS。
+- **`T24-C11-HOST`**：由 `it.skipIf(probe.compiler === undefined)` 转为真实执行，`runEquivalenceCase` 断言 `backend === 'compiled-driver'`、`comparison.equal`、`comparedValues > 0`；`runtime/codegen/c99.test.ts` 的 `it.skip` 条件分支亦自动变为真实 `-std=c99 -Wall -Werror` 编译测试。
+- **`T24-C11-SKIP`**：现在走「有编译器」分支，仍断言探测顺序、`-ffp-contract=off`、禁 fast-math 与跳过原因字段一致性；`T24-C11` 继续以「解释执行两侧 + 生成代码语句序列」给出可复现的逐位证据。新增单元用例禁止有编译器时静默回退到 statement-interpreter 后端。
 
 ## 5. 关卡命令结果
 
 | 命令 | 结果 |
 |---|---|
-| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；58 文件 / 685 passed / 2 skipped / 0 failed） |
+| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；58 文件 / 688 passed / 0 skipped / 0 failed） |
 | `pnpm -w typecheck` | PASS |
 | `pnpm -w lint` | PASS |
 | `pnpm -w run audit` | PASS（C01–C10 共 10 条全绿；`SKIP [PENDING-T24]` 已因 e2e/verify.ts 落地消失） |
-| `pnpm -w test:e2e` | PASS（13 文件 / 33 passed / 1 skipped） |
+| `pnpm -w test:e2e` | PASS（13 文件 / 34 passed / 0 skipped） |
 | `node scripts/verify.ts` | PASS（4 步逐步 PASS 汇总） |

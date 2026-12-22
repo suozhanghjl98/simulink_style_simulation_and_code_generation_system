@@ -15,6 +15,7 @@ import {
   staticEvidenceOf,
 } from '../../runtime/codegen/equivalence';
 import { COMPILER_CANDIDATES, compileModelStep } from '../../runtime/codegen/harness/compiler';
+import { formatMismatch } from '../../runtime/codegen/harness/compare';
 import { EQUIVALENCE_CASES } from '../../runtime/codegen/harness/fixtures';
 
 const probe = compilerReport();
@@ -87,6 +88,12 @@ describe('T24-A05 离散分区 → C99 → 等价性比对（口径 5）', () =>
       expect(result.status).toBe('ok');
       expect(result.driver).toBeDefined();
       expect(result.sharedLibrary).toBeDefined();
+      // 实执行逐位比对：编译出的 CLI 驱动器必须真正驱动 model_step，而非回退语句序列解释执行
+      const eq = runEquivalenceCase(EQUIVALENCE_CASES[0]);
+      expect(eq.generated.backend).toBe('compiled-driver');
+      expect(eq.comparison.equal, formatMismatch(eq.comparison)).toBe(true);
+      expect(eq.comparison.firstMismatch).toBeUndefined();
+      expect(eq.comparison.comparedValues).toBeGreaterThan(0);
     },
   );
 });
