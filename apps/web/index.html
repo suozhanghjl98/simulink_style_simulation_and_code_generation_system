@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Simulink 风格仿真与代码生成系统 · 装配工作台</title>
+    <title>Simulink 风格仿真与代码生成系统</title>
     <style>
       :root {
         color-scheme: light;
@@ -38,14 +38,29 @@
         background: var(--accent); color: #fff; font-size: 12px;
       }
       .app-header button:hover { background: #245bc0; }
-      .app-main {
-        display: grid; grid-template-columns: 220px minmax(320px, 1fr) 300px;
-        gap: 10px; flex: 1 1 auto; min-height: 280px;
+      .app-nav { display: flex; gap: 4px; align-items: center; }
+      .app-nav-link {
+        font-size: 12px; text-decoration: none; color: var(--muted);
+        padding: 5px 12px; border-radius: 6px; border: 1px solid transparent;
       }
-      .app-bottom {
-        display: grid; grid-template-columns: 320px minmax(320px, 1fr) 320px;
-        gap: 10px; flex: 0 0 246px; min-height: 0;
+      .app-nav-link:hover { background: var(--accent-soft); color: var(--accent); }
+      .app-nav-link[aria-current="page"] {
+        background: var(--accent-soft); border-color: #b9cdf6;
+        color: var(--accent); font-weight: 650;
       }
+      .page { display: grid; gap: 10px; flex: 1 1 auto; min-height: 0; }
+      .page-model { grid-template-columns: 220px minmax(320px, 1fr) 300px; }
+      .page-run { grid-template-columns: minmax(320px, 1.2fr) minmax(240px, .9fr) minmax(240px, .9fr); }
+      .page-results { grid-template-columns: minmax(420px, 1fr) 300px; }
+      .canvas-hint {
+        flex: 0 0 auto; margin: 8px 2px 0; font-size: 11px;
+        color: var(--muted); line-height: 1.6;
+      }
+      .summary-list { margin: 0; display: grid; grid-template-columns: 100px 1fr; gap: 7px 10px; font-size: 12px; }
+      .summary-list dt { color: var(--muted); }
+      .summary-list dd { margin: 0; word-break: break-all; }
+      .help-list { margin: 0; padding-left: 18px; line-height: 1.9; color: var(--muted); font-size: 12px; }
+      .page-results .scope-host { min-height: 320px; }
       .panel {
         background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
         overflow: auto; padding: 10px; box-shadow: 0 1px 2px rgba(27, 35, 51, .04);
@@ -139,7 +154,6 @@
   </head>
   <body>
     <div id="root"></div>
-    <div class="demo-hint">打开后点 <b>「运行」</b>，下方示波器会显示反馈波形；拖动节点只改视图，不触发重新编译</div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

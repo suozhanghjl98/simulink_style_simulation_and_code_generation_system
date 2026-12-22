@@ -13,12 +13,15 @@
 import { createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
+  BaseEdge,
   Handle,
   Position,
   ReactFlow,
   type Connection,
   type Edge,
   type EdgeChangeset,
+  type EdgeProps,
+  type EdgeTypes,
   type Node,
   type NodeChangeset,
   type NodeProps,
@@ -97,6 +100,31 @@ function OdeBlockNode({ data }: NodeProps): ReactElement {
 }
 
 const NODE_TYPES: NodeTypes = { 'ode-block': OdeBlockNode };
+
+/**
+ * 自定义边：中间折点由 selector 的网格化正交路由派生（绝对画布坐标），
+ * 首尾由 React Flow 给出的真实 handle 坐标补齐，因此节点尺寸/位置变化无需改写 view。
+ * 相邻两点若同时改变 x 与 y，插入一个拐点保证整条线严格正交。
+ */
+function OdeEdge(props: EdgeProps<FlowEdge>): ReactElement {
+  const { id, data, sourceX, sourceY, targetX, targetY } = props;
+  const bends = (data?.points ?? []) as Array<[number, number]>;
+  const chain: Array<[number, number]> = [[sourceX, sourceY], ...bends, [targetX, targetY]];
+  const points: Array<[number, number]> = [chain[0]];
+  const push = (point: [number, number]): void => {
+    const last = points[points.length - 1];
+    if (last[0] !== point[0] || last[1] !== point[1]) points.push(point);
+  };
+  for (const next of chain.slice(1)) {
+    const current = points[points.length - 1];
+    if (next[0] !== current[0] && next[1] !== current[1]) push([next[0], current[1]]);
+    push(next);
+  }
+  const path = points.map(([x, y], index) => `${index === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ');
+  return createElement(BaseEdge, { id, path });
+}
+
+const EDGE_TYPES: EdgeTypes = { 'ode-edge': OdeEdge };
 type FlowComponent = (props: ReactFlowProps<FlowNode, FlowEdge>) => ReactElement;
 const Flow = ReactFlow as unknown as FlowComponent;
 
@@ -134,7 +162,7 @@ export function toFlowEdges(canvas: CanvasModel, selection: CanvasSelection): Fl
   const selected = new Set(selection.edgeIds);
   return canvas.edges.map((edge): FlowEdge => ({
     id: edge.id,
-    type: 'smoothstep',
+    type: 'ode-edge',
     source: edge.source,
     target: edge.target,
     sourceHandle: edge.sourceHandle ?? null,
@@ -258,6 +286,7 @@ export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBr
           edges,
           defaultEdges: edges,
           nodeTypes: NODE_TYPES,
+          edgeTypes: EDGE_TYPES,
           onNodesChange: handleNodesChange,
           onEdgesChange: handleEdgesChange,
           onConnect: handleConnect,

@@ -88,7 +88,7 @@ describe('T27 装配层接线', () => {
     }
   });
 
-  it('createApp 装配出单一页面布局：块库/画布/检查器/运行控制/示波器/节点预览', async () => {
+  it('createApp 装配出三个独立页面：建模 / 仿真操作 / 结果展示', async () => {
     document.body.replaceChildren();
     const root = document.createElement('div');
     root.id = 'root';
@@ -102,16 +102,43 @@ describe('T27 装配层接线', () => {
       });
     });
     const app = created as AppServices;
+    const q = (selector: string): Element | null => root.querySelector(selector);
     try {
-      expect(root.querySelector('[data-testid="app-root"]')).not.toBeNull();
-      expect(root.querySelector('[data-testid="editor-canvas"]')).not.toBeNull();
-      expect(root.querySelector('[data-testid="inspector-host"]')).not.toBeNull();
-      expect(root.querySelector('[data-testid="controls-host"] [data-testid="run-controls"]')).not.toBeNull();
-      expect(root.querySelector('[data-testid="scope-host"]')).not.toBeNull();
-      expect(root.querySelector('[data-testid="node-preview"]')).not.toBeNull();
+      expect(q('[data-testid="app-root"]')).not.toBeNull();
+      expect(q('[data-testid="app-nav"] a')).not.toBeNull();
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(3);
+
+      // 建模页：块库 / 画布 / 检查器，且不混入另外两页的面板
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
+      expect(q('[data-testid="editor-canvas"]')).not.toBeNull();
+      expect(q('[data-testid="inspector-host"]')).not.toBeNull();
+      expect(q('[data-testid="canvas-hint"]')).not.toBeNull();
       expect(root.querySelectorAll('[data-testid="palette-item"]')).toHaveLength(
         blockRegistry.list().length,
       );
+      expect(q('[data-testid="run-controls"]')).toBeNull();
+      expect(q('[data-testid="scope-host"]')).toBeNull();
+      expect(app.adapter.isMounted()).toBe(true);
+
+      // 仿真操作页：运行控制 / 配置摘要
+      await act(async () => { app.route.set('run'); });
+      expect(q('[data-testid="page-run"]')).not.toBeNull();
+      expect(q('[data-testid="controls-host"] [data-testid="run-controls"]')).not.toBeNull();
+      expect(q('[data-testid="model-summary"]')).not.toBeNull();
+      expect(q('[data-testid="page-model"]')).toBeNull();
+      expect(q('[data-testid="editor-canvas"]')).toBeNull();
+
+      // 结果展示页：示波器 / 节点组件预览
+      await act(async () => { app.route.set('results'); });
+      expect(q('[data-testid="page-results"]')).not.toBeNull();
+      expect(q('[data-testid="scope-host"]')).not.toBeNull();
+      expect(q('[data-testid="node-preview"]')).not.toBeNull();
+      expect(q('[data-testid="run-controls"]')).toBeNull();
+
+      // 切回建模页：画布重新挂载
+      await act(async () => { app.route.set('model'); });
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
+      expect(q('[data-testid="editor-canvas"]')).not.toBeNull();
       expect(app.adapter.isMounted()).toBe(true);
     } finally {
       app.dispose();

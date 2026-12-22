@@ -8,6 +8,7 @@
  */
 import {
   createElement,
+  useCallback,
   useEffect,
   useRef,
   useSyncExternalStore,
@@ -23,7 +24,21 @@ import type {
   ModelDocument,
 } from '@ode/contracts';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
-import { buildCanvasModel, createEditorAdapter, type EditorAdapterHandle } from './adapter';
+import {
+  buildCanvasModel,
+  createEditorAdapter,
+  DEFAULT_NODE_HEIGHT,
+  DEFAULT_NODE_WIDTH,
+  GRID_COLUMNS,
+  GRID_ORIGIN_X,
+  GRID_ORIGIN_Y,
+  GRID_SIZE,
+  GRID_STEP_X,
+  GRID_STEP_Y,
+  quantizeToGrid,
+  type EditorAdapterHandle,
+} from './adapter';
+import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
 import { getAppStore, selectionStore, type AppStoreHandle } from './store';
 import { Palette, createPaletteItems } from './ui/palette';
 import { BlockNode, createNodeComponentMap, resolveNodeComponent, type NodeComponentMap } from './ui/nodes';
@@ -57,6 +72,7 @@ export interface AppServices {
   readonly runPanel: RunControlPanel;
   readonly components: NodeComponentMap;
   readonly document: Document;
+  readonly route: RouteStore;
   readonly holder: AppHolder;
   addBlock(spec: BlockSpec): void;
   dispose(): void;
@@ -85,6 +101,7 @@ export function createAppServices(
   const registry = options.registry ?? blockRegistry;
   const store = options.store ?? getAppStore();
   const adapter = options.adapter ?? createEditorAdapter();
+  const route = createRouteStore(doc);
   const holder: AppHolder = {};
 
   const scope = new ScopeController({
@@ -145,20 +162,21 @@ export function createAppServices(
     document: doc,
     holder,
     addBlock(spec) {
-      const index = count;
       count += 1;
       const id = `${spec.id}-${String(count)}`;
+      const slot = freeGridSlot(store.getDocument(), registry);
       const cmd: Command = {
         kind: 'add-block',
         target: 'both',
         payload: {
           id,
           block: { id, type: spec.id, params: {} },
-          node: { x: 40 + (index % 4) * 180, y: 40 + Math.floor(index / 4) * 110 },
+          node: { x: slot.x, y: slot.y },
         },
       };
       store.dispatch(cmd);
     },
+    route,
     dispose() {
       holder.reactRoot?.unmount();
       holder.reactRoot = undefined;
@@ -170,8 +188,41 @@ export function createAppServices(
       adapter.destroy();
       scope.destroy();
       holder.scopeHost?.replaceChildren();
+      route.dispose();
     },
   };
+}
+
+/**
+ * 格点定位：新增块落在网格上第一个与已有节点保持一个网格净距的空位。
+ * 只读取 view 几何（显示数据），不参与语义推导；坐标与步长均为 GRID_SIZE 整数倍。
+ */
+function freeGridSlot(
+  current: ModelDocument,
+  registry: BlockRegistry,
+): { x: number; y: number } {
+  const canvas = buildCanvasModel(current.semantic, current.view, registry);
+  const occupied = canvas.nodes.map((node) => ({
+    x: node.x,
+    y: node.y,
+    w: node.w ?? DEFAULT_NODE_WIDTH,
+    h: node.h ?? DEFAULT_NODE_HEIGHT,
+  }));
+  const clearance = GRID_SIZE;
+  for (let row = 0; row < 64; row += 1) {
+    for (let column = 0; column < GRID_COLUMNS; column += 1) {
+      const x = quantizeToGrid(GRID_ORIGIN_X + column * GRID_STEP_X);
+      const y = quantizeToGrid(GRID_ORIGIN_Y + row * GRID_STEP_Y);
+      const free = occupied.every((rect) =>
+        x + DEFAULT_NODE_WIDTH + clearance <= rect.x ||
+        x >= rect.x + rect.w + clearance ||
+        y + DEFAULT_NODE_HEIGHT + clearance <= rect.y ||
+        y >= rect.y + rect.h + clearance,
+      );
+      if (free) return { x, y };
+    }
+  }
+  return { x: GRID_ORIGIN_X, y: GRID_ORIGIN_Y };
 }
 
 /* ------------------------------ React 布局 ------------------------------ */
@@ -263,11 +314,19 @@ function ControlsHost(props: { services: AppServices }): ReactElement {
   });
 }
 
-/** 示波器绘制实例的目标容器 */
+/**
+ * 示波器绘制实例的目标容器。
+ * 页面切换时销毁旧绘制实例：控制面板在未挂载结果页期间到达的帧会创建哑适配器并缓存，
+ * 若不重置，切回结果页后永远不会再建真正的 uPlot 画布。
+ * ref 用 useCallback 稳定，避免每次重渲染被 React 反复 attach/detach。
+ */
 function ScopeHost(props: { services: AppServices }): ReactElement {
-  const setHost: RefCallback<HTMLDivElement> = (element) => {
-    props.services.holder.scopeHost = element ?? undefined;
-  };
+  const setHost: RefCallback<HTMLDivElement> = useCallback((element) => {
+    const previous = props.services.holder.scopeHost;
+    const next = element ?? undefined;
+    props.services.holder.scopeHost = next;
+    if (previous !== next) props.services.scope.reset();
+  }, [props.services]);
   return createElement('div', {
     ref: setHost,
     className: 'scope-host',
@@ -298,85 +357,201 @@ function NodePreview(props: { services: AppServices }): ReactElement {
   );
 }
 
-/** 单一页面布局：块库 / 画布 / 检查器 + 运行控制 / 示波器 / 节点预览 */
+/* ------------------------------ 三个独立页面 ------------------------------ */
+
+function useRoute(services: AppServices): PageRoute {
+  return useSyncExternalStore(services.route.subscribe, services.route.get, () => 'model');
+}
+
+/** 页头：三个页面各自有独立 URL，切换不重建服务对象 */
+function AppHeader(props: {
+  services: AppServices;
+  route: PageRoute;
+  current: ModelDocument;
+  typeCount: number;
+}): ReactElement {
+  const { services, route, current, typeCount } = props;
+  return createElement(
+    'header',
+    { className: 'app-header' },
+    createElement('h1', null, 'Simulink 风格仿真与代码生成系统'),
+    createElement(
+      'nav',
+      { className: 'app-nav', 'data-testid': 'app-nav' },
+      ...ROUTE_LINKS.map((link) =>
+        createElement(
+          'a',
+          {
+            key: link.id,
+            href: link.hash,
+            className: 'app-nav-link',
+            title: link.hint,
+            'data-testid': `nav-${link.id}`,
+            ...(route === link.id ? { 'aria-current': 'page' } : {}),
+            onClick: (event: { preventDefault(): void }) => {
+              event.preventDefault();
+              services.route.set(link.id);
+            },
+          },
+          link.label,
+        ),
+      ),
+    ),
+    createElement('span', { className: 'spacer' }),
+    createElement(
+      'span',
+      { 'data-testid': 'block-count' },
+      `块 ${String(current.semantic.blocks.length)} / 线 ${String(current.semantic.lines.length)} / 类型 ${String(typeCount)}`,
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'connect-runtime',
+        onClick: () => services.controller.connect(),
+      },
+      '连接运行时',
+    ),
+  );
+}
+
+/** 建模页：块库 / 受控画布 / 检查器，格点定位 + 连线自动避让 */
+function ModelPage(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  return createElement(
+    'main',
+    { className: 'page page-model', 'data-testid': 'page-model' },
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '块库'),
+      createElement(Palette, { registry: services.registry, onAdd: services.addBlock }),
+    ),
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '受控画布'),
+      createElement(CanvasHost, { services }),
+      createElement(
+        'p',
+        { className: 'canvas-hint', 'data-testid': 'canvas-hint' },
+        `节点与折点对齐 ${String(GRID_SIZE)}px 格点；拖动节点自动吸附，连线由正交路由分配独立通道，避开模块与已有连线。从出口拖到入口即可连线。`,
+      ),
+    ),
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '检查器'),
+      createElement(InspectorHost, { services }),
+    ),
+  );
+}
+
+/** 只读摘要：配置与探针均取自语义文档，装配层不做推导 */
+function ModelSummary(props: { current: ModelDocument }): ReactElement {
+  const { current } = props;
+  const config = current.semantic.config;
+  const probes = config?.probes ?? [];
+  const rows: ReadonlyArray<readonly [string, string]> = [
+    ['模型名称', current.name || '(未命名)'],
+    ['块 / 连线', `${String(current.semantic.blocks.length)} / ${String(current.semantic.lines.length)}`],
+    ['求解器', String(config?.solver?.type ?? '-')],
+    ['步长 h', String(config?.solver?.h ?? '-')],
+    ['停止时间', String(config?.solver?.stop ?? '-')],
+    ['探针', probes.length ? probes.map((probe) => probe.name || probe.signal).join('、') : '(无)'],
+    ['输入边界', (current.semantic.boundaries?.inputs ?? []).length ? (current.semantic.boundaries?.inputs ?? []).join('、') : '(无)'],
+  ];
+  return createElement(
+    'dl',
+    { className: 'summary-list', 'data-testid': 'model-summary' },
+    ...rows.flatMap(([key, value]) => [
+      createElement('dt', { key: `k-${key}` }, key),
+      createElement('dd', { key: `v-${key}` }, value),
+    ]),
+  );
+}
+
+/** 仿真操作页：运行控制 / 配置摘要 / 操作说明 */
+function RunPage(props: { services: AppServices; current: ModelDocument }): ReactElement {
+  const { services, current } = props;
+  return createElement(
+    'main',
+    { className: 'page page-run', 'data-testid': 'page-run' },
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '运行控制'),
+      createElement(ControlsHost, { services }),
+    ),
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '模型与求解配置'),
+      createElement(ModelSummary, { current }),
+    ),
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '操作说明'),
+      createElement(
+        'ol',
+        { className: 'help-list' },
+        createElement('li', null, '先点「编译」，确认模型无诊断错误。'),
+        createElement('li', null, '点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
+        createElement('li', null, '「设置参数」修改可调输入源，变更在帧边界生效。'),
+        createElement('li', null, '切到「结果展示」页查看示波器波形。'),
+      ),
+    ),
+  );
+}
+
+/** 结果展示页：示波器 / 节点组件预览 */
+function ResultsPage(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  return createElement(
+    'main',
+    { className: 'page page-results', 'data-testid': 'page-results' },
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '示波器'),
+      createElement(ScopeHost, { services }),
+      createElement(
+        'p',
+        { className: 'canvas-hint' },
+        '波形按帧增量绘制，显示有界滚动窗口；运行作业切换时曲线自动重建。',
+      ),
+    ),
+    createElement(
+      'section',
+      { className: 'panel' },
+      createElement('h2', { className: 'panel-title' }, '节点组件预览'),
+      createElement(NodePreview, { services }),
+    ),
+  );
+}
+
+/** 应用外壳：页头 + 当前路由对应的唯一页面 */
 export function AppView(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const current = useCurrentDocument(services.store);
   const items = createPaletteItems(services.registry);
   const needsCompile = useSyncExternalStore(services.store.subscribe, services.store.needsCompile);
+  const route = useRoute(services);
   return createElement(
     'div',
     {
       className: 'app-shell',
       'data-testid': 'app-root',
+      'data-page': route,
       'data-needs-compile': String(needsCompile),
     },
-    createElement(
-      'header',
-      { className: 'app-header' },
-      createElement('h1', null, 'Simulink 风格仿真与代码生成系统 · 装配工作台'),
-      createElement('span', { className: 'spacer' }),
-      createElement(
-        'span',
-        { 'data-testid': 'block-count' },
-        `块 ${String(current.semantic.blocks.length)} / 类型 ${String(items.length)}`,
-      ),
-      createElement(
-        'button',
-        {
-          type: 'button',
-          'data-testid': 'connect-runtime',
-          onClick: () => {
-            services.controller.connect();
-          },
-        },
-        '连接运行时',
-      ),
-    ),
-    createElement(
-      'main',
-      { className: 'app-main' },
-      createElement(
-        'section',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '块库'),
-        createElement(Palette, { registry: services.registry, onAdd: services.addBlock }),
-      ),
-      createElement(
-        'section',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '受控画布'),
-        createElement(CanvasHost, { services }),
-      ),
-      createElement(
-        'section',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '检查器'),
-        createElement(InspectorHost, { services }),
-      ),
-    ),
-    createElement(
-      'section',
-      { className: 'app-bottom' },
-      createElement(
-        'div',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '运行控制'),
-        createElement(ControlsHost, { services }),
-      ),
-      createElement(
-        'div',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '示波器'),
-        createElement(ScopeHost, { services }),
-      ),
-      createElement(
-        'div',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '节点组件预览'),
-        createElement(NodePreview, { services }),
-      ),
-    ),
+    createElement(AppHeader, { services, route, current, typeCount: items.length }),
+    route === 'model'
+      ? createElement(ModelPage, { services })
+      : route === 'run'
+        ? createElement(RunPage, { services, current })
+        : createElement(ResultsPage, { services }),
   );
 }
 

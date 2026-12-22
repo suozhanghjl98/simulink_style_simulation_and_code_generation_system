@@ -29,6 +29,7 @@ import {
   quantizePoints,
 } from './geometry';
 import type { Point } from './geometry';
+import { routeOrthogonalEdges } from './routing';
 
 export interface SelectorOptions {
   /** 网格步长，默认 GRID_SIZE */
@@ -140,6 +141,17 @@ export function buildCanvasModel(
       targetHandle: line.to.port,
       ...(points ? { points } : {}),
     });
+  }
+  // 自动正交路由：折点由节点几何 + 边集合派生，节点移动后每次重绘自动重算；
+  // view.edges[].points 若存在则作为用户手工折点的覆盖（仍是纯显示数据，不参与语义哈希）。
+  const routed = new Map(
+    routeOrthogonalEdges(nodes, edges, grid !== undefined ? { grid } : {})
+      // 路由结果含首尾端口锚点；CanvasEdge.points 与 ViewEdge.points 只存中间折点，
+      // 端点由渲染层用真实 handle 坐标补齐，节点尺寸变化时无需改写 view。
+      .map((item) => [item.id, item.points.slice(1, -1)]),
+  );
+  for (const edge of edges) {
+    edge.points = quantizePoints(edgesById.get(edge.id)?.points, grid) ?? routed.get(edge.id) ?? [];
   }
   return { nodes, edges };
 }
