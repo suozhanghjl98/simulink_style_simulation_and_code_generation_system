@@ -6,7 +6,7 @@ import { act } from 'react';
 import { describe, expect, it } from 'vitest';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import { createEditorAdapter } from './adapter';
-import { createAppStore } from './store';
+import { createAppStore, emptyModelDocument } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -56,6 +56,13 @@ describe('T27 装配层静态纪律', () => {
     }
   });
 
+  it('装配层接线示波器整段保留、切页重挂与运行停止时间初值', () => {
+    const appSource = sources.find((item) => item.relative === './app.ts')?.text ?? '';
+    expect(appSource).toContain('retainAll: true');
+    expect(appSource).toContain('scope.reattach()');
+    expect(appSource).toContain('stopTime:');
+  });
+
   it('vite 别名与根 vitest 配置一致', () => {
     const vite = sources.find((item) => item.relative === '../vite.config.ts')?.text ?? '';
     const rootVitest = readFileSync('vitest.config.ts', 'utf8');
@@ -83,6 +90,32 @@ describe('T27 装配层接线', () => {
       expect(blocks).toHaveLength(1);
       expect(String(blocks[0].type)).toBe(first.id);
       expect(store.getDocument().view?.nodes).toHaveLength(1);
+    } finally {
+      services.dispose();
+    }
+  });
+
+  it('运行面板停止时间初值取自语义配置', () => {
+    const base = emptyModelDocument();
+    const withStop: typeof base = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        config: {
+          ...base.semantic.config,
+          solver: { ...base.semantic.config.solver, stop: 0.3 },
+        },
+      },
+    };
+    const services = createAppServices(
+      { store: createAppStore(withStop), adapter: createEditorAdapter(), url: 'ws://127.0.0.1/ws' },
+      document,
+    );
+    try {
+      const input = services.runPanel.element.querySelector(
+        '[data-testid="stop-time"]',
+      ) as HTMLInputElement;
+      expect(input.value).toBe('0.3');
     } finally {
       services.dispose();
     }

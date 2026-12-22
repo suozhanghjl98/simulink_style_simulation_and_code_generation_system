@@ -186,6 +186,28 @@ describe('T16 HTTP：模型版本、分别 diff、编译作业只提交哈希、
     expect(get.body.h).toBe(0.02);
     expect(runtime.calls).toEqual([]); // 未运行时不启动子进程
   });
+
+  it('PUT /models/:id/config 的 stop 校验为有限正数并可经 GET 读回', async () => {
+    const { server: api } = await start();
+    const invalid = await http<{ error: string; diagnostic?: { code: string; path: string } }>(
+      api,
+      '/models/m1/config',
+      { method: 'PUT', body: JSON.stringify({ type: 'fixed-step-euler', h: 0.02, stop: 0 }) },
+    );
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.error).toBe('E_PARAM');
+    expect(invalid.body.diagnostic?.code).toBe('E_PARAM');
+    expect(invalid.body.diagnostic?.path).toBe('/stop');
+
+    const put = await http<{ config: SolverConfig }>(api, '/models/m1/config', {
+      method: 'PUT',
+      body: JSON.stringify({ type: 'fixed-step-euler', h: 0.02, tolerance: 1e-7, stop: 0.3 }),
+    });
+    expect(put.status).toBe(200);
+    expect(put.body.config.stop).toBe(0.3);
+    const get = await http<SolverConfig>(api, '/models/m1/config');
+    expect(get.body.stop).toBe(0.3);
+  });
 });
 
 describe('T16 WebSocket：编译/运行/暂停/继续/停止全链路与 ack 因果', () => {
@@ -242,6 +264,32 @@ describe('T16 WebSocket：编译/运行/暂停/继续/停止全链路与 ack 因
     // 命令生效在帧边界：至少有命令在某个已转发帧之后生效
     expect(session.queue.applied.some((entry) => entry.frameSeq > 0)).toBe(true);
     expect(saved.body.semanticHash).toBe(api.modelStore.currentSemanticHash('m1'));
+  });
+
+  it('run 命令的 stop 写入 config 并下发；非法值回 E_PARAM；缺省清除停止时间', async () => {
+    const { server: api, runtime } = await start();
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    client = await TestClient.connect(`${api.wsUrl}?modelId=m1`);
+    await client.send(1, 'compile');
+
+    const a2 = await client.send(2, 'run', { stop: 0.3 });
+    expect(a2).toMatchObject({ kind: 'ack', seq: 2, ok: true });
+    expect(api.getConfig('m1').stop).toBe(0.3);
+    expect(api.runJobs.dispatchedConfigs.at(-1)?.stop).toBe(0.3);
+    expect(runtime.config?.stop).toBe(0.3);
+    expect((await http<SolverConfig>(api, '/models/m1/config')).body.stop).toBe(0.3);
+
+    const a3 = await client.send(3, 'run', { stop: 0 });
+    expect(a3.ok).toBe(false);
+    expect(a3.diagnostic?.code).toBe('E_PARAM');
+    expect(a3.diagnostic?.path).toBe('/stop');
+    expect(api.getConfig('m1').stop).toBe(0.3); // 非法请求不改配置
+
+    const a4 = await client.send(4, 'run');
+    expect(a4.ok).toBe(true);
+    expect(api.getConfig('m1').stop).toBeUndefined();
+    expect(runtime.config?.stop).toBeUndefined();
+    expect((await http<SolverConfig>(api, '/models/m1/config')).body.stop).toBeUndefined();
   });
 
   it('拖动 view 不产生编译作业，也不改变语义哈希（WS 会话进行中）', async () => {

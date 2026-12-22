@@ -199,6 +199,21 @@ describe('FrameChannel / 帧式 WebSocket 客户端', () => {
     expect(channel.lastAckSeq).toBe(1);
   });
 
+  it('上行命令携带 stop（运行到该仿真时刻停止），未携带时不含该字段', async () => {
+    const channel = makeChannel();
+    channel.connect();
+    await channel.waitForOpen();
+
+    const withStop = await channel.send('run', { stop: 0.3 });
+    const unlimited = await channel.send('run');
+    expect(server.commands.map((entry) => entry.message)).toEqual([
+      { kind: 'cmd', seq: 1, cmd: 'run', stop: 0.3 },
+      { kind: 'cmd', seq: 2, cmd: 'run' },
+    ]);
+    expect([withStop.seq, unlimited.seq]).toEqual([1, 2]);
+    expect('stop' in server.commands[1].message).toBe(false);
+  });
+
   it('close 后停止重连并拒绝排队命令', async () => {
     const channel = makeChannel();
     channel.connect();

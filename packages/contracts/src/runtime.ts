@@ -118,6 +118,8 @@ export interface ControlMessage {
   cmd: RuntimeCommandType;
   name?: string;
   value?: number;
+  /** 运行到该仿真时刻停止；缺省表示清除既有停止时间，即不限 */
+  stop?: number;
 }
 export interface AckMessage {
   kind: 'ack';

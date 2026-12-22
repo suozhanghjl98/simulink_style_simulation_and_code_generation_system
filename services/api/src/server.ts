@@ -209,6 +209,12 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     if (!config || typeof config.type !== 'string' || !(config.h > 0)) {
       return reply.code(400).send({ error: 'SolverConfig requires type and positive h' });
     }
+    if (config.stop !== undefined && (!Number.isFinite(config.stop) || config.stop <= 0)) {
+      return reply.code(400).send({
+        error: 'E_PARAM',
+        diagnostic: makeDiagnostic('E_PARAM', 'stop time must be a finite positive number', '/stop'),
+      });
+    }
     const previous = getConfig(request.params.id);
     const id = runJobs.currentId;
     if (id && previous.h !== config.h) {
@@ -241,6 +247,7 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
       compileJobs,
       runJobs,
       getConfig,
+      setConfig: (modelId, config) => { configStore.set(modelId, { ...config }); },
       framesInFlight: () => runJobs.list().some((job) => job.status === 'running'),
     });
     sessions.add(session);

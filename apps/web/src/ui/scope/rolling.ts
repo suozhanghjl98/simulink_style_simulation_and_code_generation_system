@@ -1,8 +1,9 @@
 /**
- * 有界列存储：示波器的滚动窗口。
+ * 列存储：示波器的滚动窗口或全量保留。
  *
- * - 每列用一次性分配的 Float64Array 环形缓冲，长跑不增长堆占用；
- * - 追加后按「点数上限」与「仿真时间跨度」裁掉窗口外的点；
+ * - RollingColumn：一次性分配的 Float64Array 环形缓冲，长跑不增长堆占用；
+ * - GrowableColumn：分块 Float64Array，只追加不覆盖，用于「保留直到下一次运行」；
+ * - 追加后按「点数上限」与「仿真时间跨度」裁掉窗口外的点（retainAll 时跳过）；
  * - 列的数值只来自 Frame.signals，不重采样、不插值、不推导、不仿真。
  */
 import type {
@@ -12,8 +13,20 @@ import type {
   SignalMode,
 } from './types';
 
+/** 列存储的公共形状：定容环形列与可增长分块列同构，便于 RollingSignal 选择策略。 */
+export interface SignalColumn {
+  readonly length: number;
+  readonly limit: number;
+  overwritten: number;
+  at(index: number): number;
+  push(value: number): void;
+  dropFront(count: number): void;
+  toArray(): number[];
+  clear(): void;
+}
+
 /** 定容环形列：push 覆盖最旧元素；toArray 返回有界快照供 uPlot 使用。 */
-export class RollingColumn {
+export class RollingColumn implements SignalColumn {
   private readonly buf: Float64Array;
   private readonly capacity: number;
   private head = 0;
@@ -70,6 +83,78 @@ export class RollingColumn {
   }
 }
 
+/** 分块大小：兼顾小帧追加与大批量 toArray 的拷贝成本。 */
+const CHUNK_SIZE = 1024;
+
+/**
+ * 可增长分块列：push 永不覆盖旧值，按块追加分配 Float64Array。
+ * 与 RollingColumn 同接口，但 limit 为无穷、overwritten 恒为 0；
+ * dropFront 保留在接口内以兼容调用方，retainAll 模式下不会自行调用。
+ */
+export class GrowableColumn implements SignalColumn {
+  private chunks: Float64Array[] = [];
+  private head = 0;
+  private size = 0;
+  /** 全量保留模式下永不覆盖，恒为 0 */
+  overwritten = 0;
+
+  get length(): number {
+    return this.size;
+  }
+
+  get limit(): number {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  at(index: number): number {
+    if (index < 0 || index >= this.size) return Number.NaN;
+    const pos = this.head + index;
+    return this.chunks[Math.floor(pos / CHUNK_SIZE)][pos % CHUNK_SIZE];
+  }
+
+  push(value: number): void {
+    const pos = this.head + this.size;
+    const chunkIndex = Math.floor(pos / CHUNK_SIZE);
+    if (chunkIndex >= this.chunks.length) this.chunks.push(new Float64Array(CHUNK_SIZE));
+    this.chunks[chunkIndex][pos % CHUNK_SIZE] = value;
+    this.size += 1;
+  }
+
+  dropFront(count: number): void {
+    const n = Math.min(Math.max(0, Math.floor(count)), this.size);
+    if (n === 0) return;
+    this.head += n;
+    this.size -= n;
+    const wholeChunks = Math.floor(this.head / CHUNK_SIZE);
+    if (wholeChunks > 0) {
+      this.chunks.splice(0, wholeChunks);
+      this.head -= wholeChunks * CHUNK_SIZE;
+    }
+  }
+
+  toArray(): number[] {
+    const out = new Array<number>(this.size);
+    let chunkIndex = Math.floor(this.head / CHUNK_SIZE);
+    let offset = this.head % CHUNK_SIZE;
+    let written = 0;
+    while (written < this.size) {
+      const chunk = this.chunks[chunkIndex];
+      const take = Math.min(CHUNK_SIZE - offset, this.size - written);
+      for (let i = 0; i < take; i += 1) out[written + i] = chunk[offset + i];
+      written += take;
+      chunkIndex += 1;
+      offset = 0;
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.chunks = [];
+    this.head = 0;
+    this.size = 0;
+  }
+}
+
 function modeOf(signal: FrameSignal): SignalMode | undefined {
   if (Array.isArray(signal.v)) return 'value';
   if (Array.isArray(signal.min) && Array.isArray(signal.max)) return 'envelope';
@@ -80,22 +165,33 @@ function modeOf(signal: FrameSignal): SignalMode | undefined {
 export class RollingSignal {
   readonly id: string;
   readonly mode: SignalMode;
-  private columns: RollingColumn[];
+  private columns: SignalColumn[];
+  private readonly retainAll: boolean;
   private maxPoints: number;
   private windowSpan: number;
   private explicitDrops = 0;
 
-  constructor(id: string, mode: SignalMode, maxPoints: number, windowSpan = 0) {
+  constructor(
+    id: string,
+    mode: SignalMode,
+    maxPoints: number,
+    windowSpan = 0,
+    retainAll = false,
+  ) {
     this.id = id;
     this.mode = mode;
+    this.retainAll = retainAll;
     this.maxPoints = Math.max(1, Math.floor(maxPoints));
     this.windowSpan = Math.max(0, windowSpan);
     this.columns = this.makeColumns();
   }
 
-  private makeColumns(): RollingColumn[] {
+  private makeColumns(): SignalColumn[] {
     const count = this.mode === 'envelope' ? 3 : 2;
-    return Array.from({ length: count }, () => new RollingColumn(this.maxPoints));
+    return Array.from(
+      { length: count },
+      () => (this.retainAll ? new GrowableColumn() : new RollingColumn(this.maxPoints)),
+    );
   }
 
   get points(): number {
@@ -103,16 +199,19 @@ export class RollingSignal {
   }
 
   get capacity(): number {
-    return this.maxPoints;
+    return this.retainAll ? Number.POSITIVE_INFINITY : this.maxPoints;
   }
 
-  /** 被滚动窗口丢弃的点数（显式裁剪 + 环形覆盖），长跑时单调增长而内存不增长 */
+  /** 被滚动窗口丢弃的点数（显式裁剪 + 环形覆盖）；全量保留时恒为 0 */
   get droppedPoints(): number {
+    if (this.retainAll) return 0;
     return this.explicitDrops + this.columns[0].overwritten;
   }
 
   /** 内核帧携带的窗口策略元数据；只在显示层收紧上限，不改动任何采样值。 */
   setLimits(maxPoints: number, windowSpan: number): void {
+    // 全量保留：不得重建定容列、不得裁剪已有数据
+    if (this.retainAll) return;
     const nextPoints = Math.max(1, Math.floor(maxPoints));
     this.windowSpan = Math.max(0, windowSpan);
     if (nextPoints !== this.maxPoints) {
@@ -152,8 +251,9 @@ export class RollingSignal {
     return { appended: t.length };
   }
 
-  /** 丢弃滚动窗口外的点：先按点数上限，再按时间跨度。 */
+  /** 丢弃滚动窗口外的点：先按点数上限，再按时间跨度；全量保留时直接跳过。 */
   private trim(): void {
+    if (this.retainAll) return;
     if (this.columns[0].length > this.maxPoints) {
       const drop = this.columns[0].length - this.maxPoints;
       for (const col of this.columns) col.dropFront(drop);

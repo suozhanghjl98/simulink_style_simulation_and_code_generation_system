@@ -41,6 +41,7 @@ export class ScopeController {
   private readonly baseMaxSignals: number;
   private readonly windowSpan: number;
   private readonly resetScales: boolean;
+  private readonly retainAll: boolean;
   private readonly sequencer: FrameSequencer;
 
   private catalog: SignalCatalog = { probes: [], lines: [] };
@@ -59,6 +60,7 @@ export class ScopeController {
     this.baseMaxSignals = Math.max(1, Math.floor(options.maxSignals ?? DEFAULT_MAX_SIGNALS));
     this.windowSpan = Math.max(0, options.windowSpan ?? 0);
     this.resetScales = options.resetScales ?? false;
+    this.retainAll = options.retainAll ?? false;
     this.effectiveMaxPoints = this.baseMaxPoints;
     this.effectiveMaxSignals = this.baseMaxSignals;
     this.sequencer = new FrameSequencer({
@@ -135,7 +137,13 @@ export class ScopeController {
             this.skippedSignalsValue += 1;
             continue;
           }
-          const rolling = new RollingSignal(resolution.id, mode, this.effectiveMaxPoints, this.windowSpan);
+          const rolling = new RollingSignal(
+            resolution.id,
+            mode,
+            this.effectiveMaxPoints,
+            this.retainAll ? 0 : this.windowSpan,
+            this.retainAll,
+          );
           slot = { signal: rolling, adapter: this.createAdapter(resolution.id, mode) };
           this.slots.set(resolution.id, slot);
           created = true;
@@ -192,6 +200,20 @@ export class ScopeController {
   }
 
   /**
+   * 页面（DOM 容器）卸载后重新挂载：只换绘制适配器，把已有曲线重画到新容器。
+   * RollingSignal 数据、slots 集合与 FrameSequencer 状态全部保留，帧序号连续。
+   */
+  reattach(): void {
+    for (const [id, slot] of this.slots) {
+      slot.adapter.destroy?.();
+      slot.adapter = this.createAdapter(id, slot.signal.mode);
+      slot.adapter.setData(slot.signal.data(), this.resetScales);
+      this.setAdapterShown(slot, this.selection.has(id));
+      this.adapterCallsValue += 1;
+    }
+  }
+
+  /**
    * 运行作业切换：清空滚动窗口与绘制实例，等待新作业的首帧重新建曲线。
    * 帧序号基准保持不变——会话层 Frame.seq 跨作业连续，重建排序器反而会造成缺口误判。
    */
@@ -207,10 +229,15 @@ export class ScopeController {
 
   private applyWindowPolicy(window?: FrameWindow): void {
     // 内核帧只可收紧上限；显示层不得放大或推导采样策略
-    const points = Math.min(this.baseMaxPoints, Math.max(1, window?.maxPoints ?? this.baseMaxPoints));
     const signals = Math.min(this.baseMaxSignals, Math.max(0, window?.maxSignals ?? this.baseMaxSignals));
-    this.effectiveMaxPoints = points;
     this.effectiveMaxSignals = signals;
+    if (this.retainAll) {
+      // 全量保留：忽略内核的 maxPoints 收紧，也不调用会裁剪数据的 setLimits
+      this.effectiveMaxPoints = this.baseMaxPoints;
+      return;
+    }
+    const points = Math.min(this.baseMaxPoints, Math.max(1, window?.maxPoints ?? this.baseMaxPoints));
+    this.effectiveMaxPoints = points;
     for (const slot of this.slots.values()) {
       slot.signal.setLimits(points, this.windowSpan);
     }

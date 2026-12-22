@@ -75,6 +75,60 @@ describe('createRunControlPanel', () => {
     expect(panel.element.childElementCount).toBe(0);
   });
 
+  it('停止时间输入：初值来自 stopTime，run 携带 stop 并回显停止时刻；清空表示不限', async () => {
+    const panel = createRunControlPanel(controller, { stopTime: 0.3 });
+    document.body.appendChild(panel.element);
+    const input = panel.element.querySelector('[data-testid="stop-time"]') as HTMLInputElement;
+    const runButton = panel.element.querySelector('button[data-cmd="run"]') as HTMLElement;
+    expect(input.type).toBe('number');
+    expect(input.step).toBe('any');
+    expect(input.value).toBe('0.3');
+    expect(panel.element.textContent).toContain('停止时间 t');
+
+    click(runButton);
+    await vi.waitFor(() => expect(server.commands.length).toBe(1), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(server.commands[0].message).toMatchObject({ kind: 'cmd', cmd: 'run', stop: 0.3 });
+    await vi.waitFor(() => expect(panel.status.textContent).toContain('停止于 t=0.3'), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(panel.status.textContent).toContain('run ack.seq=1');
+
+    input.value = '';
+    click(runButton);
+    await vi.waitFor(() => expect(server.commands.length).toBe(2), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect('stop' in server.commands[1].message).toBe(false);
+  });
+
+  it('停止时间非法值给出可见错误状态且不发送；非正初值输入框为空', async () => {
+    const diagnostics: Diagnostic[] = [];
+    const errors: Error[] = [];
+    const panel = createRunControlPanel(controller, {
+      stopTime: 0,
+      onDiagnostic: (d) => diagnostics.push(d),
+      onError: (e) => errors.push(e),
+    });
+    document.body.appendChild(panel.element);
+    const input = panel.element.querySelector('[data-testid="stop-time"]') as HTMLInputElement;
+    const runButton = panel.element.querySelector('button[data-cmd="run"]') as HTMLElement;
+    expect(input.value).toBe('');
+
+    input.value = '-1';
+    click(runButton);
+    expect(panel.status.textContent).toContain('停止时间');
+    expect(panel.status.textContent).toContain('有限正数');
+    expect(server.commands.length).toBe(0);
+    expect(controller.seq).toBe(0);
+    expect(diagnostics[0].code).toBe('E_PARAM');
+    expect(errors).toHaveLength(1);
+  });
+
   it('set_param 表单：可调源发送命令，非法目标本地拒绝并回显诊断', async () => {
     const diagnostics: Diagnostic[] = [];
     const panel = createRunControlPanel(controller, {

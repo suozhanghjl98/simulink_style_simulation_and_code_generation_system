@@ -35,6 +35,7 @@ interface QueuedCommand {
   cmd: RuntimeCommandType;
   name?: string;
   value?: number;
+  stop?: number;
   resolve: (result: AckResult) => void;
   reject: (error: Error) => void;
 }
@@ -258,6 +259,7 @@ export class FrameChannel {
       cmd: item.cmd,
       ...(item.name !== undefined ? { name: item.name } : {}),
       ...(item.value !== undefined ? { value: item.value } : {}),
+      ...(item.stop !== undefined ? { stop: item.stop } : {}),
     };
     try {
       this.socket.send(JSON.stringify(message));

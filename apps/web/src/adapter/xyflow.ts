@@ -33,7 +33,13 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import type { CanvasModel, PortSpec } from '@ode/contracts';
-import { GRID_SIZE } from './geometry';
+import {
+  DEFAULT_NODE_HEIGHT,
+  DEFAULT_NODE_WIDTH,
+  GRID_SIZE,
+  gridAlignedRect,
+  portAnchors,
+} from './geometry';
 import type { Point } from './geometry';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
@@ -63,11 +69,18 @@ export interface CanvasSelection {
   edgeIds: readonly string[];
 }
 
-/** 端口名与方向来自 BlockSpec.ports；坐标为节点内相对坐标 */
+/**
+ * 端口名、方向、锚点与端口文字全部来自 `flow.ports`（BlockSpec.ports 的派生），
+ * 绝不内置端口名清单。矩形严格由 `.ode-block` 的无圆角边框 + 量化尺寸保证。
+ */
 function OdeBlockNode({ data }: NodeProps): ReactElement {
   const flow = data as unknown as FlowNodeData;
   const ports = flow.ports ?? [];
-  const anchors = flow.anchors ?? {};
+  // selector 给出的相对锚点为准，缺失时用同一纯函数从端口签名补齐
+  const anchors: Record<string, Point> = {
+    ...portAnchors(ports, flow.width, flow.height),
+    ...(flow.anchors ?? {}),
+  };
   return createElement(
     'div',
     {
@@ -86,15 +99,32 @@ function OdeBlockNode({ data }: NodeProps): ReactElement {
       flow.icon ? `${flow.icon} ` : '',
       flow.label,
     ),
-    ...ports.map((port) => {
+    ...ports.flatMap((port) => {
+      const isOut = port.direction === 'out';
       const anchor = anchors[port.name] ?? { x: 0, y: 0 };
-      return createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
-        key: `${port.direction}:${port.name}`,
-        id: port.name,
-        type: port.direction === 'out' ? 'source' : 'target',
-        position: port.direction === 'out' ? Position.Right : Position.Left,
-        style: { top: anchor.y, left: anchor.x },
-      });
+      return [
+        // 内部紧邻端口的端口名文字
+        createElement(
+          'span',
+          {
+            key: `label:${port.direction}:${port.name}`,
+            className: `ode-port-label ode-port-label-${isOut ? 'out' : 'in'}`,
+            style: { top: anchor.y, ...(isOut ? { right: 6 } : { left: 6 }) },
+            'data-port-name': port.name,
+          },
+          port.name,
+        ),
+        // 明显的黑色小三角；inline top/left 让三角中心落在锚点上
+        createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
+          key: `handle:${port.direction}:${port.name}`,
+          id: port.name,
+          type: isOut ? 'source' : 'target',
+          position: isOut ? Position.Right : Position.Left,
+          className: `ode-port ode-port-${isOut ? 'out' : 'in'}`,
+          'data-port-name': port.name,
+          style: { top: anchor.y, left: anchor.x },
+        }),
+      ];
     }),
   );
 }
@@ -133,22 +163,30 @@ export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): Fl
   const selected = new Set(selection.nodeIds);
   return canvas.nodes.map((node): FlowNode => {
     const data = (node.data ?? {}) as unknown as Partial<FlowNodeData>;
+    // 最后一道网格约束：position/width/height/measured 全部由量化矩形给出，
+    // 保证矩形四角落在网格点上，且与 portAnchors 使用的 w/h 完全一致。
+    const rect = gridAlignedRect({
+      x: node.x,
+      y: node.y,
+      w: node.w ?? data.width ?? DEFAULT_NODE_WIDTH,
+      h: node.h ?? data.height ?? DEFAULT_NODE_HEIGHT,
+    });
     return {
       id: node.id,
       type: 'ode-block',
-      position: { x: node.x, y: node.y },
-      width: node.w,
-      height: node.h,
+      position: { x: rect.x, y: rect.y },
+      width: rect.w,
+      height: rect.h,
       // React Flow 13 以 measured 判定 nodesInitialized；未初始化时边渲染器不输出连线
-      measured: { width: node.w, height: node.h },
+      measured: { width: rect.w, height: rect.h },
       selected: selected.has(node.id),
       data: {
         label: data.label ?? node.id,
         blockType: data.blockType ?? data.type ?? '',
         ports: node.ports,
-        anchors: data.anchors ?? {},
-        width: node.w ?? data.width ?? 0,
-        height: node.h ?? data.height ?? 0,
+        anchors: portAnchors(node.ports, rect.w, rect.h),
+        width: rect.w,
+        height: rect.h,
         ...(data.style !== undefined ? { style: data.style } : {}),
         ...(data.icon !== undefined ? { icon: data.icon } : {}),
         ...(data.collapsed !== undefined ? { collapsed: data.collapsed } : {}),

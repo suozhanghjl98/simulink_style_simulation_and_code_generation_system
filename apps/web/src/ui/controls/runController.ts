@@ -6,7 +6,7 @@
  * set_param 的非法目标在本地拒绝（不发送、不消耗 seq），合法目标的生效
  * 时机由服务端 ack（帧边界）保证，并在结果中标注 effectiveAt。
  */
-import type { ExecutablePlan, SetParamResult } from '@ode/contracts';
+import { makeDiagnostic, type ExecutablePlan, type SetParamResult } from '@ode/contracts';
 import { FrameChannel } from './frameChannel';
 import {
   normalizeInputSources,
@@ -78,8 +78,17 @@ export class RunController {
     return this.channel.send('compile');
   }
 
-  run(): Promise<AckResult> {
-    return this.channel.send('run');
+  /** 空/缺省表示不限；非法值本地拒绝，不发送也不消耗 seq。 */
+  run(stop?: number): Promise<AckResult> {
+    if (stop === undefined) return this.channel.send('run');
+    if (!Number.isFinite(stop) || stop <= 0) {
+      return Promise.resolve({
+        seq: this.seq,
+        ok: false,
+        diagnostic: makeDiagnostic('E_PARAM', 'stop time must be a finite positive number', '/stop'),
+      });
+    }
+    return this.channel.send('run', { stop });
   }
 
   pause(): Promise<AckResult> {

@@ -2,7 +2,7 @@
  * T22 运行控制 UI：与 RunController 一一对应的按钮与 set_param 表单。
  * 用原生 DOM 构建（不引入 JSX / @xyflow/react，不触碰 ModelDocument）。
  */
-import type { Diagnostic } from '@ode/contracts';
+import { makeDiagnostic, type Diagnostic } from '@ode/contracts';
 import type { AckResult } from './types';
 import type { RunController } from './runController';
 
@@ -25,6 +25,8 @@ const BUTTONS: ReadonlyArray<{ action: Action; cmd: string; label: string }> = [
 
 export interface RunControlPanelOptions {
   document?: Document;
+  /** 停止时间初值；缺省/非正数表示不限（输入框为空） */
+  stopTime?: number;
   onDiagnostic?: (diagnostic: Diagnostic) => void;
   onError?: (error: Error) => void;
   /** 控制动作 ack 后的通知（装配层据此在作业切换时重置显示层状态） */
@@ -46,15 +48,49 @@ export function createRunControlPanel(
   status.textContent = 'idle';
 
   const bar = doc.createElement('div');
+
+  const stopLabel = doc.createElement('label');
+  stopLabel.textContent = '停止时间 t';
+  const stopInput = doc.createElement('input');
+  stopInput.type = 'number';
+  stopInput.step = 'any';
+  stopInput.setAttribute('data-testid', 'stop-time');
+  if (options.stopTime !== undefined && Number.isFinite(options.stopTime) && options.stopTime > 0) {
+    stopInput.value = String(options.stopTime);
+  }
+  stopLabel.appendChild(stopInput);
+  bar.appendChild(stopLabel);
+
   for (const { action, cmd, label } of BUTTONS) {
     const button = doc.createElement('button');
     button.type = 'button';
     button.textContent = label;
     button.setAttribute('data-cmd', cmd);
     button.addEventListener('click', () => {
-      void Promise.resolve(controller[action]())
+      let pending: Promise<AckResult>;
+      let successSuffix = '';
+      if (action === 'run') {
+        const raw = stopInput.value.trim();
+        if (raw === '') {
+          pending = controller.run();
+        } else {
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed) || parsed <= 0) {
+            status.textContent = 'run 停止时间必须是有限正数';
+            const err = new Error('stop time must be a finite positive number');
+            options.onDiagnostic?.(makeDiagnostic('E_PARAM', err.message, '/stop'));
+            options.onError?.(err);
+            return;
+          }
+          pending = controller.run(parsed);
+          successSuffix = ` 停止于 t=${String(parsed)}`;
+        }
+      } else {
+        pending = Promise.resolve(controller[action]());
+      }
+      void pending
         .then((ack) => {
-          status.textContent = `${cmd} ack.seq=${ack.seq}${ack.ok ? '' : ' 失败'}`;
+          status.textContent = `${cmd} ack.seq=${ack.seq}${ack.ok ? successSuffix : ' 失败'}`;
           options.onAction?.(cmd, ack);
           if (ack.diagnostic) options.onDiagnostic?.(ack.diagnostic);
         })

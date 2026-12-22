@@ -96,17 +96,37 @@
       .react-flow__attribution { display: none; }
       .react-flow__edge-path { stroke: #6b83ad; stroke-width: 1.6; }
       .react-flow__edge.selected .react-flow__edge-path { stroke: var(--accent); stroke-width: 2.4; }
+      /* 端口：明显的黑色小三角（尖端向右：入口指内部、出口指外部），无圆角无白底蓝框 */
       .react-flow__handle {
-        width: 9px; height: 9px; border-radius: 50%; background: #fff;
-        border: 2px solid var(--accent);
+        width: 12px; height: 12px; border: 0; border-radius: 0; background: #111;
       }
+      .ode-port.ode-port-in,
+      .ode-port.ode-port-out {
+        width: 12px; height: 12px; min-width: 12px; min-height: 12px;
+        border: 0; border-radius: 0; background: #111;
+        clip-path: polygon(0 0, 100% 50%, 0 100%);
+        /* 覆盖库的 translate(50%, -50%) 等定位变换，使三角中心恰好落在锚点 */
+        transform: translate(-50%, -50%);
+        filter: drop-shadow(0 0 1px rgba(255, 255, 255, .95));
+        z-index: 3;
+      }
+      .ode-port-label {
+        position: absolute; transform: translateY(-50%);
+        font-size: 11px; font-weight: 600; line-height: 1; color: #111;
+        background: rgba(255, 255, 255, .88); padding: 1px 3px;
+        white-space: nowrap; pointer-events: none; z-index: 2;
+      }
+      .ode-port-label-in { left: 6px; }
+      .ode-port-label-out { right: 6px; }
+      /* 严格矩形：四角为网格点，不使用圆角/胶囊/变形 */
       .ode-block {
-        border: 1px solid #7d8fb3; border-radius: 7px; background: #fff;
+        border: 1px solid #7d8fb3; border-radius: 0; background: #fff;
         box-shadow: 0 2px 5px rgba(27, 35, 51, .10); display: flex;
         align-items: center; justify-content: center; flex-direction: column;
         font-size: 12px; font-weight: 600; color: #24324c; overflow: visible;
       }
-      .ode-block-label { padding: 0 8px; text-align: center; line-height: 1.35; }
+      /* 中央标题留出左右空档，不与端口名文字重叠 */
+      .ode-block-label { padding: 0 24px; text-align: center; line-height: 1.35; }
       .ode-block[data-block-type="Integrator"] { background: #eaf3ff; border-color: #4b83d6; }
       .ode-block[data-block-type="UnitDelay"] { background: #f0ecff; border-color: #8b6fd6; }
       .ode-block[data-block-type="ZOH"] { background: #fff4e6; border-color: #dda24b; }

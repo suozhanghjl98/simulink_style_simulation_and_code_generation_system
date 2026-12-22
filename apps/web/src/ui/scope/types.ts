@@ -32,6 +32,11 @@ export interface ScopeOptions {
   createAdapter: ScopeAdapterFactory;
   /** 每条曲线保留的最大点数（滚动窗口，按点数）。默认 4096 */
   maxPoints?: number;
+  /**
+   * 保留全部绘图数据直到下一次运行（reset）。
+   * true 时使用可增长列存储，忽略点数/时间跨度的滚动裁剪；默认 false 保持既有有界窗口行为。
+   */
+  retainAll?: boolean;
   /** 滚动窗口的仿真时间跨度；0 / 缺省表示不按时间裁剪。不能由前端推导，只能配置 */
   windowSpan?: number;
   /** 同时显示的曲线数上限，防止帧内任意 id 无界增长。默认 32 */

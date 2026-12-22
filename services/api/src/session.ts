@@ -23,6 +23,8 @@ export interface WsSessionOptions {
   compileJobs: CompileJobManager;
   runJobs: RunJobManager;
   getConfig: (modelId: string) => SolverConfig;
+  /** 持久化本次运行使用的 SolverConfig（与 HTTP config 路由共用 store） */
+  setConfig?: (modelId: string, config: SolverConfig) => void;
   /** 是否存在正在产帧的运行作业（决定空闲时立即 flush 边界） */
   framesInFlight?: () => boolean;
 }
@@ -58,6 +60,7 @@ export class WsSession {
   private readonly compileJobs: CompileJobManager;
   private readonly runJobs: RunJobManager;
   private readonly getConfig: (modelId: string) => SolverConfig;
+  private readonly setConfig?: (modelId: string, config: SolverConfig) => void;
   private readonly framesInFlight?: () => boolean;
   private closed = false;
   /** 会话内帧序号：跨运行作业连续，新页面始终从 0 开始 */
@@ -70,6 +73,7 @@ export class WsSession {
     this.compileJobs = options.compileJobs;
     this.runJobs = options.runJobs;
     this.getConfig = options.getConfig;
+    this.setConfig = options.setConfig;
     this.framesInFlight = options.framesInFlight;
     this.queue = new FrameBoundaryQueue(
       (cmd) => this.apply(cmd),
@@ -121,7 +125,7 @@ export class WsSession {
       case 'compile':
         return this.applyCompile();
       case 'run':
-        return this.applyRun();
+        return this.applyRun(cmd);
       case 'pause':
         return this.applySimple('pause');
       case 'resume':
@@ -171,7 +175,19 @@ export class WsSession {
     return { ok: true };
   }
 
-  private async applyRun(): Promise<CommandEffect> {
+  /** run 携带 stop 时覆盖停止时间；不带 stop 表示清除既有停止时间（不限）。 */
+  private async applyRun(cmd: ControlMessage): Promise<CommandEffect> {
+    const config: SolverConfig = { ...this.getConfig(this.modelId) };
+    delete config.stop;
+    if (cmd.stop !== undefined) {
+      if (!Number.isFinite(cmd.stop) || cmd.stop <= 0) {
+        return {
+          ok: false,
+          diagnostic: makeDiagnostic('E_PARAM', 'stop time must be a finite positive number', '/stop'),
+        };
+      }
+      config.stop = cmd.stop;
+    }
     let job = this.compileJobs
       .list()
       .find((record) => record.request.modelId === this.modelId && record.status === 'succeeded');
@@ -184,7 +200,8 @@ export class WsSession {
     }
     if (!job) return { ok: false, diagnostic: makeDiagnostic('E_SCHEMA', 'compile job missing', '/compile') };
     try {
-      await this.runJobs.start(this.modelId, job.id, job.result?.executable, this.getConfig(this.modelId));
+      this.setConfig?.(this.modelId, config);
+      await this.runJobs.start(this.modelId, job.id, job.result?.executable, config);
       return { ok: true };
     } catch (error) {
       return {

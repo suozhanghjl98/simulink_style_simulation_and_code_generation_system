@@ -107,6 +107,8 @@ export function createAppServices(
   const scope = new ScopeController({
     // 构造时数据为空，uPlot 需每帧重算比例尺才能把曲线落到画布内
     resetScales: true,
+    // 结果页保留完整曲线，切页不清数据
+    retainAll: true,
     createAdapter: (signalId, mode) => {
       const host = holder.scopeHost;
       // 挂载前的帧只走协议校验，不创建绘制实例
@@ -133,6 +135,7 @@ export function createAppServices(
   });
   const runPanel = createRunControlPanel(controller, {
     document: doc,
+    stopTime: store.getDocument().semantic.config?.solver?.stop,
     onDiagnostic: (diagnostic) => holder.inspector?.showDiagnostics([diagnostic]),
     // 新的运行作业会从 t=0 重新计时；先清掉上一作业的滚动窗口，避免 x 列非单调
     onAction: (cmd, ack) => {
@@ -316,8 +319,7 @@ function ControlsHost(props: { services: AppServices }): ReactElement {
 
 /**
  * 示波器绘制实例的目标容器。
- * 页面切换时销毁旧绘制实例：控制面板在未挂载结果页期间到达的帧会创建哑适配器并缓存，
- * 若不重置，切回结果页后永远不会再建真正的 uPlot 画布。
+ * 页面切走时不清数据，切回时以新 DOM 容器重画已有曲线。
  * ref 用 useCallback 稳定，避免每次重渲染被 React 反复 attach/detach。
  */
 function ScopeHost(props: { services: AppServices }): ReactElement {
@@ -325,7 +327,7 @@ function ScopeHost(props: { services: AppServices }): ReactElement {
     const previous = props.services.holder.scopeHost;
     const next = element ?? undefined;
     props.services.holder.scopeHost = next;
-    if (previous !== next) props.services.scope.reset();
+    if (previous !== next && next) props.services.scope.reattach();
   }, [props.services]);
   return createElement('div', {
     ref: setHost,
@@ -497,9 +499,9 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
         'ol',
         { className: 'help-list' },
         createElement('li', null, '先点「编译」，确认模型无诊断错误。'),
-        createElement('li', null, '点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
+        createElement('li', null, '设置「停止时间 t」（留空为不限），点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
         createElement('li', null, '「设置参数」修改可调输入源，变更在帧边界生效。'),
-        createElement('li', null, '切到「结果展示」页查看示波器波形。'),
+        createElement('li', null, '切到「结果展示」页查看示波器波形；波形保留全部数据，直到下一次运行，切换页面不丢失。'),
       ),
     ),
   );

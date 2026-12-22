@@ -46,8 +46,39 @@ export function quantizePoints(
 
 /** 默认尺寸：始终量化，且不小于一个网格 */
 function quantizedSize(value: number | undefined, fallback: number, grid: number): number {
-  const size = quantizeToGrid(value ?? fallback, grid);
+  const size = quantizeToGrid(value ?? quantizeToGrid(fallback, grid), grid);
   return Math.max(grid, size);
+}
+
+/** 有效网格步长：非法值回退到 GRID_SIZE */
+function gridStep(grid: number | undefined): number {
+  return Number.isFinite(grid) && (grid as number) > 0 ? (grid as number) : GRID_SIZE;
+}
+
+/**
+ * 严格矩形对齐：把 x、y 与右下角 (x+w, y+h) 分别量化到网格点，
+ * 再由四个网格点反推 w/h，因此矩形四角恰好落在网格点上（不存在圆角/变形）。
+ */
+export function gridAlignedRect(rect: Rect, grid: number = GRID_SIZE): Rect {
+  const step = gridStep(grid);
+  const x = quantizeToGrid(rect.x, step);
+  const y = quantizeToGrid(rect.y, step);
+  const right = quantizeToGrid(rect.x + rect.w, step);
+  const bottom = quantizeToGrid(rect.y + rect.h, step);
+  return {
+    x,
+    y,
+    w: Math.max(step, right - x),
+    h: Math.max(step, bottom - y),
+  };
+}
+
+/** 四角是否全部落在网格点上（供画布层与测试共用的纯判定） */
+export function isGridAlignedRect(rect: Rect, grid: number = GRID_SIZE): boolean {
+  const step = gridStep(grid);
+  return [rect.x, rect.y, rect.x + rect.w, rect.y + rect.h].every(
+    (value) => Number.isFinite(value) && value % step === 0,
+  );
 }
 
 export function normalizedRect(
@@ -55,15 +86,16 @@ export function normalizedRect(
   fallback: Rect,
   grid: number = GRID_SIZE,
 ): Rect {
-  const position = quantizePoint(
-    { x: node?.x ?? fallback.x, y: node?.y ?? fallback.y },
-    grid,
+  const step = gridStep(grid);
+  return gridAlignedRect(
+    {
+      x: node?.x ?? fallback.x,
+      y: node?.y ?? fallback.y,
+      w: quantizedSize(node?.w, fallback.w, step),
+      h: quantizedSize(node?.h, fallback.h, step),
+    },
+    step,
   );
-  return {
-    ...position,
-    w: quantizedSize(node?.w, fallback.w, grid),
-    h: quantizedSize(node?.h, fallback.h, grid),
-  };
 }
 
 /**
@@ -79,18 +111,18 @@ export function defaultGridLayout(
   ids.forEach((id, index) => {
     const column = index % GRID_COLUMNS;
     const row = Math.floor(index / GRID_COLUMNS);
-    const point = quantizePoint(
-      {
-        x: GRID_ORIGIN_X + column * GRID_STEP_X,
-        y: GRID_ORIGIN_Y + row * GRID_STEP_Y,
-      },
-      grid,
+    layout.set(
+      id,
+      gridAlignedRect(
+        {
+          x: GRID_ORIGIN_X + column * GRID_STEP_X,
+          y: GRID_ORIGIN_Y + row * GRID_STEP_Y,
+          w: quantizedSize(undefined, DEFAULT_NODE_WIDTH, gridStep(grid)),
+          h: quantizedSize(undefined, DEFAULT_NODE_HEIGHT, gridStep(grid)),
+        },
+        gridStep(grid),
+      ),
     );
-    layout.set(id, {
-      ...point,
-      w: quantizedSize(undefined, DEFAULT_NODE_WIDTH, grid),
-      h: quantizedSize(undefined, DEFAULT_NODE_HEIGHT, grid),
-    });
   });
   return layout;
 }

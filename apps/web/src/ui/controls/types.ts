@@ -54,7 +54,7 @@ export type FrameListener = (frame: Frame) => void;
 export type AckListener = (ack: AckMessage) => void;
 export type StateListener = (state: ChannelState) => void;
 
-/** send 的额外字段只允许 name/value（set_param 用），与 ControlMessage 一致。 */
-export type CommandExtras = Pick<ControlMessage, 'name' | 'value'>;
+/** send 的额外字段只允许 name/value/stop，与 ControlMessage 一致。 */
+export type CommandExtras = Pick<ControlMessage, 'name' | 'value' | 'stop'>;
 
 export type { RuntimeCommandType };

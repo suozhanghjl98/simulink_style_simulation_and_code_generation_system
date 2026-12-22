@@ -107,7 +107,7 @@ const server = await createApiServer({
   autoLoop: true,
   frameIntervalMs: 60,
   batchSteps: 8,
-  frameWindow: { maxSignals: 8, maxPoints: 512 },
+  frameWindow: { maxSignals: 8 },
   // Fastify 启动后不可再添加路由，所有静态与观测接口必须在 listen 前注册
   beforeListen: (app, context) => {
     app.get('/api/demo-model', async () => demoDocument);

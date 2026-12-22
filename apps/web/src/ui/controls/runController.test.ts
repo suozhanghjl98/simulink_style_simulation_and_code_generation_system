@@ -128,6 +128,30 @@ describe('RunController', () => {
     ]);
   });
 
+  it('run(stop) 携带停止时间；非法值本地拒绝且不发送、不消耗 seq', async () => {
+    const before = controller.seq;
+    for (const value of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const denied = await controller.run(value);
+      expect(denied.ok).toBe(false);
+      expect(denied.seq).toBe(before);
+      expect(denied.diagnostic?.code).toBe('E_PARAM');
+      expect(denied.diagnostic?.path).toBe('/stop');
+      expect(denied.diagnostic?.message).toContain('finite positive');
+    }
+    expect(server.commands.length).toBe(0);
+    expect(server.acks.length).toBe(0);
+    expect(controller.seq).toBe(before);
+
+    const result = await controller.run(0.3);
+    expect(result.ok).toBe(true);
+    expect(result.seq).toBe(1);
+    expect(server.commands[0].message).toMatchObject({ kind: 'cmd', cmd: 'run', stop: 0.3 });
+    const unlimited = await controller.run();
+    expect(unlimited.ok).toBe(true);
+    expect(unlimited.seq).toBe(2);
+    expect('stop' in server.commands[1].message).toBe(false);
+  });
+
   it('后端 E_RATE 诊断（改 h）由 ack.ok=false 回传，不标注帧边界生效', async () => {
     const diagnostic: Diagnostic = {
       code: 'E_RATE',
