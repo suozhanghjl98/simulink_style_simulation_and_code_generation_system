@@ -1,0 +1,178 @@
+{
+  "caseId": "discrete-references-continuous",
+  "description": "离散反向闭包遇到 Integrator 输出端：C3 阻断",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_discrete_references_continuous",
+    "name": "discrete-references-continuous",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "i1",
+          "type": "Integrator",
+          "params": {
+            "x0": 1
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return mul(u, const.kp);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "i1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "i1",
+            "port": "dx"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "kp": 0.5
+        },
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 190,
+          "y": 150,
+          "w": 64,
+          "h": 48,
+          "style": "c3-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 390,
+          "y": 210,
+          "w": 64,
+          "h": 48,
+          "style": "c3-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 590,
+          "y": 150,
+          "w": 64,
+          "h": 48,
+          "style": "c3-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              254,
+              174
+            ],
+            [
+              350,
+              174
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              454,
+              234
+            ],
+            [
+              550,
+              234
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "c3",
+          "x": 110,
+          "y": 110
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [
+    "E_DISCRETE_SRC"
+  ],
+  "goldenApplicable": false,
+  "golden": {
+    "semanticHash": "a7ba03fe9b6479717803a8a9d8678a9cee4889eeba4620ebf2eb5ea291a31202",
+    "computePlanHash": "<pending>",
+    "executablePlanHash": "<pending>",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A5"
+    ]
+  }
+}

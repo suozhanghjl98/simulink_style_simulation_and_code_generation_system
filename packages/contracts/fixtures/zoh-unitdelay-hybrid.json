@@ -1,0 +1,177 @@
+{
+  "caseId": "zoh-unitdelay-hybrid",
+  "description": "ZOH + 1/z 混合闭环：节拍处锁存/写回，区间内 ZOH 输出恒定",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_zoh_unitdelay_hybrid",
+    "name": "zoh-unitdelay-hybrid",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "z1",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.02
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(mul(u, const.kp), 1);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "z1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "z1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "kp": 0.5
+        },
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 140,
+          "y": 100,
+          "w": 64,
+          "h": 48,
+          "style": "hybrid-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 340,
+          "y": 160,
+          "w": 64,
+          "h": 48,
+          "style": "hybrid-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 540,
+          "y": 100,
+          "w": 64,
+          "h": 48,
+          "style": "hybrid-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              204,
+              124
+            ],
+            [
+              300,
+              124
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              404,
+              184
+            ],
+            [
+              500,
+              184
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "hybrid",
+          "x": 60,
+          "y": 60
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "904a092b0eb65391902c8a869ac43911e9b8a7941eb02a7339d5897fd8f5b0fb",
+    "computePlanHash": "71971390f2260149a59f305cb1662760ba4ab95799d136f3a4e880c2fc2e83db",
+    "executablePlanHash": "e7411e968080cd143492d71209b74d4d33fbdef73a1a44346a2e52dc0ee47148",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A2",
+      "A5"
+    ]
+  }
+}

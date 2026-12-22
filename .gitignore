@@ -1,0 +1,12 @@
+# 依赖与构建产物
+node_modules/
+apps/web/dist/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 本地工具与日志
+.workbuddy/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,247 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 880" width="1280" height="880" role="img" aria-labelledby="archTitle archDesc">
+  <title id="archTitle">Simulink 风格电机控制仿真与代码生成系统总体架构</title>
+  <desc id="archDesc">从 Web 建模前端、API 服务、模型编译器与代码生成工具链，到 C++ 仿真内核及数据工件层的分层架构。</desc>
+
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "Segoe UI", "PingFang SC", "Noto Sans SC", Arial, sans-serif; fill: #172033; }
+      .title { font-size: 20px; font-weight: 700; letter-spacing: 0.2px; }
+      .box-title { font-size: 15px; font-weight: 700; }
+      .note { font-size: 12px; fill: #66758C; }
+      .card-title { font-size: 13px; font-weight: 700; }
+      .card-sub { font-size: 11.5px; fill: #56647A; }
+      .mini-title { font-size: 12px; font-weight: 700; }
+      .mini-sub { font-size: 10.5px; fill: #56647A; }
+      .pill { font-size: 12px; font-weight: 600; }
+      .small-note { font-size: 11px; fill: #66758C; }
+      .label { font-size: 11.5px; font-weight: 600; }
+    </style>
+
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#1B2B4B" flood-opacity="0.07"/>
+    </filter>
+
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowSmall" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6B4BC2"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#B8621B"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect x="0" y="0" width="1280" height="880" fill="#F5F7FB"/>
+  <text x="32" y="33" class="title">Simulink 风格电机控制仿真与代码生成系统 — 总体架构</text>
+  <text x="1248" y="33" text-anchor="end" class="note">模块化单体 · 类型化中间表示 · 双后端（仿真 / 代码生成）</text>
+
+  <!-- ===================== Web Studio ===================== -->
+  <rect x="32" y="54" width="1216" height="122" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="32" y="54" width="7" height="122" rx="3.5" fill="#2F5FD0"/>
+  <text x="56" y="82" class="box-title" fill="#1F3F99">Web Studio · 建模与验证前端</text>
+  <text x="1224" y="82" text-anchor="end" class="note">React + TypeScript + AntV X6</text>
+
+  <g>
+    <rect x="52" y="96" width="282" height="64" rx="8" fill="#F7F9FE" stroke="#E2E8F4"/>
+    <text x="68" y="118" class="card-title" fill="#213B7A">图形化建模</text>
+    <text x="68" y="138" class="card-sub">画布 · 连线 · 子系统 · 块库</text>
+
+    <rect x="350" y="96" width="282" height="64" rx="8" fill="#F7F9FE" stroke="#E2E8F4"/>
+    <text x="366" y="118" class="card-title" fill="#213B7A">参数与数据字典</text>
+    <text x="366" y="138" class="card-sub">参数表达式 · 单位 · 参数集</text>
+
+    <rect x="648" y="96" width="282" height="64" rx="8" fill="#F7F9FE" stroke="#E2E8F4"/>
+    <text x="664" y="118" class="card-title" fill="#213B7A">示波器与分析</text>
+    <text x="664" y="138" class="card-sub">时域 · XY · FFT · 游标</text>
+
+    <rect x="946" y="96" width="282" height="64" rx="8" fill="#F7F9FE" stroke="#E2E8F4"/>
+    <text x="962" y="118" class="card-title" fill="#213B7A">代码与报告</text>
+    <text x="962" y="138" class="card-sub">C 浏览 · 追溯 · SIL 报告</text>
+  </g>
+
+  <!-- Web <-> API -->
+  <line x1="628" y1="179" x2="628" y2="211" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="642" y1="212" x2="642" y2="180" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="658" y="200" class="small-note">REST / WebSocket</text>
+
+  <!-- ===================== API Service ===================== -->
+  <rect x="32" y="216" width="1216" height="82" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="32" y="216" width="7" height="82" rx="3.5" fill="#168078"/>
+  <text x="56" y="242" class="box-title" fill="#0F6B64">API 服务 · 项目与作业编排</text>
+  <text x="1224" y="242" text-anchor="end" class="note">FastAPI · Pydantic · REST / WebSocket</text>
+
+  <g>
+    <rect x="52" y="254" width="214" height="30" rx="7" fill="#EAF7F4" stroke="#CBE8E2"/>
+    <text x="159" y="274" text-anchor="middle" class="pill" fill="#145E58">项目 / 模型版本 / 数据字典</text>
+
+    <rect x="280" y="254" width="214" height="30" rx="7" fill="#EAF7F4" stroke="#CBE8E2"/>
+    <text x="387" y="274" text-anchor="middle" class="pill" fill="#145E58">运行与代码生成作业</text>
+
+    <rect x="508" y="254" width="238" height="30" rx="7" fill="#EAF7F4" stroke="#CBE8E2"/>
+    <text x="627" y="274" text-anchor="middle" class="pill" fill="#145E58">作业队列 / 工作进程</text>
+
+    <rect x="760" y="254" width="238" height="30" rx="7" fill="#EAF7F4" stroke="#CBE8E2"/>
+    <text x="879" y="274" text-anchor="middle" class="pill" fill="#145E58">事件 / 波形流（WS）</text>
+
+    <rect x="1012" y="254" width="212" height="30" rx="7" fill="#EAF7F4" stroke="#CBE8E2"/>
+    <text x="1118" y="274" text-anchor="middle" class="pill" fill="#145E58">工件与报告索引</text>
+  </g>
+
+  <!-- API -> Compiler / Codegen -->
+  <line x1="280" y1="300" x2="280" y2="336" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="291" y="323" class="small-note">编译 / 仿真作业</text>
+  <line x1="956" y1="300" x2="956" y2="336" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="967" y="323" class="small-note">代码生成作业</text>
+
+  <!-- ===================== Model Compiler ===================== -->
+  <rect x="32" y="340" width="560" height="200" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="32" y="340" width="7" height="200" rx="3.5" fill="#6B4BC2"/>
+  <text x="56" y="368" class="box-title" fill="#5336A8">模型编译器（Python）</text>
+  <text x="572" y="368" text-anchor="end" class="note">校验 · 展开 · 推导 · 调度</text>
+
+  <g>
+    <rect x="52" y="384" width="156" height="64" rx="8" fill="#F5F1FC" stroke="#DFD5F4"/>
+    <text x="130" y="407" text-anchor="middle" class="mini-title" fill="#4A3192">校验 / 参数解析</text>
+    <text x="130" y="428" text-anchor="middle" class="mini-sub">Schema · 数据字典</text>
+    <line x1="210" y1="416" x2="231" y2="416" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrowSmall)"/>
+
+    <rect x="234" y="384" width="156" height="64" rx="8" fill="#F5F1FC" stroke="#DFD5F4"/>
+    <text x="312" y="407" text-anchor="middle" class="mini-title" fill="#4A3192">展开 / 推导</text>
+    <text x="312" y="428" text-anchor="middle" class="mini-sub">层次 / 类型 / 量纲 / 采样率</text>
+    <line x1="392" y1="416" x2="413" y2="416" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrowSmall)"/>
+
+    <rect x="416" y="384" width="156" height="64" rx="8" fill="#F5F1FC" stroke="#DFD5F4"/>
+    <text x="494" y="407" text-anchor="middle" class="mini-title" fill="#4A3192">排序 / 调度</text>
+    <text x="494" y="428" text-anchor="middle" class="mini-sub">直通 / 代数环 / 速率域</text>
+  </g>
+
+  <!-- bracket to outputs -->
+  <path d="M 494 448 L 494 460 M 494 460 L 173 460 M 173 460 L 173 471" fill="none" stroke="#6B4BC2" stroke-width="1.6" marker-end="url(#arrowPurple)"/>
+  <path d="M 444 460 L 444 471" fill="none" stroke="#6B4BC2" stroke-width="1.6" marker-end="url(#arrowPurple)"/>
+
+  <g>
+    <rect x="52" y="474" width="242" height="48" rx="8" fill="#F5F1FC" stroke="#D4C7EF"/>
+    <text x="64" y="495" class="card-title" fill="#4A3192">SimPlan</text>
+    <text x="64" y="514" class="mini-sub">扁平调度计划 → 仿真内核</text>
+
+    <rect x="316" y="474" width="256" height="48" rx="8" fill="#F5F1FC" stroke="#D4C7EF"/>
+    <text x="328" y="495" class="card-title" fill="#4A3192">TargetIR</text>
+    <text x="328" y="514" class="mini-sub">控制器类型化计算图 → 代码生成</text>
+  </g>
+
+  <!-- TargetIR arrow between boxes -->
+  <line x1="594" y1="500" x2="660" y2="500" stroke="#B8621B" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+  <text x="627" y="490" text-anchor="middle" class="label" fill="#9A5214">TargetIR</text>
+
+  <!-- ===================== Codegen ===================== -->
+  <rect x="664" y="340" width="584" height="200" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="664" y="340" width="7" height="200" rx="3.5" fill="#B8621B"/>
+  <text x="688" y="368" class="box-title" fill="#9A5214">代码生成与目标工具链</text>
+  <text x="1224" y="368" text-anchor="end" class="note">TargetIR + Target Pack</text>
+
+  <g>
+    <rect x="684" y="386" width="122" height="72" rx="8" fill="#FDF5EB" stroke="#F0DCC4"/>
+    <text x="745" y="408" text-anchor="middle" class="mini-title" fill="#8A4A12">区域提取</text>
+    <text x="745" y="426" text-anchor="middle" class="mini-sub">能力检查</text>
+    <text x="745" y="443" text-anchor="middle" class="mini-sub">接口结构体</text>
+    <line x1="807" y1="422" x2="821" y2="422" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrowSmall)"/>
+
+    <rect x="824" y="386" width="122" height="72" rx="8" fill="#FDF5EB" stroke="#F0DCC4"/>
+    <text x="885" y="408" text-anchor="middle" class="mini-title" fill="#8A4A12">优化 + 生成</text>
+    <text x="885" y="426" text-anchor="middle" class="mini-sub">常量折叠 / CSE</text>
+    <text x="885" y="443" text-anchor="middle" class="mini-sub">C99 AST 打印</text>
+    <line x1="947" y1="422" x2="961" y2="422" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrowSmall)"/>
+
+    <rect x="964" y="386" width="122" height="72" rx="8" fill="#FDF5EB" stroke="#F0DCC4"/>
+    <text x="1025" y="408" text-anchor="middle" class="mini-title" fill="#8A4A12">Target Pack</text>
+    <text x="1025" y="426" text-anchor="middle" class="mini-sub">HAL 时序胶水</text>
+    <text x="1025" y="443" text-anchor="middle" class="mini-sub">交叉编译</text>
+    <line x1="1087" y1="422" x2="1101" y2="422" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrowSmall)"/>
+
+    <rect x="1104" y="386" width="122" height="72" rx="8" fill="#FDF5EB" stroke="#F0DCC4"/>
+    <text x="1165" y="408" text-anchor="middle" class="mini-title" fill="#8A4A12">SIL / 验证</text>
+    <text x="1165" y="426" text-anchor="middle" class="mini-sub">主机编译</text>
+    <text x="1165" y="443" text-anchor="middle" class="mini-sub">背靠背比对</text>
+  </g>
+
+  <rect x="684" y="476" width="542" height="44" rx="8" fill="#FDF5EB" stroke="#F0DCC4"/>
+  <text x="955" y="502" text-anchor="middle" class="mini-sub" fill="#7A4A1E">构建产物：model.c/.h · .elf/.map · 代码报告 · SIL 等价性报告</text>
+
+  <!-- Compiler -> Kernel (SimPlan) -->
+  <line x1="173" y1="540" x2="173" y2="608" stroke="#6B4BC2" stroke-width="1.8" marker-end="url(#arrowPurple)"/>
+  <text x="184" y="562" class="label" fill="#5336A8">SimPlan → 仿真</text>
+
+  <!-- Codegen -> Kernel (SIL) dashed -->
+  <line x1="708" y1="540" x2="708" y2="608" stroke="#B8621B" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrowAmber)"/>
+  <text x="698" y="562" text-anchor="end" class="label" fill="#9A5214">SIL 复用被控对象内核</text>
+
+  <!-- ===================== Simulation Kernel ===================== -->
+  <rect x="32" y="612" width="744" height="182" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="32" y="612" width="7" height="182" rx="3.5" fill="#B23A48"/>
+  <text x="56" y="640" class="box-title" fill="#8F2B38">C++20 仿真内核 / Worker</text>
+  <text x="752" y="640" text-anchor="end" class="note">加载 SimPlan · 确定性执行</text>
+
+  <g>
+    <rect x="52" y="654" width="164" height="78" rx="8" fill="#FBF1F3" stroke="#EFD6DA"/>
+    <text x="134" y="678" text-anchor="middle" class="mini-title" fill="#8F2B38">调度器</text>
+    <text x="134" y="698" text-anchor="middle" class="mini-sub">多速率任务</text>
+    <text x="134" y="715" text-anchor="middle" class="mini-sub">确定性执行顺序</text>
+
+    <rect x="230" y="654" width="164" height="78" rx="8" fill="#FBF1F3" stroke="#EFD6DA"/>
+    <text x="312" y="678" text-anchor="middle" class="mini-title" fill="#8F2B38">定步长求解器</text>
+    <text x="312" y="698" text-anchor="middle" class="mini-sub">RK4 / Euler / Heun</text>
+    <text x="312" y="715" text-anchor="middle" class="mini-sub">离散输出 ZOH 保持</text>
+
+    <rect x="408" y="654" width="164" height="78" rx="8" fill="#FBF1F3" stroke="#EFD6DA"/>
+    <text x="490" y="678" text-anchor="middle" class="mini-title" fill="#8F2B38">块内核库</text>
+    <text x="490" y="698" text-anchor="middle" class="mini-sub">C 内核 · double / float</text>
+    <text x="490" y="715" text-anchor="middle" class="mini-sub">电机 / 控制 / 观测器</text>
+
+    <rect x="586" y="654" width="164" height="78" rx="8" fill="#FBF1F3" stroke="#EFD6DA"/>
+    <text x="668" y="678" text-anchor="middle" class="mini-title" fill="#8F2B38">记录与流式输出</text>
+    <text x="668" y="698" text-anchor="middle" class="mini-sub">全分辨率归档</text>
+    <text x="668" y="715" text-anchor="middle" class="mini-sub">min / max 降采样预览</text>
+  </g>
+
+  <rect x="52" y="742" width="698" height="36" rx="8" fill="#F9E9EC" stroke="#EFD6DA"/>
+  <text x="64" y="765" class="mini-sub" fill="#7B4B53">SIL 模式：加载生成代码编译出的主机共享库，替换控制器区域参与闭环</text>
+
+  <!-- ===================== Data / Artifacts / Toolchain ===================== -->
+  <rect x="808" y="612" width="440" height="182" rx="12" fill="#FFFFFF" stroke="#D7DEEA" filter="url(#shadow)"/>
+  <rect x="808" y="612" width="7" height="182" rx="3.5" fill="#475569"/>
+  <text x="832" y="640" class="box-title" fill="#334155">数据、工件与工具链</text>
+  <text x="1224" y="640" text-anchor="end" class="note">内容寻址 · 版本留存</text>
+
+  <g>
+    <rect x="828" y="654" width="192" height="52" rx="8" fill="#F1F5F9" stroke="#DCE4EC"/>
+    <text x="842" y="674" class="mini-title" fill="#334155">PostgreSQL / SQLite</text>
+    <text x="842" y="691" class="mini-sub">项目 · 版本 · 运行清单</text>
+
+    <rect x="1036" y="654" width="192" height="52" rx="8" fill="#F1F5F9" stroke="#DCE4EC"/>
+    <text x="1050" y="674" class="mini-title" fill="#334155">对象存储 / 文件系统</text>
+    <text x="1050" y="691" class="mini-sub">模型快照 · 波形 · 工件</text>
+
+    <rect x="828" y="714" width="192" height="52" rx="8" fill="#F1F5F9" stroke="#DCE4EC"/>
+    <text x="842" y="734" class="mini-title" fill="#334155">构建与验证产物</text>
+    <text x="842" y="751" class="mini-sub">.elf / .map · C 源码 · 报告</text>
+
+    <rect x="1036" y="714" width="192" height="52" rx="8" fill="#F1F5F9" stroke="#DCE4EC"/>
+    <text x="1050" y="734" class="mini-title" fill="#334155">编译沙箱与工具链</text>
+    <text x="1050" y="751" class="mini-sub">arm-none-eabi-gcc · TI CGT</text>
+  </g>
+
+  <!-- Kernel <-> Storage -->
+  <line x1="781" y1="704" x2="803" y2="704" stroke="#64748B" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+
+  <!-- legend -->
+  <line x1="32" y1="840" x2="68" y2="840" stroke="#64748B" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="78" y="844" class="small-note">请求 / 数据流</text>
+  <line x1="190" y1="840" x2="226" y2="840" stroke="#B8621B" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrowAmber)"/>
+  <text x="236" y="844" class="small-note">代码生成与 SIL 复用</text>
+  <text x="1248" y="844" text-anchor="end" class="small-note">版本化契约：ModelDocument · SimPlan · TargetIR · Block Pack · Target Pack</text>
+</svg>

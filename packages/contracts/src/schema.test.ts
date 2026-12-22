@@ -1,0 +1,230 @@
+import { describe, expect, it } from 'vitest';
+import {
+  SCHEMA_NAMES,
+  createValidator,
+  formatViolations,
+  getSchema,
+  requiredFields,
+  validateComputePlan,
+  validateExecutablePlan,
+  validateFrame,
+  validateModelDocument,
+  validateSchema,
+} from './schema';
+import type { ComputePlan, ExecutablePlan, Frame, ModelDocument } from './index';
+
+/** 与 02 号 1.2.1 / 1.2.4 / 1.2.6 的示例同形的正例夹具 */
+const semantic = {
+  blocks: [
+    { id: 'b1', type: 'Integrator', params: { x0: 0 } },
+    { id: 'b2', type: 'Compute', params: { expr: '-a * x1 - b * x0 + u' } },
+    { id: 'b3', type: 'ZOH', params: { samplePeriod: 'T' } },
+    { id: 'b4', type: 'UnitDelay', params: { x0: 0, samplePeriod: 'T' } },
+    { id: 'g1', type: 'Goto', params: { tag: 'x0' } },
+    { id: 'f1', type: 'From', params: { tag: 'x0' } },
+  ],
+  lines: [
+    { id: 'l1', from: { block: 'b1', port: 'y' }, to: { block: 'b2', port: 'x0' } },
+    { id: 'l2', from: { block: 'b2', port: 'y' }, to: { block: 'b1', port: 'dx' } },
+  ],
+  boundaries: {
+    inputs: [{ name: 'u', type: 'real' }],
+    constants: { a: 0.5, b: 2, T: 0.01 },
+    outputs: [{ name: 'y' }],
+  },
+  config: {
+    solver: { type: 'fixed-step-euler', h: 0.001, stop: 2 },
+    probes: [{ signal: 'l1', name: 'x0' }],
+  },
+};
+
+const modelDocument: ModelDocument = {
+  schemaVersion: '0.2',
+  id: 'mdl_01',
+  name: 'second-order-ode',
+  semantic: semantic as unknown as ModelDocument['semantic'],
+  view: {
+    nodes: [
+      { id: 'b1', x: 120, y: 80, w: 64, h: 48, style: 'integrator' },
+      { id: 'b2', x: 280, y: 80, w: 96, h: 48, style: 'compute' },
+    ],
+    edges: [{ id: 'l1', points: [[184, 104], [280, 104]] }],
+    annotations: [],
+  },
+};
+
+const computePlan: ComputePlan = {
+  partition: 'discrete',
+  period: 'T_min',
+  rateGroups: [
+    { period: 'T_min', k: 10, m: 1 },
+    { period: '2*T_min', k: 20, m: 2 },
+  ],
+  flow: { unrolled: true, warnings: [] },
+  sources: [
+    { slot: 0, kind: 'unitdelay-state', id: 'b4' },
+    { slot: 1, kind: 'zoh-latch', id: 'b3' },
+  ],
+  nodes: [
+    { id: 'n0', op: 'gain', in: [0, 'const.kp'], out: 3 },
+    { id: 'n1', op: 'add', in: [3, 1], out: 4 },
+    { id: 'n2', op: 'sat', in: [4, 'const.lim'], out: 3 },
+  ],
+  slots: 5,
+  outputs: [{ name: 'y', slot: 3 }],
+  sinks: [{ name: 'b4.next', slot: 3, kind: 'unitdelay' }],
+  constants: { kp: 0.4, lim: 1 },
+};
+
+const executablePlan: ExecutablePlan = {
+  stateLayout: {
+    continuous: [{ id: 'x_c0', index: 0, blockId: 'b1' }],
+    discrete: [{ id: 'x_d0', index: 0, slot: 0, blockId: 'b4' }],
+    zoh: [{ id: 'z0', index: 0, slot: 1, blockId: 'b3' }],
+  },
+  initialValues: { x_c0: 0, x_d0: 0, z0: 0 },
+  tick: { h: 0.001, T_min: 0.01, k_min: 10, rateGroups: [{ period: 'T_min', k: 10, m: 1 }] },
+  discretePlan: computePlan,
+  continuousPlan: { ...computePlan, partition: 'continuous', period: 'continuous' },
+  inputSources: { ref: { name: 'ref', tunable: true, defaultValue: 1 } },
+  probes: [{ id: 'p0', name: 'x0', signal: 'l1' }],
+  solverConfig: { type: 'fixed-step-euler', h: 0.001, stop: 2 },
+};
+
+const frame: Frame = {
+  kind: 'frame',
+  seq: 42,
+  t0: 0.4,
+  t1: 0.44,
+  signals: [
+    { id: 'x0', t: [0.4, 0.42], v: [1, 2] },
+    { id: 'y', t: [0.4], min: [-1], max: [3] },
+  ],
+  state: 'running',
+};
+
+const positives: Record<string, unknown> = {
+  ModelDocument: modelDocument,
+  ComputePlan: computePlan,
+  ExecutablePlan: executablePlan,
+  Frame: frame,
+};
+
+describe('四份 JSON Schema：正例', () => {
+  it('四份 Schema 均注册且可取出', () => {
+    expect(SCHEMA_NAMES).toEqual(['ModelDocument', 'ComputePlan', 'ExecutablePlan', 'Frame']);
+    for (const name of SCHEMA_NAMES) {
+      expect(getSchema(name).$id).toBeTruthy();
+      expect(requiredFields(name).length).toBeGreaterThan(0);
+    }
+  });
+
+  it.each(SCHEMA_NAMES)('%s 对正例通过', (name) => {
+    const report = validateSchema(name, positives[name]);
+    expect(formatViolations(report)).toEqual([]);
+    expect(report.valid).toBe(true);
+  });
+
+  it('快捷入口与 createValidator 一致，且 validator 可复用', () => {
+    expect(validateModelDocument(modelDocument).valid).toBe(true);
+    expect(validateComputePlan(computePlan).valid).toBe(true);
+    expect(validateExecutablePlan(executablePlan).valid).toBe(true);
+    expect(validateFrame(frame).valid).toBe(true);
+    const validator = createValidator('ModelDocument');
+    expect(validator(modelDocument).valid).toBe(true);
+    expect(validator(modelDocument).valid).toBe(true);
+  });
+
+  it('ModelDocument 允许删除整段 view（headless 编译）', () => {
+    const { view: _view, ...headless } = modelDocument;
+    expect(validateModelDocument(headless).valid).toBe(true);
+  });
+
+  it('ComputePlan 必填字段覆盖 03 号 2.6 字段级契约', () => {
+    expect(requiredFields('ComputePlan')).toEqual(
+      expect.arrayContaining([
+        'partition', 'period', 'rateGroups', 'flow', 'sources', 'nodes',
+        'slots', 'outputs', 'sinks', 'constants',
+      ]),
+    );
+    expect(requiredFields('ExecutablePlan')).toEqual(
+      expect.arrayContaining([
+        'stateLayout', 'initialValues', 'tick', 'discretePlan', 'continuousPlan',
+        'inputSources', 'probes', 'solverConfig',
+      ]),
+    );
+    expect(requiredFields('Frame')).toEqual(
+      expect.arrayContaining(['kind', 'seq', 't0', 't1', 'signals', 'state']),
+    );
+  });
+});
+
+describe('四份 JSON Schema：缺字段反例给出明确路径', () => {
+  it('ModelDocument 缺 /semantic/blocks', () => {
+    const doc = structuredClone(modelDocument) as Record<string, any>;
+    delete doc.semantic.blocks;
+    const report = validateModelDocument(doc);
+    expect(report.valid).toBe(false);
+    expect(report.errors.map((e) => e.path)).toContain('/semantic/blocks');
+    expect(formatViolations(report).join('\n')).toContain('/semantic/blocks');
+  });
+
+  it('ModelDocument 缺顶层 /id 与 /semantic/boundaries/constants', () => {
+    const doc = structuredClone(modelDocument) as Record<string, any>;
+    delete doc.id;
+    delete doc.semantic.boundaries.constants;
+    const paths = validateModelDocument(doc).errors.map((e) => e.path);
+    expect(paths).toContain('/id');
+    expect(paths).toContain('/semantic/boundaries/constants');
+  });
+
+  it('ModelDocument 缺 /semantic/config/solver/h', () => {
+    const doc = structuredClone(modelDocument) as Record<string, any>;
+    delete doc.semantic.config.solver.h;
+    expect(validateModelDocument(doc).errors.map((e) => e.path)).toContain('/semantic/config/solver/h');
+  });
+
+  it('ComputePlan 缺 /slots 与 /nodes/0/op', () => {
+    const planA = structuredClone(computePlan) as Record<string, any>;
+    delete planA.slots;
+    expect(validateComputePlan(planA).errors.map((e) => e.path)).toContain('/slots');
+    const planB = structuredClone(computePlan) as Record<string, any>;
+    delete planB.nodes[0].op;
+    expect(validateComputePlan(planB).errors.map((e) => e.path)).toContain('/nodes/0/op');
+  });
+
+  it('ComputePlan 的 sinks 仅允许 unitdelay 并报 /sinks/0/kind', () => {
+    const plan = structuredClone(computePlan) as Record<string, any>;
+    plan.sinks[0].kind = 'integrator';
+    expect(validateComputePlan(plan).errors.map((e) => e.path)).toContain('/sinks/0/kind');
+  });
+
+  it('ExecutablePlan 缺 /tick 与 /stateLayout/discrete', () => {
+    const planA = structuredClone(executablePlan) as Record<string, any>;
+    delete planA.tick;
+    expect(validateExecutablePlan(planA).errors.map((e) => e.path)).toContain('/tick');
+    const planB = structuredClone(executablePlan) as Record<string, any>;
+    delete planB.stateLayout.discrete;
+    expect(validateExecutablePlan(planB).errors.map((e) => e.path)).toContain('/stateLayout/discrete');
+  });
+
+  it('跨文件 $ref 生效：discretePlan 内部缺字段报 /discretePlan/slots', () => {
+    const plan = structuredClone(executablePlan) as Record<string, any>;
+    delete plan.discretePlan.slots;
+    expect(validateExecutablePlan(plan).errors.map((e) => e.path)).toContain('/discretePlan/slots');
+  });
+
+  it('Frame 缺 /seq 报明确路径，signals 缺少 v/min,max 报 /signals/0', () => {
+    const badSeq = structuredClone(frame) as Record<string, any>;
+    delete badSeq.seq;
+    expect(validateFrame(badSeq).errors.map((e) => e.path)).toContain('/seq');
+    const badSignal = structuredClone(frame) as Record<string, any>;
+    delete badSignal.signals[0].v;
+    expect(validateFrame(badSignal).errors.map((e) => e.path)).toContain('/signals/0');
+  });
+
+  it('Frame.kind 必须为 frame', () => {
+    const bad = { ...frame, kind: 'cmd' };
+    expect(validateFrame(bad).errors.map((e) => e.path)).toContain('/kind');
+  });
+});

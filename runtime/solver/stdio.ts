@@ -1,0 +1,1093 @@
+/**
+ * T14：SolverRuntime 独立进程 —— JSON-RPC 2.0 over stdio。
+ *
+ * 依据：02 号 1.2.5 / 1.2.6、03 号 3 节与 4 节、T00 冻结的
+ * `SolverRuntime` 九方法 / `RpcRequest` / `RpcResponse` / `SolverProcessSpec`。
+ *
+ * 设计要点：
+ * 1) 九方法 `create/init/advance/set_param/read_probe/pause/resume/stop/close`，
+ *    `advance` 一次调用批量推进一批步并返回一帧 `Frame`（不每步一次 RPC）。
+ * 2) 控制命令（pause/resume/stop/set_param/h）先入私有队列，只在帧边界
+ *    （`advance` 开始处，即上一帧结束 / 下一帧开始）按 seq FIFO 生效；
+ *    不解析模型文档，只接受 `ExecutablePlan`。
+ * 3) `set_param` 只作用于 `plan.inputSources` 中登记的可调输入源（`tunable !== false`）；
+ *    `h`（含 `solver.h`/`tick.h`/`step` 别名）是唯一的特殊参数，触发
+ *    `k_min = T_min/h` 与 `rateGroups` 重算，不整除则报 `E_RATE` 并拒绝。
+ * 4) 求解器私有历史缓冲：`EulerSolver.history` + 本卡私有的探针历史 +
+ *    `FrameBuffer` 滚动窗口，均不写入 `ComputePlan`。
+ * 5) 真实装配 W2 实现（`createInterpreter` / `createEulerSolver` / `createFrameBuffer`），
+ *    通过可注入 `deps` 装配；跨平台路径全部 `path.join`，不硬编码分隔符。
+ * 6) 本文件作为子进程入口 `node runtime/solver/stdio.ts` 可直接运行：
+ *    启动时注册 Node 22 同步模块钩子把 `@ode/contracts` 别名与无扩展名 `.ts`
+ *    相对导入解析到源码，然后动态加载 W2 实现（运行时零额外依赖）。
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type {
+  AdvanceRequest,
+  AsyncSolverRuntime,
+  ComputePlan,
+  ComputePlanEval,
+  Diagnostic,
+  EvalInputs,
+  ExecutablePlan,
+  Frame,
+  FrameState,
+  FrameWindow,
+  ProbeValues,
+  RateGroup,
+  RpcMethod,
+  RpcRequest,
+  RpcResponse,
+  SetParamResult,
+  SolverConfig,
+  SolverHandle,
+  SolverProcessSpec,
+  SolverRuntime,
+  TickTable,
+} from '@ode/contracts';
+
+/* ------------------------------- 冻结契约镜像 ------------------------------ */
+
+export const RPC_METHODS: readonly RpcMethod[] = [
+  'create',
+  'init',
+  'advance',
+  'set_param',
+  'read_probe',
+  'pause',
+  'resume',
+  'stop',
+  'close',
+];
+
+const METHOD_PARAM_COUNT: Readonly<Record<RpcMethod, number>> = {
+  create: 2,
+  init: 1,
+  advance: 2,
+  set_param: 3,
+  read_probe: 2,
+  pause: 1,
+  resume: 1,
+  stop: 1,
+  close: 1,
+};
+
+export const RPC_PARSE_ERROR = -32700;
+export const RPC_INVALID_REQUEST = -32600;
+export const RPC_METHOD_NOT_FOUND = -32601;
+export const RPC_INVALID_PARAMS = -32602;
+export const RPC_INTERNAL_ERROR = -32603;
+/** 运行时契约错误（E_RATE / 非法状态）；data 携带冻结 Diagnostic */
+export const RPC_SOLVER_ERROR = -32010;
+
+const STEP_SIZE_NAMES: readonly string[] = ['h', 'solver.h', 'config.h', 'tick.h', 'step'];
+const E_RATE = 'E_RATE';
+const TOL = 1e-9;
+
+function isIntegerLike(value: number): boolean {
+  return Number.isFinite(value) && Math.abs(value - Math.round(value)) < TOL;
+}
+
+function diag(code: string, message: string, pointer: string): Diagnostic {
+  return { code, severity: 'error', message, path: pointer };
+}
+
+/** RPC 层可辨识的失败：错误码 + 可选冻结 Diagnostic */
+export class SolverFailure extends Error {
+  readonly rpcCode: number;
+  readonly diagnostic?: Diagnostic;
+  constructor(rpcCode: number, message: string, diagnostic?: Diagnostic) {
+    super(message);
+    this.name = 'SolverFailure';
+    this.rpcCode = rpcCode;
+    if (diagnostic !== undefined) this.diagnostic = diagnostic;
+  }
+}
+
+/* ------------------------- W2 实现的最小结构依赖 -------------------------- */
+
+interface InterpreterLike {
+  readonly eval: ComputePlanEval;
+}
+interface SolverStateLike {
+  continuous: Float64Array;
+  discrete: Float64Array;
+  zoh: Float64Array;
+  time: number;
+  n: number;
+}
+interface StepResultLike {
+  n: number;
+  time: number;
+  probes: Record<string, number>;
+}
+interface SolverLike {
+  readonly h: number;
+  readonly rateGroups: readonly RateGroup[];
+  readonly history: { clear(): void };
+  readonly state: SolverStateLike;
+  step(): StepResultLike;
+  run(steps: number): StepResultLike[];
+  reset(): void;
+  setInput(name: string, value: number): void;
+  readProbe(id: string): number[];
+}
+interface FrameBufferLike {
+  push(t: number, values: readonly number[] | Float64Array | Readonly<Record<string, number>>): void;
+  emit(state: FrameState): Frame;
+  reset(): void;
+  clearHistory(): void;
+  stats(): { seq: number; emitCount: number; samples: number };
+}
+
+export interface SolverRuntimeDeps {
+  createInterpreter(plan: ComputePlan): InterpreterLike;
+  createEulerSolver(plan: ExecutablePlan, options: Record<string, unknown>): SolverLike;
+  createFrameBuffer(options: Record<string, unknown>): FrameBufferLike;
+}
+
+/** 跨平台解析 W2 源码；仅子进程（纯 Node）模式需要，Vitest/Vite 下别名已由配置提供 */
+function workspaceRoot(): string {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+}
+
+/**
+ * Node 22 同步模块钩子：让 `node runtime/solver/stdio.ts` 能直接加载
+ * `@ode/contracts` 与无扩展名的相对 `.ts` 导入，并为 JSON 补 import attributes。
+ * 不影响进程外任何代码；Vitest 环境不会调用它。
+ */
+export function registerTsResolutionHooks(root: string = workspaceRoot()): boolean {
+  if (typeof registerHooks !== 'function') return false;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === '@ode/contracts') {
+        return {
+          url: pathToFileURL(path.join(root, 'packages', 'contracts', 'src', 'index.ts')).href,
+          shortCircuit: true,
+        };
+      }
+      if (specifier.startsWith('.') && context.parentURL !== undefined) {
+        const parent = fileURLToPath(context.parentURL);
+        let candidate = path.resolve(path.dirname(parent), specifier);
+        if (path.extname(candidate) === '' && fs.existsSync(`${candidate}.ts`)) {
+          candidate = `${candidate}.ts`;
+        }
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return { url: pathToFileURL(candidate).href, shortCircuit: true };
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url.endsWith('.ts')) {
+        const raw = fs.readFileSync(fileURLToPath(url), 'utf8');
+        const source = raw.replace(
+          /(from\s+['"][^'"]+\.json['"])(?!\s+with)/g,
+          "$1 with { type: 'json' }",
+        );
+        return { format: 'module-typescript', source, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  return true;
+}
+
+/** 动态装配真实 W2 实现；不做模型文档解析 */
+export async function loadSolverRuntimeDeps(): Promise<SolverRuntimeDeps> {
+  // 计算型说明符（静态部分含 .ts 扩展）：既让纯 Node 子进程解析到源码，
+  // 也让 Vite/Vitest 的动态导入变量插件可静态分析；无需改动冻结的根 tsconfig
+  const load = (name: string): Promise<Record<string, unknown>> =>
+    import(/* @vite-ignore */ `./${name}.ts`) as Promise<Record<string, unknown>>;
+  const [interp, euler, frame] = await Promise.all([
+    load('interp'),
+    load('euler'),
+    load('frame'),
+  ]);
+  return {
+    createInterpreter: interp.createInterpreter as unknown as (plan: ComputePlan) => InterpreterLike,
+    createEulerSolver: euler.createEulerSolver as unknown as (
+      plan: ExecutablePlan,
+      options: Record<string, unknown>,
+    ) => SolverLike,
+    createFrameBuffer: frame.createFrameBuffer as unknown as (
+      options: Record<string, unknown>,
+    ) => FrameBufferLike,
+  };
+}
+
+/* --------------------------------- 会话 ---------------------------------- */
+
+export type RuntimeStatus = FrameState | 'closed';
+
+export type CommandKind = 'pause' | 'resume' | 'stop' | 'set_param' | 'h';
+
+export interface RuntimeCommand {
+  seq: number;
+  kind: CommandKind;
+  name?: string;
+  value?: number;
+}
+export interface AppliedCommand extends RuntimeCommand {
+  /** 生效所在帧序号（帧边界） */
+  atFrame: number;
+  /** 生效时累计步数（帧边界步序号） */
+  atStep: number;
+}
+
+export interface SessionInfo {
+  handle: SolverHandle;
+  status: RuntimeStatus;
+  n: number;
+  time: number;
+  h: number;
+  k_min: number;
+  rateGroups: RateGroup[];
+  inputs: Readonly<Record<string, number>>;
+  /** RPC 调用次数（advance 一次即一帧，不是每步一次） */
+  rpcCalls: number;
+  /** 实际求解步数 */
+  stepCalls: number;
+  frameCount: number;
+  pending: readonly RuntimeCommand[];
+  applied: readonly AppliedCommand[];
+  /** 私有历史缓冲中的探针样本数 */
+  historySamples: number;
+}
+
+interface Session {
+  handle: SolverHandle;
+  plan: ExecutablePlan;
+  config: SolverConfig;
+  solver: SolverLike;
+  buffer: FrameBufferLike;
+  status: RuntimeStatus;
+  pending: RuntimeCommand[];
+  applied: AppliedCommand[];
+  commandSeq: number;
+  frameCount: number;
+  rpcCalls: number;
+  stepCalls: number;
+  /** 运行时私有历史缓冲：探针逐步历史，不写 ComputePlan */
+  probeHistory: Map<string, number[]>;
+  /** 运行时私有历史缓冲：帧滚动窗口由 FrameBuffer 持有 */
+  inputs: Record<string, number>;
+  h: number;
+  k_min: number;
+  rateGroups: RateGroup[];
+}
+
+export interface SolverRuntimeOptions {
+  /** 注入 W2 实现（自建 mock 用）；缺省时动态装配真实实现 */
+  deps?: SolverRuntimeDeps;
+  /** 帧缓冲配置 */
+  pixelWidth?: number;
+  maxPoints?: number;
+  maxSignals?: number;
+  mode?: 'minmax' | 'sample';
+  /** 求解器私有历史缓冲容量 */
+  historyCapacity?: number;
+}
+
+function cloneState(state: SolverStateLike): SolverStateLike {
+  return {
+    continuous: new Float64Array(state.continuous),
+    discrete: new Float64Array(state.discrete),
+    zoh: new Float64Array(state.zoh),
+    time: state.time,
+    n: state.n,
+  };
+}
+
+/** 从 `m*T_min` / `T_min` / 纯数字周期解析倍率 m */
+export function periodMultiplier(period: string | undefined, k: number, k_min: number): number {
+  const text = (period ?? '').trim();
+  const m = /^(\d+)\s*\*\s*T_min$/i.exec(text);
+  if (m) return Number(m[1]);
+  if (/^T_min$/i.test(text)) return 1;
+  if (k_min > 0 && isIntegerLike(k / k_min)) return Math.max(1, Math.round(k / k_min));
+  return 1;
+}
+
+/**
+ * 节拍表重算：`k_min = T_min/h` 必须为正整数；每个速率组 `k_i = m_i*k_min`。
+ * 失败返回 `E_RATE` 诊断，不改动任何状态。
+ */
+export function recomputeRates(
+  h: number,
+  tick: TickTable,
+  groups: readonly RateGroup[],
+  pointer = '/solverConfig/h',
+): { h: number; k_min: number; rateGroups: RateGroup[] } | { diagnostic: Diagnostic } {
+  if (!(Number.isFinite(h) && h > 0)) {
+    return { diagnostic: diag(E_RATE, `h 必须为正有限数，收到 ${String(h)}`, pointer) };
+  }
+  const T_min = tick.T_min ?? h;
+  const k_min = T_min / h;
+  if (!isIntegerLike(k_min) || k_min < 1) {
+    return {
+      diagnostic: diag(E_RATE, `T_min=${T_min} 非 h=${h} 的整数倍（k_min=${k_min}）`, pointer),
+    };
+  }
+  const base = groups.length > 0 ? groups : [{ period: 'T_min', k: Math.round(k_min), m: 1 }];
+  const rateGroups: RateGroup[] = [];
+  for (const group of base) {
+    const m = group.m ?? periodMultiplier(group.period, group.k, k_min);
+    if (!isIntegerLike(m) || m < 1) {
+      return { diagnostic: diag(E_RATE, `速率组 ${group.period} 倍率非正整数`, pointer) };
+    }
+    const k = m * k_min;
+    if (!isIntegerLike(k) || k < 1) {
+      return { diagnostic: diag(E_RATE, `速率组 ${group.period} 的 k=${k} 非正整数`, pointer) };
+    }
+    rateGroups.push({ ...group, k: Math.round(k), m: Math.round(m) });
+  }
+  rateGroups.sort((a, b) => (a.k !== b.k ? a.k - b.k : a.period.localeCompare(b.period)));
+  return { h, k_min: Math.round(k_min), rateGroups };
+}
+
+/** 把重算后的节拍表同步进计划（tick / tickTable / 两分区 rateGroups / solverConfig.h） */
+function planWithRates(
+  plan: ExecutablePlan,
+  config: SolverConfig,
+  h: number,
+  k_min: number,
+  rateGroups: RateGroup[],
+  n?: number,
+): ExecutablePlan {
+  const tick: TickTable = {
+    ...(plan.tick ?? plan.tickTable ?? { h, T_min: h, k_min, rateGroups }),
+    h,
+    T_min: (plan.tick ?? plan.tickTable)?.T_min ?? h,
+    k_min,
+    rateGroups,
+  };
+  if (n !== undefined) tick.n = n;
+  return {
+    ...plan,
+    solverConfig: { ...config, h },
+    tick,
+    tickTable: tick,
+    discretePlan: { ...plan.discretePlan, rateGroups },
+    continuousPlan: { ...plan.continuousPlan, rateGroups },
+  };
+}
+
+/* --------------------------- 九方法运行时实现 ----------------------------- */
+
+export class SolverRuntimeCore implements SolverRuntime {
+  private readonly sessions = new Map<SolverHandle, Session>();
+  private readonly injected?: SolverRuntimeDeps;
+  private readonly options: SolverRuntimeOptions;
+  private deps?: SolverRuntimeDeps;
+  private nextHandle = 0;
+
+  constructor(options: SolverRuntimeOptions = {}) {
+    this.options = options;
+    this.injected = options.deps;
+  }
+
+  private async runtimeDeps(): Promise<SolverRuntimeDeps> {
+    if (this.injected) return this.injected;
+    if (!this.deps) this.deps = await loadSolverRuntimeDeps();
+    return this.deps;
+  }
+
+  private makeSolver(plan: ExecutablePlan, deps: SolverRuntimeDeps): SolverLike {
+    return deps.createEulerSolver(plan, {
+      continuousEval: deps.createInterpreter(plan.continuousPlan).eval,
+      discreteEval: deps.createInterpreter(plan.discretePlan).eval,
+      historyCapacity: this.options.historyCapacity ?? 8,
+    });
+  }
+
+  private makeBuffer(plan: ExecutablePlan, deps: SolverRuntimeDeps, window?: FrameWindow): FrameBufferLike {
+    return deps.createFrameBuffer({
+      signals: plan.probes.map((p) => ({ id: p.id, name: p.name })),
+      pixelWidth: this.options.pixelWidth ?? 4096,
+      maxPoints: window?.maxPoints ?? this.options.maxPoints ?? 16384,
+      maxSignals: window?.maxSignals ?? this.options.maxSignals ?? 16,
+      mode: this.options.mode ?? 'minmax',
+    });
+  }
+
+  private sessionOf(handle: SolverHandle): Session {
+    const session = this.sessions.get(handle);
+    if (!session) {
+      throw new SolverFailure(RPC_INVALID_PARAMS, `未知或已关闭的 solver handle: ${String(handle)}`);
+    }
+    return session;
+  }
+
+  private queue(session: Session, kind: CommandKind, name?: string, value?: number): RuntimeCommand {
+    const cmd: RuntimeCommand = { seq: ++session.commandSeq, kind };
+    if (name !== undefined) cmd.name = name;
+    if (value !== undefined) cmd.value = value;
+    session.pending.push(cmd);
+    return cmd;
+  }
+
+  /** 帧边界统一生效：FIFO、可复现，命令不会在步循环中间插入 */
+  private applyFrameBoundary(session: Session): void {
+    if (session.pending.length === 0) return;
+    const atFrame = session.frameCount;
+    const atStep = session.stepCalls;
+    const queue = session.pending.slice();
+    session.pending.length = 0;
+    for (const cmd of queue) {
+      switch (cmd.kind) {
+        case 'pause':
+          if (session.status !== 'stopped') session.status = 'paused';
+          break;
+        case 'resume':
+          if (session.status !== 'stopped') session.status = 'running';
+          break;
+        case 'stop':
+          session.status = 'stopped';
+          break;
+        case 'set_param':
+          if (cmd.name !== undefined && cmd.value !== undefined) {
+            session.solver.setInput(cmd.name, cmd.value);
+            session.inputs[cmd.name] = cmd.value;
+          }
+          break;
+        case 'h':
+          if (cmd.value !== undefined) this.applyStepSize(session, cmd.value);
+          break;
+        default:
+          break;
+      }
+      session.applied.push({ ...cmd, atFrame, atStep });
+    }
+  }
+
+  /** h 变更：重建求解器但逐位保留状态、私有探针历史不受影响 */
+  private applyStepSize(session: Session, h: number): void {
+    const rates = recomputeRates(h, session.plan.tick ?? session.plan.tickTable ?? {
+      h: session.h,
+      T_min: session.h * session.k_min,
+      k_min: session.k_min,
+      rateGroups: session.rateGroups,
+    }, session.rateGroups);
+    if ('diagnostic' in rates) {
+      // set_param 时已前置校验；此处为防御性拒绝，绝不改动状态
+      throw new SolverFailure(RPC_SOLVER_ERROR, rates.diagnostic.message, rates.diagnostic);
+    }
+    const saved = cloneState(session.solver.state);
+    const plan = planWithRates(session.plan, { ...session.config, h }, rates.h, rates.k_min, rates.rateGroups, saved.n);
+    const solver = this.makeSolver(plan, this.deps ?? this.injected as SolverRuntimeDeps);
+    solver.state.continuous.set(saved.continuous);
+    solver.state.discrete.set(saved.discrete);
+    solver.state.zoh.set(saved.zoh);
+    solver.state.n = saved.n;
+    solver.state.time = saved.n * rates.h;
+    session.solver = solver;
+    session.plan = plan;
+    session.config = { ...session.config, h: rates.h, step: rates.h };
+    session.h = rates.h;
+    session.k_min = rates.k_min;
+    session.rateGroups = rates.rateGroups;
+  }
+
+  async create(plan: ExecutablePlan, config: SolverConfig): Promise<SolverHandle> {
+    if (!plan || typeof plan !== 'object' || !plan.stateLayout || !plan.discretePlan || !plan.continuousPlan) {
+      throw new SolverFailure(RPC_INVALID_PARAMS, 'create 需要一个完整的 ExecutablePlan（不解析模型文档）');
+    }
+    if (config?.type !== 'fixed-step-euler') {
+      throw new SolverFailure(
+        RPC_INVALID_PARAMS,
+        `SolverConfig.type 仅支持 fixed-step-euler，收到 ${String(config?.type)}`,
+      );
+    }
+    const deps = await this.runtimeDeps();
+    const h = config.h ?? config.step ?? (plan.tick ?? plan.tickTable)?.h ?? 0;
+    const tick = plan.tick ?? plan.tickTable ?? { h, T_min: h, k_min: 1, rateGroups: [] };
+    const rates = recomputeRates(h, tick, tick.rateGroups ?? [], '/solverConfig/h');
+    if ('diagnostic' in rates) {
+      throw new SolverFailure(RPC_SOLVER_ERROR, rates.diagnostic.message, rates.diagnostic);
+    }
+    const normalized = planWithRates(plan, config, rates.h, rates.k_min, rates.rateGroups);
+    const solver = this.makeSolver(normalized, deps);
+    const buffer = this.makeBuffer(normalized, deps);
+    const handle = `solver-${++this.nextHandle}`;
+    const inputs: Record<string, number> = {};
+    for (const [name, def] of Object.entries(normalized.inputSources ?? {})) {
+      if (def.defaultValue !== undefined) inputs[name] = def.defaultValue;
+    }
+    const session: Session = {
+      handle,
+      plan: normalized,
+      config: { ...config, h: rates.h, step: rates.h },
+      solver,
+      buffer,
+      status: 'idle',
+      pending: [],
+      applied: [],
+      commandSeq: 0,
+      frameCount: 0,
+      rpcCalls: 0,
+      stepCalls: 0,
+      probeHistory: new Map<string, number[]>(),
+      inputs,
+      h: rates.h,
+      k_min: rates.k_min,
+      rateGroups: rates.rateGroups,
+    };
+    this.sessions.set(handle, session);
+    return handle;
+  }
+
+  init(handle: SolverHandle): void {
+    const session = this.sessionOf(handle);
+    session.solver.reset();
+    session.buffer.reset();
+    session.probeHistory.clear();
+    session.pending.length = 0;
+    session.status = 'idle';
+    session.stepCalls = 0;
+    session.frameCount = 0;
+    session.inputs = {};
+    for (const [name, def] of Object.entries(session.plan.inputSources ?? {})) {
+      if (def.defaultValue !== undefined) session.inputs[name] = def.defaultValue;
+    }
+  }
+
+  advance(handle: SolverHandle, request: AdvanceRequest): Frame {
+    const session = this.sessionOf(handle);
+    session.rpcCalls += 1;
+    // 帧边界检查控制命令：所有排队的命令在步循环之前按 seq 生效
+    this.applyFrameBoundary(session);
+    const h = session.h;
+    const frameState: FrameState = frameStateOf(session.status);
+    if (session.status === 'paused' || session.status === 'stopped' || session.status === 'finished') {
+      session.frameCount += 1;
+      return session.buffer.emit(frameState);
+    }
+    session.status = 'running';
+    const n = session.solver.state.n;
+    let steps = request?.n_steps ?? request?.steps ?? 1;
+    if (request?.until_t !== undefined) {
+      const target = Math.max(0, Math.floor((request.until_t - n * h) / h + 1e-9));
+      steps = request.n_steps ?? request.steps ?? target;
+    }
+    if (!Number.isFinite(steps) || !Number.isInteger(steps) || steps < 0) {
+      throw new SolverFailure(RPC_INVALID_PARAMS, 'advance.n_steps / steps 必须为非负整数');
+    }
+    const stop = session.config.stop;
+    if (stop !== undefined) {
+      const allowed = Math.max(0, Math.floor((stop - n * h) / h + 1e-9));
+      steps = Math.min(steps, allowed);
+    }
+    // 一次 RPC 调用批量推进：步循环内无 RPC、无命令插入
+    for (let i = 0; i < steps; i += 1) {
+      const result = session.solver.step();
+      session.stepCalls += 1;
+      const t = (result.n + 1) * h;
+      session.buffer.push(t, result.probes);
+      for (const [id, value] of Object.entries(result.probes)) {
+        const log = session.probeHistory.get(id) ?? [];
+        log.push(value);
+        session.probeHistory.set(id, log);
+      }
+    }
+    session.frameCount += 1;
+    const frame = session.buffer.emit(
+      stop !== undefined && n * h + steps * h >= stop - TOL ? 'finished' : 'running',
+    );
+    return request?.frame
+      ? { ...frame, window: { ...frame.window, ...request.frame } }
+      : frame;
+  }
+
+  set_param(handle: SolverHandle, name: string, value: number): SetParamResult {
+    const session = this.sessionOf(handle);
+    if (typeof name !== 'string' || !Number.isFinite(value)) {
+      return {
+        ok: false,
+        diagnostic: diag('E_PARAM', 'set_param 需要字符串 name 与有限数值 value', '/cmd/set_param'),
+      };
+    }
+    // 特殊参数 h：前置 E_RATE 校验，帧边界重算 k_min 与 rateGroups
+    if (STEP_SIZE_NAMES.includes(name)) {
+      const tick = session.plan.tick ?? session.plan.tickTable ?? {
+        h: session.h,
+        T_min: session.h * session.k_min,
+        k_min: session.k_min,
+        rateGroups: session.rateGroups,
+      };
+      const rates = recomputeRates(value, tick, session.rateGroups, '/solverConfig/h');
+      if ('diagnostic' in rates) return { ok: false, diagnostic: rates.diagnostic };
+      this.queue(session, 'h', name, value);
+      return { ok: true, effectiveAt: 'frame-boundary' };
+    }
+    const def = session.plan.inputSources?.[name];
+    if (!def || def.tunable === false) {
+      return {
+        ok: false,
+        diagnostic: diag(
+          'E_PARAM',
+          `set_param 只作用于可调输入源 inputSources，${name} 不是可调源`,
+          '/inputSources',
+        ),
+      };
+    }
+    this.queue(session, 'set_param', name, value);
+    return { ok: true, effectiveAt: 'frame-boundary' };
+  }
+
+  read_probe(handle: SolverHandle, id: string): ProbeValues {
+    const session = this.sessionOf(handle);
+    const values = [...(session.probeHistory.get(id) ?? [])];
+    const t: number[] = new Array<number>(values.length);
+    for (let i = 0; i < values.length; i += 1) t[i] = (i + 1) * session.h;
+    return { id, values, t, min: [...values], max: [...values] };
+  }
+
+  pause(handle: SolverHandle): void {
+    this.queue(this.sessionOf(handle), 'pause');
+  }
+  resume(handle: SolverHandle): void {
+    this.queue(this.sessionOf(handle), 'resume');
+  }
+  stop(handle: SolverHandle): void {
+    this.queue(this.sessionOf(handle), 'stop');
+  }
+  close(handle: SolverHandle): void {
+    const session = this.sessionOf(handle);
+    session.solver.history.clear();
+    session.buffer.clearHistory();
+    session.probeHistory.clear();
+    session.pending.length = 0;
+    session.status = 'closed';
+    this.sessions.delete(handle);
+  }
+
+  /** 自检/观测：会话状态、私有历史、命令生效点 */
+  info(handle: SolverHandle): SessionInfo {
+    const s = this.sessionOf(handle);
+    let historySamples = 0;
+    for (const log of s.probeHistory.values()) historySamples += log.length;
+    return {
+      handle: s.handle,
+      status: s.status,
+      n: s.solver.state.n,
+      time: s.solver.state.time,
+      h: s.h,
+      k_min: s.k_min,
+      rateGroups: s.rateGroups.map((g) => ({ ...g })),
+      inputs: { ...s.inputs },
+      rpcCalls: s.rpcCalls,
+      stepCalls: s.stepCalls,
+      frameCount: s.frameCount,
+      pending: s.pending.map((c) => ({ ...c })),
+      applied: s.applied.map((c) => ({ ...c })),
+      historySamples,
+    };
+  }
+
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+}
+
+function frameStateOf(status: RuntimeStatus): FrameState {
+  if (status === 'closed') return 'stopped';
+  return status;
+}
+
+export function createSolverRuntimeCore(options: SolverRuntimeOptions = {}): SolverRuntimeCore {
+  return new SolverRuntimeCore(options);
+}
+
+/* ----------------------------- JSON-RPC 分发 ------------------------------ */
+
+export interface RpcDispatcher {
+  dispatch(request: RpcRequest): Promise<RpcResponse> | RpcResponse;
+  /** 单行文本 → 单行应答文本；空行返回 null */
+  handleLine(line: string): Promise<string | null>;
+  readonly requests: RpcRequest[];
+}
+
+export function createRpcDispatcher(runtime: SolverRuntimeCore = createSolverRuntimeCore()): RpcDispatcher {
+  const requests: RpcRequest[] = [];
+  const failure = (id: number | string, error: unknown): RpcResponse => {
+    if (error instanceof SolverFailure) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: error.rpcCode,
+          message: error.message,
+          ...(error.diagnostic ? { data: error.diagnostic } : {}),
+        },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: RPC_INTERNAL_ERROR, message: error instanceof Error ? error.message : String(error) },
+    };
+  };
+
+  const dispatch = async (request: RpcRequest): Promise<RpcResponse> => {
+    const id = request?.id ?? 0;
+    if (request?.jsonrpc !== '2.0' || !Array.isArray(request?.params)) {
+      return { jsonrpc: '2.0', id, error: { code: RPC_INVALID_REQUEST, message: 'invalid JSON-RPC 2.0 request' } };
+    }
+    const method = request.method;
+    if (!(RPC_METHODS as readonly string[]).includes(method)) {
+      return { jsonrpc: '2.0', id, error: { code: RPC_METHOD_NOT_FOUND, message: `unknown method: ${String(method)}` } };
+    }
+    const typedMethod = method as RpcMethod;
+    if (request.params.length !== METHOD_PARAM_COUNT[typedMethod]) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: RPC_INVALID_PARAMS,
+          message: `${typedMethod} 需要 ${METHOD_PARAM_COUNT[typedMethod]} 个参数，收到 ${request.params.length}`,
+        },
+      };
+    }
+    requests.push(request);
+    const p = request.params;
+    try {
+      let result: unknown;
+      switch (typedMethod) {
+        case 'create':
+          result = await runtime.create(p[0] as ExecutablePlan, p[1] as SolverConfig);
+          break;
+        case 'init':
+          runtime.init(p[0] as SolverHandle);
+          result = null;
+          break;
+        case 'advance':
+          result = runtime.advance(p[0] as SolverHandle, (p[1] ?? {}) as AdvanceRequest);
+          break;
+        case 'set_param':
+          result = runtime.set_param(p[0] as SolverHandle, p[1] as string, p[2] as number);
+          break;
+        case 'read_probe':
+          result = runtime.read_probe(p[0] as SolverHandle, p[1] as string);
+          break;
+        case 'pause':
+          runtime.pause(p[0] as SolverHandle);
+          result = null;
+          break;
+        case 'resume':
+          runtime.resume(p[0] as SolverHandle);
+          result = null;
+          break;
+        case 'stop':
+          runtime.stop(p[0] as SolverHandle);
+          result = null;
+          break;
+        case 'close':
+          runtime.close(p[0] as SolverHandle);
+          result = null;
+          break;
+        default:
+          break;
+      }
+      return { jsonrpc: '2.0', id, result };
+    } catch (error) {
+      return failure(id, error);
+    }
+  };
+
+  const handleLine = async (line: string): Promise<string | null> => {
+    const text = line.trim();
+    if (text === '') return null;
+    let request: RpcRequest;
+    try {
+      request = JSON.parse(text) as RpcRequest;
+    } catch {
+      return JSON.stringify({
+        jsonrpc: '2.0',
+        id: 0,
+        error: { code: RPC_PARSE_ERROR, message: 'parse error' },
+      } satisfies RpcResponse);
+    }
+    return JSON.stringify(await dispatch(request));
+  };
+
+  return { dispatch, handleLine, requests };
+}
+
+/* --------------------------- stdio 服务端循环 ----------------------------- */
+
+export interface StdioServerOptions {
+  input?: NodeJS.ReadableStream;
+  output?: { write(chunk: string): unknown };
+  dispatcher?: RpcDispatcher;
+  onClose?: () => void;
+}
+export interface StdioServer {
+  close(): void;
+  readonly lines: number;
+  waitIdle(): Promise<void>;
+}
+
+export function runStdioServer(options: StdioServerOptions = {}): StdioServer {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const dispatcher = options.dispatcher ?? createRpcDispatcher();
+  let buffer = '';
+  let lines = 0;
+  let tail: Promise<void> = Promise.resolve();
+  let closed = false;
+  const onData = (chunk: unknown): void => {
+    buffer += typeof chunk === 'string' ? chunk : String(chunk);
+    let index = buffer.indexOf('\n');
+    while (index >= 0) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      lines += 1;
+      const text = line;
+      tail = tail.then(async () => {
+        const response = await dispatcher.handleLine(text);
+        if (response !== null && !closed) output.write(`${response}\n`);
+      });
+      index = buffer.indexOf('\n');
+    }
+  };
+  const onEnd = (): void => {
+    if (buffer.trim() !== '') {
+      const rest = buffer;
+      buffer = '';
+      lines += 1;
+      tail = tail.then(async () => {
+        const response = await dispatcher.handleLine(rest);
+        if (response !== null && !closed) output.write(`${response}\n`);
+      });
+    }
+    // 不主动 exit：由父进程 kill，避免残留；流结束自然退出
+  };
+  input.on('data', onData);
+  input.on('end', onEnd);
+  return {
+    get lines(): number { return lines; },
+    waitIdle(): Promise<void> { return tail; },
+    close(): void {
+      if (closed) return;
+      closed = true;
+      if ('off' in input && typeof input.off === 'function') input.off('data', onData);
+      if ('off' in input && typeof input.off === 'function') input.off('end', onEnd);
+      options.onClose?.();
+    },
+  };
+}
+
+/* ----------------------- 父进程侧：进程与客户端 ---------------------------- */
+
+export interface SolverChildLike {
+  stdin: { write(chunk: string): unknown };
+  stdout: NodeJS.ReadableStream;
+  stderr?: NodeJS.ReadableStream;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  kill(signal?: string): boolean | void;
+  pid?: number;
+  exitCode?: number | null;
+  signalCode?: string | null;
+}
+
+export type SpawnFn = (
+  command: string,
+  args: string[],
+  options: { cwd?: string; stdio: ['pipe', 'pipe', 'pipe'] },
+) => SolverChildLike;
+
+const defaultSpawn: SpawnFn = (command, args, options) =>
+  spawn(command, args, { cwd: options.cwd, stdio: options.stdio }) as unknown as SolverChildLike;
+
+/** 冻结 SolverProcessSpec 的默认实现；路径全部 path.join，不硬编码分隔符 */
+export function stdioProcessSpec(root: string = workspaceRoot()): SolverProcessSpec {
+  return {
+    command: process.execPath,
+    args: [path.join(root, 'runtime', 'solver', 'stdio.ts')],
+    cwd: path.join(root),
+    transport: 'jsonrpc-stdio',
+  };
+}
+
+interface Pending {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface StdioClientOptions {
+  timeoutMs?: number;
+  exitTimeoutMs?: number;
+}
+
+/** JSON-RPC over stdio 客户端（AsyncSolverRuntime），close 后 kill 并等待退出 */
+export class StdioSolverClient implements AsyncSolverRuntime {
+  readonly requests: RpcRequest[] = [];
+  private readonly child: SolverChildLike;
+  private readonly pending = new Map<number | string, Pending>();
+  private readonly timeoutMs: number;
+  private readonly exitTimeoutMs: number;
+  private buffer = '';
+  private nextId = 0;
+  private disposedFlag = false;
+  private exitPromise: Promise<void>;
+
+  constructor(child: SolverChildLike, options: StdioClientOptions = {}) {
+    this.child = child;
+    this.timeoutMs = options.timeoutMs ?? 10000;
+    this.exitTimeoutMs = options.exitTimeoutMs ?? 1000;
+    this.child.stdout.on('data', (chunk: unknown) => this.onData(chunk));
+    this.child.stderr?.on('data', () => { /* 日志不参与 RPC 协议 */ });
+    this.exitPromise = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      this.child.on('exit', finish);
+      this.child.on('close', finish);
+    });
+  }
+
+  get alive(): boolean { return !this.disposedFlag; }
+  get pid(): number | undefined { return this.child.pid; }
+  get exited(): Promise<void> { return this.exitPromise; }
+  get exitCode(): number | null | undefined { return this.child.exitCode; }
+
+  private onData(chunk: unknown): void {
+    this.buffer += typeof chunk === 'string' ? chunk : String(chunk);
+    let index = this.buffer.indexOf('\n');
+    while (index >= 0) {
+      const line = this.buffer.slice(0, index).trim();
+      this.buffer = this.buffer.slice(index + 1);
+      if (line) this.onLine(line);
+      index = this.buffer.indexOf('\n');
+    }
+  }
+
+  private onLine(line: string): void {
+    let response: RpcResponse;
+    try {
+      response = JSON.parse(line) as RpcResponse;
+    } catch {
+      return;
+    }
+    if (response.jsonrpc !== '2.0' || response.id === undefined) return;
+    const entry = this.pending.get(response.id);
+    if (!entry) return;
+    this.pending.delete(response.id);
+    clearTimeout(entry.timer);
+    if (response.error) {
+      const error = new SolverFailure(response.error.code, response.error.message, response.error.data);
+      entry.reject(error);
+    } else {
+      entry.resolve(response.result);
+    }
+  }
+
+  request<R>(method: RpcMethod, params: unknown[]): Promise<R> {
+    if (this.disposedFlag) return Promise.reject(new Error(`solver client closed before ${method}`));
+    const id = ++this.nextId;
+    const message: RpcRequest = { jsonrpc: '2.0', id, method, params };
+    this.requests.push(message);
+    return new Promise<R>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`solver rpc timeout: ${method}`));
+      }, this.timeoutMs);
+      this.pending.set(id, {
+        resolve: (value: unknown) => resolve(value as R),
+        reject,
+        timer,
+      });
+      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    });
+  }
+
+  create(plan: ExecutablePlan, config: SolverConfig): Promise<SolverHandle> {
+    return this.request<SolverHandle>('create', [plan, config]);
+  }
+  init(handle: SolverHandle): Promise<void> { return this.request<void>('init', [handle]); }
+  advance(handle: SolverHandle, request: AdvanceRequest): Promise<Frame> {
+    return this.request<Frame>('advance', [handle, request]);
+  }
+  set_param(handle: SolverHandle, name: string, value: number): Promise<SetParamResult> {
+    return this.request<SetParamResult>('set_param', [handle, name, value]);
+  }
+  read_probe(handle: SolverHandle, id: string): Promise<ProbeValues> {
+    return this.request<ProbeValues>('read_probe', [handle, id]);
+  }
+  pause(handle: SolverHandle): Promise<void> { return this.request<void>('pause', [handle]); }
+  resume(handle: SolverHandle): Promise<void> { return this.request<void>('resume', [handle]); }
+  stop(handle: SolverHandle): Promise<void> { return this.request<void>('stop', [handle]); }
+  async close(handle: SolverHandle): Promise<void> {
+    if (!this.disposedFlag) await this.request<void>('close', [handle]);
+    await this.dispose();
+  }
+
+  /** kill 子进程并等待退出；幂等，不留残留 */
+  async dispose(): Promise<void> {
+    if (this.disposedFlag) return;
+    this.disposedFlag = true;
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('solver process disposed'));
+    }
+    this.pending.clear();
+    this.child.kill();
+    await Promise.race([
+      this.exitPromise,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, this.exitTimeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  }
+}
+
+export interface SpawnSolverOptions extends StdioClientOptions {
+  spec?: SolverProcessSpec;
+  spawnFn?: SpawnFn;
+}
+
+export function spawnStdioSolver(options: SpawnSolverOptions = {}): StdioSolverClient {
+  const spec = options.spec ?? stdioProcessSpec();
+  if (spec.transport !== 'jsonrpc-stdio') {
+    throw new Error(`unsupported solver transport: ${String(spec.transport)}`);
+  }
+  const child = (options.spawnFn ?? defaultSpawn)(spec.command, spec.args, {
+    cwd: spec.cwd ? path.join(spec.cwd) : path.join(workspaceRoot()),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return new StdioSolverClient(child, options);
+}
+
+/* --------------------------------- 入口 ---------------------------------- */
+
+function isMain(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+/** 子进程入口：注册解析钩子后启动 stdio 服务循环 */
+export async function main(): Promise<StdioServer> {
+  registerTsResolutionHooks();
+  const server = runStdioServer();
+  process.stdin.on('end', () => server.close());
+  return server;
+}
+
+if (isMain()) void main();
+
+export default createSolverRuntimeCore;

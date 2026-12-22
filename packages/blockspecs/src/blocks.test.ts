@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest';
+import type { BlockSpec, PortSpec } from '@ode/contracts';
+import {
+  BLOCK_SPEC_IDS,
+  BLOCK_SPEC_LIST,
+  BLOCK_SPECS,
+  COMPUTE_SPEC,
+  GEOMETRY_COLOR_KEYS,
+  INTEGRATOR_SPEC,
+  SAMPLE_PERIOD_CONSTRAINT,
+  UNIT_DELAY_SPEC,
+  ZOH_SPEC,
+  findGeometryColorKeys,
+  validateBlockParams,
+} from './blocks';
+
+const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
+  Integrator: [
+    { name: 'dx', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+  ZOH: [
+    { name: 'u', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+  UnitDelay: [
+    { name: 'u', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+  Compute: [
+    { name: 'u', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+};
+
+describe('BlockSpec 注册表数据', () => {
+  it('恰好覆盖四类块且 ID 唯一', () => {
+    expect(BLOCK_SPEC_LIST).toHaveLength(4);
+    expect(BLOCK_SPEC_IDS).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute']);
+    expect(new Set(BLOCK_SPEC_IDS).size).toBe(4);
+    expect(Object.keys(BLOCK_SPECS)).toEqual([...BLOCK_SPEC_IDS]);
+    for (const id of BLOCK_SPEC_IDS) expect(BLOCK_SPECS[id]).toBe(BLOCK_SPEC_LIST.find((s) => s.id === id));
+  });
+
+  it.each([...BLOCK_SPEC_LIST])('$id 的端口签名与类别正确', (spec) => {
+    expect(spec.ports).toEqual(EXPECTED_PORTS[spec.id]);
+    expect(spec.kind).toBe(spec.id === 'Compute' ? 'compute' : 'state');
+    expect(spec.isStateElement).toBe(spec.id !== 'Compute');
+    expect(spec.stateCount).toBe(spec.id === 'Compute' ? 0 : 1);
+    expect(typeof spec.computeKernel).toBe('string');
+    expect(spec.computeKernel?.length).toBeGreaterThan(0);
+  });
+
+  it.each([...BLOCK_SPEC_LIST])('$id 的 params 是严格的 object JSON Schema', (spec) => {
+    expect(spec.params.type).toBe('object');
+    expect(spec.params.additionalProperties).toBe(false);
+    expect(spec.params.$schema).toBe('http://json-schema.org/draft-07/schema#');
+    expect(spec.params.properties).toBeDefined();
+  });
+
+  it('状态元件与代码生成标志符合 1.2.2', () => {
+    expect(INTEGRATOR_SPEC.codegen).toMatchObject({ enabled: false, role: 'continuous-only' });
+    expect(ZOH_SPEC.codegen).toMatchObject({ enabled: true, role: 'zoh-latch' });
+    expect(UNIT_DELAY_SPEC.codegen).toMatchObject({ enabled: true, role: 'unitdelay-state' });
+    expect(COMPUTE_SPEC.codegen).toMatchObject({ enabled: true, role: 'slot-assignment' });
+    expect(INTEGRATOR_SPEC.isStateElement && ZOH_SPEC.isStateElement && UNIT_DELAY_SPEC.isStateElement).toBe(true);
+    expect(COMPUTE_SPEC.isStateElement).toBe(false);
+  });
+
+  it('采样周期约束：ZOH / UnitDelay 可设 T_i 或 default，其余块无周期参数', () => {
+    for (const spec of [ZOH_SPEC, UNIT_DELAY_SPEC]) {
+      expect(spec.samplePeriod?.required).toBe(false);
+      expect(spec.samplePeriod?.defaultAllowed).toBe(true);
+      expect(spec.samplePeriod?.constraint).toContain(SAMPLE_PERIOD_CONSTRAINT);
+      expect(spec.params.properties?.ts).toBeDefined();
+      expect(spec.params.properties?.ts?.oneOf).toHaveLength(2);
+    }
+    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC]) {
+      expect(spec.samplePeriod?.defaultAllowed).toBe(false);
+      expect(spec.params.properties?.ts).toBeUndefined();
+    }
+  });
+});
+
+describe('I1：任意 BlockSpec 不含几何/颜色字段', () => {
+  it.each([...BLOCK_SPEC_LIST])('$id 的深层对象键无 x/y/w/h/style/color', (spec: BlockSpec) => {
+    expect(findGeometryColorKeys(spec)).toEqual([]);
+    for (const key of GEOMETRY_COLOR_KEYS) {
+      expect(Object.keys(spec)).not.toContain(key);
+      expect(JSON.stringify(spec)).not.toMatch(new RegExp(`"${key}"\\s*:`));
+    }
+  });
+
+  it('注册表索引视图同样不含几何/颜色字段', () => {
+    expect(findGeometryColorKeys(BLOCK_SPECS)).toEqual([]);
+    expect(findGeometryColorKeys(BLOCK_SPEC_LIST)).toEqual([]);
+  });
+
+  it('findGeometryColorKeys 能定位深层嵌套的违规键', () => {
+    expect(findGeometryColorKeys({ a: { x: 1, b: [{ color: 'red', style: 's' }] }, w: 2 })).toEqual([
+      '/a/x',
+      '/a/b/0/color',
+      '/a/b/0/style',
+      '/w',
+    ]);
+  });
+});
+
+describe('validateBlockParams：正例、反例与边界值', () => {
+  it('Integrator 正例与 x0 边界值', () => {
+    expect(validateBlockParams(INTEGRATOR_SPEC, {}).valid).toBe(true);
+    expect(validateBlockParams(INTEGRATOR_SPEC, { x0: 0 }).valid).toBe(true);
+    expect(validateBlockParams(INTEGRATOR_SPEC, { x0: -1.5 }).valid).toBe(true);
+    expect(validateBlockParams(INTEGRATOR_SPEC, { x0: Number.MAX_VALUE }).valid).toBe(true);
+  });
+
+  it.each([
+    ['ZOH', ZOH_SPEC],
+    ['UnitDelay', UNIT_DELAY_SPEC],
+  ] as const)('%s 的 ts 正例、反例与边界值', (_name, spec) => {
+    expect(validateBlockParams(spec, {}).valid).toBe(true);
+    expect(validateBlockParams(spec, { ts: 'default' }).valid).toBe(true);
+    expect(validateBlockParams(spec, { ts: 0.01 }).valid).toBe(true);
+    expect(validateBlockParams(spec, { ts: Number.MIN_VALUE }).valid).toBe(true);
+    expect(validateBlockParams(spec, { ts: 0 }).valid).toBe(false);
+    expect(validateBlockParams(spec, { ts: -1 }).valid).toBe(false);
+    expect(validateBlockParams(spec, { ts: 'T_min' }).valid).toBe(false);
+  });
+
+  it('反例给出 JSON Pointer 路径且拒绝额外属性与错误类型', () => {
+    const wrongType = validateBlockParams(INTEGRATOR_SPEC, { x0: '0' });
+    expect(wrongType.valid).toBe(false);
+    expect(wrongType.errors[0]?.path).toBe('/x0');
+
+    const extra = validateBlockParams(ZOH_SPEC, { ts: 0.1, color: 'blue' });
+    expect(extra.valid).toBe(false);
+    expect(extra.errors.some((e) => e.path === '/color' && e.keyword === 'additionalProperties')).toBe(true);
+  });
+
+  it('UnitDelay 的 x0 与 ts 可同时给出', () => {
+    expect(validateBlockParams(UNIT_DELAY_SPEC, { ts: 'default', x0: 2 }).valid).toBe(true);
+  });
+
+  it('Compute 的 body 必填、端口名表可自定义但不可含几何字段', () => {
+    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;' }).valid).toBe(true);
+    expect(
+      validateBlockParams(COMPUTE_SPEC, { body: 'return u;', inputs: ['a', 'b'], outputs: ['y'] }).valid,
+    ).toBe(true);
+    const missing = validateBlockParams(COMPUTE_SPEC, {});
+    expect(missing.valid).toBe(false);
+    expect(missing.errors.some((e) => e.path === '/body' && e.keyword === 'required')).toBe(true);
+    expect(validateBlockParams(COMPUTE_SPEC, { body: '' }).valid).toBe(false);
+    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;', inputs: [''] }).valid).toBe(false);
+    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;', x: 10 }).valid).toBe(false);
+  });
+});

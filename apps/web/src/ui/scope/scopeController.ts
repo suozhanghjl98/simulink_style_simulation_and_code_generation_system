@@ -1,0 +1,241 @@
+/**
+ * T21 示波器控制器：uPlot 追加 Frame.signals，按 seq 增量绘制。
+ *
+ * 数据流：Frame -> FrameSequencer（seq 有序/去重）-> RollingSignal（有界滚动窗口）
+ *       -> ScopeAdapter.setData（uPlot 语义）。
+ * 前端无语义计算：曲线的 id 只来自 semantic 契约，采样值只来自帧列；
+ * 不重采样、不插值、不推导、不仿真，也不读取 solverConfig 的步长。
+ */
+import type { Frame, FrameWindow } from '@ode/contracts';
+import { RollingSignal } from './rolling';
+import { FrameSequencer } from './sequencer';
+import {
+  buildAliasMap,
+  buildSignalCatalog,
+  catalogIds,
+  enabledProbeIds,
+  probeSeriesId,
+} from './signals';
+import type {
+  ScopeAdapter,
+  ScopeOptions,
+  ScopeSnapshot,
+  Semantic,
+  SignalCatalog,
+  SignalMode,
+  SignalResolution,
+} from './types';
+
+const DEFAULT_MAX_POINTS = 4096;
+const DEFAULT_MAX_SIGNALS = 32;
+const DEFAULT_MAX_PENDING_FRAMES = 16;
+
+interface SeriesSlot {
+  signal: RollingSignal;
+  adapter: ScopeAdapter;
+}
+
+export class ScopeController {
+  private readonly createAdapter: ScopeControllerOptions['createAdapter'];
+  private readonly baseMaxPoints: number;
+  private readonly baseMaxSignals: number;
+  private readonly windowSpan: number;
+  private readonly resetScales: boolean;
+  private readonly sequencer: FrameSequencer;
+
+  private catalog: SignalCatalog = { probes: [], lines: [] };
+  private aliases = new Map<string, SignalResolution>();
+  private selection = new Set<string>();
+  private readonly slots = new Map<string, SeriesSlot>();
+
+  private effectiveMaxPoints: number;
+  private effectiveMaxSignals: number;
+  private adapterCallsValue = 0;
+  private skippedSignalsValue = 0;
+
+  constructor(options: ScopeControllerOptions) {
+    this.createAdapter = options.createAdapter;
+    this.baseMaxPoints = Math.max(1, Math.floor(options.maxPoints ?? DEFAULT_MAX_POINTS));
+    this.baseMaxSignals = Math.max(1, Math.floor(options.maxSignals ?? DEFAULT_MAX_SIGNALS));
+    this.windowSpan = Math.max(0, options.windowSpan ?? 0);
+    this.resetScales = options.resetScales ?? false;
+    this.effectiveMaxPoints = this.baseMaxPoints;
+    this.effectiveMaxSignals = this.baseMaxSignals;
+    this.sequencer = new FrameSequencer({
+      startSeq: options.startSeq,
+      maxPendingFrames: options.maxPendingFrames ?? DEFAULT_MAX_PENDING_FRAMES,
+    });
+  }
+
+  /** 绑定语义：探针开关与可选信号以 semantic 为唯一来源。 */
+  configure(semantic: Semantic): SignalCatalog {
+    this.catalog = buildSignalCatalog(semantic);
+    this.aliases = buildAliasMap(this.catalog);
+    const allowed = new Set(catalogIds(this.catalog));
+    this.selection = new Set(enabledProbeIds(this.catalog));
+    for (const id of [...this.slots.keys()]) {
+      if (!allowed.has(id)) {
+        this.destroySlot(id);
+      }
+    }
+    this.applyVisibility();
+    return this.catalog;
+  }
+
+  getCatalog(): SignalCatalog {
+    return this.catalog;
+  }
+
+  /** 探针开关：只允许目录内的 probe.id / probe.name；不改变任何采样数据。 */
+  setProbeEnabled(probeId: string, enabled: boolean): boolean {
+    const probe = this.catalog.probes.find(
+      (item) => item.id === probeId || item.label === probeId,
+    );
+    if (!probe) return false;
+    const id = probeSeriesId(probe);
+    if (enabled) this.selection.add(id);
+    else this.selection.delete(id);
+    this.applyVisibility();
+    return true;
+  }
+
+  /** 信号选择：只接受目录内的规范 id（或其别名），未知 id 忽略。 */
+  selectSignals(ids: readonly string[]): string[] {
+    const allowed = new Set(catalogIds(this.catalog));
+    const normalized = ids.map((id) => this.aliases.get(id)?.id ?? id);
+    this.selection = new Set(normalized.filter((id) => allowed.has(id)));
+    this.applyVisibility();
+    return [...this.selection];
+  }
+
+  /** 帧入口；返回本次实际提交的帧 seq 列表（便于 T24 接线与调试）。 */
+  onFrame(frame: Frame): number[] {
+    const ready = this.sequencer.push(frame);
+    for (const item of ready) {
+      this.applyWindowPolicy(item.window);
+      for (const signal of item.signals ?? []) {
+        const resolution = this.aliases.get(signal.id);
+        if (!resolution || !this.selection.has(resolution.id)) {
+          this.skippedSignalsValue += 1;
+          continue;
+        }
+        const mode: SignalMode | undefined = Array.isArray(signal.v)
+          ? 'value'
+          : Array.isArray(signal.min) && Array.isArray(signal.max)
+            ? 'envelope'
+            : undefined;
+        if (!mode) {
+          this.skippedSignalsValue += 1;
+          continue;
+        }
+        let slot = this.slots.get(resolution.id);
+        let created = false;
+        if (!slot) {
+          if (this.slots.size >= this.effectiveMaxSignals) {
+            this.skippedSignalsValue += 1;
+            continue;
+          }
+          const rolling = new RollingSignal(resolution.id, mode, this.effectiveMaxPoints, this.windowSpan);
+          slot = { signal: rolling, adapter: this.createAdapter(resolution.id, mode) };
+          this.slots.set(resolution.id, slot);
+          created = true;
+        }
+        if (slot.signal.mode !== mode) {
+          this.skippedSignalsValue += 1;
+          continue;
+        }
+        const result = slot.signal.append(signal);
+        if (result.appended === 0) {
+          // 无效帧列不创建绘制适配器（无补点、无推导）
+          if (created && slot.signal.points === 0) this.destroySlot(resolution.id);
+          this.skippedSignalsValue += 1;
+          continue;
+        }
+        slot.adapter.setData(slot.signal.data(), this.resetScales);
+        this.adapterCallsValue += 1;
+      }
+    }
+    return ready.map((item) => item.seq);
+  }
+
+  /** 只读观测点，用于验收长跑内存稳定与 seq 处理。 */
+  snapshot(): ScopeSnapshot {
+    let droppedPoints = 0;
+    const series = [...this.slots.values()].map((slot) => {
+      droppedPoints += slot.signal.droppedPoints;
+      return {
+        id: slot.signal.id,
+        mode: slot.signal.mode,
+        points: slot.signal.points,
+        firstT: slot.signal.firstT(),
+        lastT: slot.signal.lastT(),
+      };
+    });
+    return {
+      lastSeq: this.sequencer.lastSeq,
+      pendingFrames: this.sequencer.pendingCount,
+      appliedFrames: this.sequencer.appliedFrames,
+      duplicateFrames: this.sequencer.duplicateFrames,
+      staleFrames: this.sequencer.staleFrames,
+      gapFrames: this.sequencer.gapFrames,
+      skippedSignals: this.skippedSignalsValue,
+      droppedPoints,
+      adapterCalls: this.adapterCallsValue,
+      visibleIds: [...this.selection].sort(),
+      series,
+    };
+  }
+
+  /** 供 T24 接线读取当前绘制数据；返回的是有界快照，不暴露内部缓冲。 */
+  getData(id: string): ReturnType<RollingSignal['data']> | undefined {
+    return this.slots.get(id)?.signal.data();
+  }
+
+  /**
+   * 运行作业切换：清空滚动窗口与绘制实例，等待新作业的首帧重新建曲线。
+   * 帧序号基准保持不变——会话层 Frame.seq 跨作业连续，重建排序器反而会造成缺口误判。
+   */
+  reset(): void {
+    for (const id of [...this.slots.keys()]) this.destroySlot(id);
+    this.skippedSignalsValue = 0;
+    this.adapterCallsValue = 0;
+  }
+
+  destroy(): void {
+    this.reset();
+  }
+
+  private applyWindowPolicy(window?: FrameWindow): void {
+    // 内核帧只可收紧上限；显示层不得放大或推导采样策略
+    const points = Math.min(this.baseMaxPoints, Math.max(1, window?.maxPoints ?? this.baseMaxPoints));
+    const signals = Math.min(this.baseMaxSignals, Math.max(0, window?.maxSignals ?? this.baseMaxSignals));
+    this.effectiveMaxPoints = points;
+    this.effectiveMaxSignals = signals;
+    for (const slot of this.slots.values()) {
+      slot.signal.setLimits(points, this.windowSpan);
+    }
+  }
+
+  private applyVisibility(): void {
+    for (const [id, slot] of this.slots) {
+      this.setAdapterShown(slot, this.selection.has(id));
+    }
+  }
+
+  private setAdapterShown(slot: SeriesSlot, shown: boolean): void {
+    const count = slot.signal.mode === 'envelope' ? 2 : 1;
+    for (let i = 1; i <= count; i += 1) {
+      slot.adapter.setSeriesShown?.(i, shown);
+    }
+  }
+
+  private destroySlot(id: string): void {
+    const slot = this.slots.get(id);
+    if (!slot) return;
+    slot.adapter.destroy?.();
+    slot.signal.clear();
+    this.slots.delete(id);
+  }
+}
+
+export type ScopeControllerOptions = ScopeOptions;

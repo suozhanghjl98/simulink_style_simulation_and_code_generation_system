@@ -1,0 +1,282 @@
+/**
+ * T17 唯一允许 `import '@xyflow/react'` 的文件。
+ *
+ * 职责边界（1.4.5 维护约束）：
+ * - 把 selector 派生出的 `CanvasModel` 单向映射成受控 `nodes` / `edges`；
+ * - 把库的 change/connection/selection 事件翻译为 adapter 自有 `AdapterEvent`；
+ * - 绝不调用 `setNodes` / `useNodesState`，绝不把库内置 Graph 当第二份真相。
+ *
+ * 端口锚点通过 `Handle` 的 style 以节点内相对坐标给出，端口 id/name
+ * 只来自 `BlockSpec.ports`（由 `CanvasNode.data.anchors` 传入）。
+ * 冻结根 tsconfig 未开启 jsx，故用 createElement 而非 JSX。
+ */
+import { createElement, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import {
+  Handle,
+  Position,
+  ReactFlow,
+  type Connection,
+  type Edge,
+  type EdgeChangeset,
+  type Node,
+  type NodeChangeset,
+  type NodeProps,
+  type NodeTypes,
+  type OnEdgesChange,
+  type OnNodesChange,
+  type OnSelectionChangeFunc,
+  type ReactFlowProps,
+} from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
+import type { CanvasModel, PortSpec } from '@ode/contracts';
+import { GRID_SIZE } from './geometry';
+import type { Point } from './geometry';
+import type { AdapterEvent, NodeGeometryPatch } from './events';
+
+export interface FlowNodeData extends Record<string, unknown> {
+  label: string;
+  blockType: string;
+  /** selector 的 CanvasNodeData 用 `type` 承载块类型，此处做兼容读取 */
+  type?: string;
+  ports: PortSpec[];
+  anchors: Record<string, Point>;
+  width: number;
+  height: number;
+  style?: string;
+  icon?: string;
+  collapsed?: boolean;
+}
+
+export interface FlowEdgeData extends Record<string, unknown> {
+  points: Array<[number, number]>;
+}
+
+export type FlowNode = Node<FlowNodeData, 'ode-block'>;
+export type FlowEdge = Edge<FlowEdgeData>;
+
+export interface CanvasSelection {
+  nodeIds: readonly string[];
+  edgeIds: readonly string[];
+}
+
+/** 端口名与方向来自 BlockSpec.ports；坐标为节点内相对坐标 */
+function OdeBlockNode({ data }: NodeProps): ReactElement {
+  const flow = data as unknown as FlowNodeData;
+  const ports = flow.ports ?? [];
+  const anchors = flow.anchors ?? {};
+  return createElement(
+    'div',
+    {
+      className: 'ode-block',
+      style: {
+        width: flow.width,
+        height: flow.height,
+        position: 'relative',
+        boxSizing: 'border-box',
+      },
+      'data-block-type': flow.blockType,
+    },
+    createElement(
+      'span',
+      { className: 'ode-block-label' },
+      flow.icon ? `${flow.icon} ` : '',
+      flow.label,
+    ),
+    ...ports.map((port) => {
+      const anchor = anchors[port.name] ?? { x: 0, y: 0 };
+      return createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
+        key: `${port.direction}:${port.name}`,
+        id: port.name,
+        type: port.direction === 'out' ? 'source' : 'target',
+        position: port.direction === 'out' ? Position.Right : Position.Left,
+        style: { top: anchor.y, left: anchor.x },
+      });
+    }),
+  );
+}
+
+const NODE_TYPES: NodeTypes = { 'ode-block': OdeBlockNode };
+type FlowComponent = (props: ReactFlowProps<FlowNode, FlowEdge>) => ReactElement;
+const Flow = ReactFlow as unknown as FlowComponent;
+
+/** CanvasModel → 受控 Node[]；不产生任何库内部状态 */
+export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): FlowNode[] {
+  const selected = new Set(selection.nodeIds);
+  return canvas.nodes.map((node): FlowNode => {
+    const data = (node.data ?? {}) as unknown as Partial<FlowNodeData>;
+    return {
+      id: node.id,
+      type: 'ode-block',
+      position: { x: node.x, y: node.y },
+      width: node.w,
+      height: node.h,
+      // React Flow 13 以 measured 判定 nodesInitialized；未初始化时边渲染器不输出连线
+      measured: { width: node.w, height: node.h },
+      selected: selected.has(node.id),
+      data: {
+        label: data.label ?? node.id,
+        blockType: data.blockType ?? data.type ?? '',
+        ports: node.ports,
+        anchors: data.anchors ?? {},
+        width: node.w ?? data.width ?? 0,
+        height: node.h ?? data.height ?? 0,
+        ...(data.style !== undefined ? { style: data.style } : {}),
+        ...(data.icon !== undefined ? { icon: data.icon } : {}),
+        ...(data.collapsed !== undefined ? { collapsed: data.collapsed } : {}),
+      },
+    };
+  });
+}
+
+/** CanvasModel → 受控 Edge[]；句柄名严格来自 Semantic.lines */
+export function toFlowEdges(canvas: CanvasModel, selection: CanvasSelection): FlowEdge[] {
+  const selected = new Set(selection.edgeIds);
+  return canvas.edges.map((edge): FlowEdge => ({
+    id: edge.id,
+    type: 'smoothstep',
+    source: edge.source,
+    target: edge.target,
+    sourceHandle: edge.sourceHandle ?? null,
+    targetHandle: edge.targetHandle ?? null,
+    selected: selected.has(edge.id),
+    data: { points: edge.points ?? [] },
+  }));
+}
+
+function isDomContainer(container: unknown): container is Element {
+  return (
+    typeof container === 'object' &&
+    container !== null &&
+    (container as { nodeType?: unknown }).nodeType === 1 &&
+    typeof (container as { appendChild?: unknown }).appendChild === 'function'
+  );
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** 库的 NodeChangeset → adapter 自有事件；库 API 不外泄到本包之外 */
+export function flowEventsFromNodeChanges(changes: NodeChangeset<FlowNode>): AdapterEvent[] {
+  const moves: NodeGeometryPatch[] = [];
+  const removed: string[] = [];
+  for (const change of changes.toArray()) {
+    if (change.type === 'position' && change.position) {
+      const patch: NodeGeometryPatch = { id: change.id };
+      if (finite(change.position.x)) patch.x = change.position.x;
+      if (finite(change.position.y)) patch.y = change.position.y;
+      moves.push(patch);
+    } else if (change.type === 'dimensions' && change.dimensions) {
+      const patch: NodeGeometryPatch = { id: change.id };
+      if (finite(change.dimensions.width)) patch.w = change.dimensions.width;
+      if (finite(change.dimensions.height)) patch.h = change.dimensions.height;
+      if (Object.keys(patch).length > 1) moves.push(patch);
+    } else if (change.type === 'remove') {
+      removed.push(change.id);
+    }
+  }
+  const events: AdapterEvent[] = [];
+  if (moves.length) events.push({ type: 'move-node', nodes: moves });
+  if (removed.length) events.push({ type: 'remove-node', ids: removed });
+  return events;
+}
+
+/** 库的 EdgeChangeset → adapter 自有事件（删除连线） */
+export function flowEventsFromEdgeChanges(changes: EdgeChangeset<FlowEdge>): AdapterEvent[] {
+  const removed = changes
+    .toArray()
+    .filter((change) => change.type === 'remove')
+    .map((change) => change.id);
+  return removed.length ? [{ type: 'remove-edge', ids: removed }] : [];
+}
+
+/** 库的 Connection → adapter 自有事件 */
+export function flowEventFromConnection(connection: Connection): AdapterEvent {
+  return {
+    type: 'connect',
+    connection: {
+      source: connection.source,
+      sourceHandle: connection.sourceHandle,
+      target: connection.target,
+      targetHandle: connection.targetHandle,
+    },
+  };
+}
+
+export interface FlowBridge {
+  mount(container: unknown): void;
+  update(canvas: CanvasModel, selection: CanvasSelection): void;
+  destroy(): void;
+  isMounted(): boolean;
+}
+
+/**
+ * 创建库桥接。非 DOM 容器或缺 ResizeObserver 的环境（如 node 环境单测）
+ * 自动退化为 headless：事件折叠与 selector 派生照常工作，只是不挂 React 树。
+ */
+export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBridge {
+  let root: Root | undefined;
+
+  const handleNodesChange: OnNodesChange<FlowNode> = (changes) => {
+    for (const event of flowEventsFromNodeChanges(changes)) onEvent(event);
+  };
+
+  const handleEdgesChange: OnEdgesChange<FlowEdge> = (changes) => {
+    for (const event of flowEventsFromEdgeChanges(changes)) onEvent(event);
+  };
+
+  const handleConnect = (connection: Connection): void => {
+    onEvent(flowEventFromConnection(connection));
+  };
+
+  const handleSelectionChange: OnSelectionChangeFunc<FlowNode, FlowEdge> = ({ nodes, edges }) => {
+    onEvent({
+      type: 'select',
+      ids: nodes.map((node) => node.id),
+      edgeIds: edges.map((edge) => edge.id),
+    });
+  };
+
+  return {
+    mount(container: unknown): void {
+      if (!isDomContainer(container)) return;
+      if (typeof (globalThis as { ResizeObserver?: unknown }).ResizeObserver === 'undefined') return;
+      try {
+        root = createRoot(container);
+      } catch {
+        root = undefined;
+      }
+    },
+    update(canvas: CanvasModel, selection: CanvasSelection): void {
+      if (!root) return;
+      const nodes = toFlowNodes(canvas, selection);
+      const edges = toFlowEdges(canvas, selection);
+      root.render(
+        createElement(Flow, {
+          nodes,
+          edges,
+          defaultEdges: edges,
+          nodeTypes: NODE_TYPES,
+          onNodesChange: handleNodesChange,
+          onEdgesChange: handleEdgesChange,
+          onConnect: handleConnect,
+          onSelectionChange: handleSelectionChange,
+          snapToGrid: true,
+          snapGrid: [GRID_SIZE, GRID_SIZE],
+          fitView: true,
+          fitViewOptions: { padding: 0.12, maxZoom: 1 },
+        }),
+      );
+    },
+    destroy(): void {
+      if (root) {
+        root.unmount();
+        root = undefined;
+      }
+    },
+    isMounted(): boolean {
+      return root !== undefined;
+    },
+  };
+}

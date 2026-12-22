@@ -1,0 +1,158 @@
+/**
+ * T17 受控画布 selector：nodes / edges 一律由 `semantic + view` 派生。
+ *
+ * - 节点集合的唯一来源是 `semantic.blocks`；端口唯一来源是 `BlockSpec.ports`；
+ * - 几何由 `view.nodes` 覆盖，缺失时按网格布局生成并量化到网格；
+ * - `view` 中的孤儿节点/折点（语义里没有对应 ID）静默丢弃；
+ * - 绝不读取/写入画布库内置 Graph 状态，也不产生任何自定义端口名。
+ */
+import type {
+  BlockRegistry,
+  CanvasEdge,
+  CanvasModel,
+  CanvasNode,
+  ModelDocument,
+  PortSpec,
+  Semantic,
+  SemanticBlock,
+  View,
+  ViewEdge,
+  ViewNode,
+  ViewSelector,
+} from '@ode/contracts';
+import {
+  DEFAULT_NODE_HEIGHT,
+  DEFAULT_NODE_WIDTH,
+  defaultGridLayout,
+  normalizedRect,
+  portAnchors,
+  quantizePoints,
+} from './geometry';
+import type { Point } from './geometry';
+
+export interface SelectorOptions {
+  /** 网格步长，默认 GRID_SIZE */
+  grid?: number;
+}
+
+/** data 中的锚点、标签等只用于显示；相对坐标，不进入语义哈希 */
+export interface CanvasNodeData extends Record<string, unknown> {
+  type: string;
+  label: string;
+  params: Record<string, unknown>;
+  anchors: Record<string, Point>;
+  style?: string;
+  icon?: string;
+  collapsed?: boolean;
+  width: number;
+  height: number;
+}
+
+const EMPTY_REGISTRY: BlockRegistry = {
+  specs: {},
+  get: () => undefined,
+  has: () => false,
+  list: () => [],
+};
+
+function specsFor(registry: BlockRegistry | undefined, block: SemanticBlock): PortSpec[] {
+  const spec = (registry ?? EMPTY_REGISTRY).get(String(block.type));
+  // 端口名完全来自 BlockSpec.ports；未知块类型退化为无端口，不自行编造
+  return spec ? spec.ports.map((port) => ({ ...port })) : [];
+}
+
+function viewNodeIndex(view: View | undefined): Map<string, ViewNode> {
+  const index = new Map<string, ViewNode>();
+  for (const node of view?.nodes ?? []) {
+    if (node && typeof node.id === 'string') index.set(node.id, node);
+  }
+  return index;
+}
+
+function viewEdgeIndex(view: View | undefined): Map<string, ViewEdge> {
+  const index = new Map<string, ViewEdge>();
+  for (const edge of view?.edges ?? []) {
+    if (edge && typeof edge.id === 'string') index.set(edge.id, edge);
+  }
+  return index;
+}
+
+/** 冻结签名 `ViewSelector` 的默认实现 */
+export const selectCanvasModel: ViewSelector = (semantic, view, registry) =>
+  buildCanvasModel(semantic, view, registry);
+
+export function buildCanvasModel(
+  semantic: Semantic,
+  view: View | undefined,
+  registry: BlockRegistry,
+  options: SelectorOptions = {},
+): CanvasModel {
+  const grid = options.grid;
+  const defaults = defaultGridLayout(semantic, grid);
+  const nodesById = viewNodeIndex(view);
+  const edgesById = viewEdgeIndex(view);
+  const blocks = [...semantic.blocks].sort((a, b) => a.id.localeCompare(b.id));
+
+  const nodes: CanvasNode[] = blocks.map((block) => {
+    const ports = specsFor(registry, block);
+    const fallback = defaults.get(block.id) ?? {
+      x: 0,
+      y: 0,
+      w: DEFAULT_NODE_WIDTH,
+      h: DEFAULT_NODE_HEIGHT,
+    };
+    const viewNode = nodesById.get(block.id);
+    const rect = normalizedRect(viewNode, fallback, grid);
+    const data: CanvasNodeData = {
+      type: String(block.type),
+      label: viewNode?.label ?? block.id,
+      params: { ...block.params },
+      anchors: portAnchors(ports, rect.w, rect.h),
+      width: rect.w,
+      height: rect.h,
+      ...(viewNode?.style !== undefined ? { style: viewNode.style } : {}),
+      ...(viewNode?.icon !== undefined ? { icon: viewNode.icon } : {}),
+      ...(viewNode?.collapsed !== undefined ? { collapsed: viewNode.collapsed } : {}),
+    };
+    return {
+      id: block.id,
+      x: rect.x,
+      y: rect.y,
+      w: rect.w,
+      h: rect.h,
+      ports,
+      data: data as unknown as Record<string, unknown>,
+    };
+  });
+
+  const known = new Set(nodes.map((node) => node.id));
+  const lines = [...semantic.lines].sort((a, b) => a.id.localeCompare(b.id));
+  const edges: CanvasEdge[] = [];
+  for (const line of lines) {
+    // 悬空语义连线不产生画布边，避免渲染层出现不存在的端口/节点
+    if (!known.has(line.from.block) || !known.has(line.to.block)) continue;
+    const points = quantizePoints(edgesById.get(line.id)?.points, grid);
+    edges.push({
+      id: line.id,
+      source: line.from.block,
+      sourceHandle: line.from.port,
+      target: line.to.block,
+      targetHandle: line.to.port,
+      ...(points ? { points } : {}),
+    });
+  }
+  return { nodes, edges };
+}
+
+export function createViewSelector(options: SelectorOptions = {}): ViewSelector {
+  return (semantic, view, registry) => buildCanvasModel(semantic, view, registry, options);
+}
+
+/** 便捷入口：由完整文档派生（编译期不用，仅画布层） */
+export function selectDocument(
+  document: ModelDocument,
+  registry: BlockRegistry,
+  options: SelectorOptions = {},
+): CanvasModel {
+  return buildCanvasModel(document.semantic, document.view, registry, options);
+}

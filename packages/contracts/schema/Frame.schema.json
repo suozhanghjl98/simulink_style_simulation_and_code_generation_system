@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ode-contracts.local/schema/Frame.schema.json",
+  "title": "Frame",
+  "description": "02 号文档 1.2.6 帧协议。批量推进返回，内核侧 min/max 降采样保证尖峰不丢失、传输量与步长解耦。",
+  "type": "object",
+  "required": ["kind", "seq", "t0", "t1", "signals", "state"],
+  "properties": {
+    "kind": { "type": "string", "const": "frame" },
+    "seq": { "type": "integer", "minimum": 0, "description": "单调递增，前端按 seq 增量绘制" },
+    "t0": { "type": "number" },
+    "t1": { "type": "number" },
+    "signals": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/FrameSignal" }
+    },
+    "state": {
+      "type": "string",
+      "enum": ["running", "paused", "stopped", "idle", "finished"]
+    },
+    "window": {
+      "type": "object",
+      "description": "可选滚动窗口/内存上限策略元数据",
+      "properties": {
+        "maxSignals": { "type": "integer", "minimum": 0 },
+        "maxPoints": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "definitions": {
+    "FrameSignal": {
+      "type": "object",
+      "description": "等间隔抽样用 t[]+v[]；min/max 包络用 t[]+min[]+max[]。列长度与 t[] 一致由运行时保证。",
+      "required": ["id"],
+      "anyOf": [
+        { "required": ["v"] },
+        { "required": ["min", "max"] }
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "t": { "type": "array", "items": { "type": "number" } },
+        "v": { "type": "array", "items": { "type": "number" } },
+        "min": { "type": "array", "items": { "type": "number" } },
+        "max": { "type": "array", "items": { "type": "number" } },
+        "unit": { "type": "string" }
+      }
+    }
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_hybrid_loop",
+  "name": "混合闭环示例（1/s + ZOH + 1/z + Compute）",
+  "semantic": {
+    "blocks": [
+      { "id": "i1", "type": "Integrator", "params": { "x0": 1 } },
+      { "id": "z1", "type": "ZOH", "params": { "ts": 0.01 } },
+      { "id": "d1", "type": "UnitDelay", "params": { "ts": 0.02, "x0": 3 } },
+      { "id": "d2", "type": "UnitDelay", "params": { "ts": 0.02, "x0": 5 } },
+      {
+        "id": "cc",
+        "type": "Compute",
+        "params": { "body": "return mul(u, -0.5);", "inputs": ["u"], "outputs": ["y"] }
+      },
+      {
+        "id": "c1",
+        "type": "Compute",
+        "params": { "body": "return add(u, 1);", "inputs": ["u"], "outputs": ["y"] }
+      }
+    ],
+    "lines": [
+      { "id": "L0", "from": { "block": "i1", "port": "y" }, "to": { "block": "cc", "port": "u" } },
+      { "id": "L1", "from": { "block": "cc", "port": "y" }, "to": { "block": "i1", "port": "dx" } },
+      { "id": "L2", "from": { "block": "i1", "port": "y" }, "to": { "block": "z1", "port": "u" } },
+      { "id": "L3", "from": { "block": "z1", "port": "y" }, "to": { "block": "c1", "port": "u" } },
+      { "id": "L4", "from": { "block": "c1", "port": "y" }, "to": { "block": "d1", "port": "u" } },
+      { "id": "L5", "from": { "block": "d1", "port": "y" }, "to": { "block": "d2", "port": "u" } },
+      {
+        "id": "L6",
+        "from": { "block": "d2", "port": "y" },
+        "to": { "block": "c1", "port": "u" },
+        "signal": "feedback"
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {},
+      "outputs": [{ "name": "y" }]
+    },
+    "config": {
+      "solver": { "type": "fixed-step-euler", "h": 0.01, "stop": 0.3 },
+      "probes": [{ "id": "p1", "signal": "feedback", "name": "feedback" }]
+    },
+    "outputs": [{ "name": "y" }]
+  },
+  "view": {
+    "nodes": [
+      { "id": "cc", "x": 40, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "cc · mul(-0.5)", "icon": "f(x)" },
+      { "id": "i1", "x": 260, "y": 200, "w": 160, "h": 80, "style": "ode-integrator", "label": "i1 · 1/s", "icon": "1/s" },
+      { "id": "z1", "x": 480, "y": 200, "w": 160, "h": 80, "style": "ode-zoh", "label": "z1 · ZOH", "icon": "ZOH" },
+      { "id": "c1", "x": 700, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "c1 · add(1)", "icon": "f(x)" },
+      { "id": "d1", "x": 920, "y": 200, "w": 160, "h": 80, "style": "ode-delay", "label": "d1 · 1/z", "icon": "1/z" },
+      { "id": "d2", "x": 1140, "y": 200, "w": 160, "h": 80, "style": "ode-delay", "label": "d2 · 1/z", "icon": "1/z" }
+    ],
+    "edges": [
+      { "id": "L0", "points": [[200, 240], [260, 240]] },
+      { "id": "L1", "points": [[220, 280], [220, 340], [340, 340], [340, 280]] },
+      { "id": "L2", "points": [[420, 240], [480, 240]] },
+      { "id": "L3", "points": [[640, 240], [700, 240]] },
+      { "id": "L4", "points": [[860, 240], [920, 240]] },
+      { "id": "L5", "points": [[1080, 240], [1140, 240]] },
+      { "id": "L6", "points": [[1220, 280], [1220, 400], [780, 400], [780, 280]] }
+    ],
+    "annotations": [
+      { "id": "a1", "text": "连续部分 1/s", "x": 260, "y": 100 },
+      { "id": "a2", "text": "离散部分 · 多速率", "x": 700, "y": 100 }
+    ]
+  }
+}

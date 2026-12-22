@@ -1,0 +1,117 @@
+// @vitest-environment jsdom
+/** T22 运行控制 UI：按钮/表单折成 cmd，诊断回显，无绘图与语义计算。 */
+import { WebSocket as WsWebSocket } from 'ws';
+import type { Diagnostic } from '@ode/contracts';
+import { MockRuntimeServer } from './mockRuntimeServer';
+import { createRunControlPanel } from './panel';
+import { RunController } from './runController';
+import type { SocketFactory, SocketLike } from './types';
+
+const createSocket: SocketFactory = (url: string): SocketLike =>
+  new WsWebSocket(url) as unknown as SocketLike;
+
+function click(button: Element): void {
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+}
+
+describe('createRunControlPanel', () => {
+  let server: MockRuntimeServer;
+  let controller: RunController;
+
+  beforeEach(async () => {
+    document.body.replaceChildren();
+    server = await MockRuntimeServer.start({ frameBeforeAck: false });
+    controller = new RunController({
+      url: server.url,
+      createSocket,
+      reconnectDelayMs: 20,
+      inputSources: ['u'],
+    });
+    controller.connect();
+    await controller.channel.waitForOpen();
+  });
+
+  afterEach(async () => {
+    controller.close();
+    await server.close();
+    document.body.replaceChildren();
+  });
+
+  it('六个按钮与 cmd 一一对应，状态回显 ack.seq', async () => {
+    const diagnostics: Diagnostic[] = [];
+    const panel = createRunControlPanel(controller, {
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    document.body.appendChild(panel.element);
+    const buttons = Array.from(panel.element.querySelectorAll('button[data-cmd]'));
+    expect(buttons.map((b) => b.getAttribute('data-cmd'))).toEqual([
+      'compile',
+      'run',
+      'pause',
+      'resume',
+      'single-frame',
+      'stop',
+      'set_param',
+    ]);
+    for (const button of buttons.slice(0, 6)) click(button);
+    await vi.waitFor(() => expect(server.commands.length).toBe(6), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(server.commands.map((e) => e.message.cmd)).toEqual([
+      'compile',
+      'run',
+      'pause',
+      'resume',
+      'single-frame',
+      'stop',
+    ]);
+    await vi.waitFor(() => expect(panel.status.textContent).toContain('ack.seq=6'), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(diagnostics).toEqual([]);
+    panel.dispose();
+    expect(panel.element.childElementCount).toBe(0);
+  });
+
+  it('set_param 表单：可调源发送命令，非法目标本地拒绝并回显诊断', async () => {
+    const diagnostics: Diagnostic[] = [];
+    const panel = createRunControlPanel(controller, {
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    document.body.appendChild(panel.element);
+    const name = panel.element.querySelector('[data-testid="param-name"]') as HTMLInputElement;
+    const value = panel.element.querySelector('[data-testid="param-value"]') as HTMLInputElement;
+    const setButton = panel.element.querySelector('button[data-cmd="set_param"]') as HTMLElement;
+
+    name.value = 'u';
+    value.value = '3.5';
+    click(setButton);
+    await vi.waitFor(() => expect(server.commands.length).toBe(1), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(server.commands[0].message).toMatchObject({
+      kind: 'cmd',
+      cmd: 'set_param',
+      name: 'u',
+      value: 3.5,
+    });
+    await vi.waitFor(() => expect(panel.status.textContent).toContain('生效于帧边界'), {
+      interval: 2,
+      timeout: 3000,
+    });
+
+    name.value = 'kp';
+    click(setButton);
+    await vi.waitFor(() => expect(panel.status.textContent).toContain('可调输入源'), {
+      interval: 2,
+      timeout: 3000,
+    });
+    expect(server.commands.length).toBe(1); // 非法目标未发送
+    expect(diagnostics.length).toBe(1);
+    expect(diagnostics[0].code).toBe('E_PARAM');
+    expect(controller.seq).toBe(1);
+  });
+});

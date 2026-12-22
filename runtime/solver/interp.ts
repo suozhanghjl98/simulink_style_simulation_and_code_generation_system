@@ -1,0 +1,606 @@
+/**
+ * T10：解释执行器（W2，独占写 runtime/solver/interp.ts）。
+ *
+ * 消费 T00 冻结的 `ComputePlan` / `StateSnapshot` / `ComputePlanEval` 契约与
+ * T01 冻结的 `functionRegistry`（只读），不导入同波次其它卡的实现。
+ *
+ * 固定执行顺序（03 号 2.6 / 02 号 1.2.4）：
+ *   采样边界锁存 → nodes 求值 → sinks（仅 unitdelay）写回 → outputs 赋值
+ * `1/z` 写回统一在整张 DAG 求值之后，节拍内只读旧状态 `x_d[k]`，
+ * 下一拍状态 `x_d[k+1]` 由 step() 返回的新快照给出，环形 1/z 每拍只移一位。
+ *
+ * `eval(stateSnapshot, time, inputs)` 是无状态纯函数入口：
+ *   - 不读取任何全局可变状态、不隐式访问时间、不跨步记忆；
+ *   - 每次调用只分配一个静态大小的 Float64Array（= plan.slots），
+ *     编译期已把 sources / nodes / sinks / outputs 展平为紧凑指令表；
+ *   - 可在一步内以不同 stage 状态多次调用，结果逐位一致。
+ */
+import type {
+  ComputePlan,
+  ComputePlanEval,
+  EvalInputs,
+  FunctionRegistry,
+  Operand,
+  PlanNode,
+  PlanNodeKind,
+  Sink,
+  SlotVector,
+  Source,
+  StateSnapshot,
+} from '@ode/contracts';
+import { functionRegistry as defaultFunctionRegistry } from '../../packages/blockspecs/src/index';
+
+/* ------------------------------- 常量与口径 ------------------------------- */
+
+/** T07 的 `lit:<number>` 字面量操作数（Operand 数字一律是槽位下标） */
+export const LITERAL_PREFIX = 'lit:';
+const LEGACY_LITERAL_PREFIX = 'literal:';
+const CONSTANT_PREFIX = 'const.';
+const INPUT_PREFIX = 'input:';
+
+/** 固定阶段序列；sinks 与 outputs 均为 nodes 之后的独立阶段 */
+export const INTERP_EXECUTION_ORDER = [
+  'boundary-latch',
+  'nodes',
+  'sinks',
+  'outputs',
+] as const;
+export type InterpPhase = (typeof INTERP_EXECUTION_ORDER)[number];
+
+/** 防御性上界：循环体执行次数绝不超过该值，保证执行时间上界可静态确定 */
+const DEFAULT_MAX_LOOP_ITERATIONS = 65536;
+const MAX_LOOP_NESTING = 32;
+
+export interface InterpOptions {
+  /** 注入的 FunctionSpec 注册表；默认只读导入 T01 的冻结单例 */
+  registry?: FunctionRegistry;
+  /** 定界循环迭代次数硬上界 */
+  maxLoopIterations?: number;
+}
+
+/**
+ * 循环节点的编排层扩展（不修改冻结契约，仅在解释执行期读取可选字段）：
+ * `body` 给出循环体节点 ID 序列；`W_DYNAMIC_FLOW` 的通用循环节点按
+ * "循环体单次执行最坏情况"复用固定槽位，缺省时由固定槽位窗口推导 body。
+ */
+export interface LoopNodeExtension {
+  bound?: number;
+  body?: readonly string[];
+  iterations?: number;
+}
+export type InterpPlanNode = PlanNode & LoopNodeExtension;
+
+/* ------------------------------ 编译期描述 -------------------------------- */
+
+type Ref =
+  | { kind: 'slot'; slot: number }
+  | { kind: 'literal'; value: number }
+  | { kind: 'input'; names: string[] }
+  | { kind: 'time' };
+
+type SourceRef =
+  | { kind: 'state'; group: 'continuous' | 'discrete' | 'zoh'; index: number }
+  | { kind: 'literal'; value: number }
+  | { kind: 'input'; names: string[] }
+  | { kind: 'time' };
+
+interface LoopMeta {
+  bound: Ref;
+  /** 循环体指令下标（固定槽位 / 显式 body） */
+  body: number[];
+  /** 通用循环：单次最坏情况执行；定界循环：按上界迭代 */
+  general: boolean;
+  maxIterations: number;
+}
+
+interface Instruction {
+  id: string;
+  op: string;
+  kind: PlanNodeKind;
+  refs: Ref[];
+  out: number;
+  evalFn?: (...args: number[]) => number;
+  /** 复用的定长参数暂存区，编译期一次分配、运行期不分配 */
+  args: number[];
+  /** op 自身编码的字面量/输入/常量（T04 的 statement 叶节点） */
+  selfRef?: Ref;
+  loop?: LoopMeta;
+}
+
+interface SinkWriteMeta {
+  name: string;
+  slot: number;
+  kind: Sink['kind'];
+  blockId?: string;
+  /** 对应 stateSnapshot.discrete 的下标；-1 表示无对应状态 */
+  stateIndex: number;
+}
+
+export interface SinkWrite {
+  name: string;
+  slot: number;
+  kind: Sink['kind'];
+  blockId?: string;
+  value: number;
+  stateIndex: number;
+}
+
+export interface InterpStep {
+  /** 采样边界锁存 + nodes 求值后的槽位向量（= eval 的返回值） */
+  readonly slots: SlotVector;
+  /** sinks 写回后的新状态快照；输入快照绝不被修改 */
+  readonly state: StateSnapshot;
+  /** outputs 赋值结果 */
+  readonly outputs: Readonly<Record<string, number>>;
+  /** 1/z 写回动作，统一发生在整张 DAG 之后 */
+  readonly sinkWrites: readonly SinkWrite[];
+  readonly phases: readonly InterpPhase[];
+}
+
+export interface Interpreter {
+  readonly plan: ComputePlan;
+  readonly slots: number;
+  /** 无状态纯函数入口：boundary-latch → nodes，返回静态大小槽位向量 */
+  eval: ComputePlanEval;
+  /** 完整固定顺序：boundary-latch → nodes → sinks → outputs */
+  step(stateSnapshot: StateSnapshot, time: number, inputs: EvalInputs): InterpStep;
+  /** 采样边界锁存：把固定槽位源写入目标槽位向量 */
+  boundaryLatch(stateSnapshot: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array): void;
+  /** nodes 求值（不含 boundary-latch），供求解器复用已锁存的槽位 */
+  evaluateNodes(stateSnapshot: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array): void;
+  /** 整张 DAG 之后读取 sinks；不修改任何状态 */
+  sinkWrites(slots: SlotVector): readonly SinkWrite[];
+  /** 把 sinks 值写回新状态快照 */
+  writeBack(stateSnapshot: StateSnapshot, writes: readonly SinkWrite[], time?: number): StateSnapshot;
+  /** outputs 赋值 */
+  outputs(slots: SlotVector): Readonly<Record<string, number>>;
+}
+
+interface Compiled {
+  size: number;
+  bindings: Array<SourceRef | undefined>;
+  instructions: Instruction[];
+  skip: Set<number>;
+  sinks: SinkWriteMeta[];
+  outputs: ReadonlyArray<{ name: string; slot: number }>;
+  maxIterations: number;
+}
+
+/* ------------------------------ 引用解析 ---------------------------------- */
+
+function asFiniteNumber(raw: string): number | undefined {
+  if (raw === '') return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function inputNames(raw: string): string[] {
+  const names = new Set<string>();
+  const add = (name: string): void => { if (name !== '') names.add(name); };
+  add(raw);
+  let rest = raw;
+  for (const prefix of [INPUT_PREFIX, '@input:', 'boundary:input:', 'in.', 'in:', '@']) {
+    if (rest.startsWith(prefix)) { rest = rest.slice(prefix.length); break; }
+  }
+  add(rest);
+  if (rest.startsWith('input:')) add(rest.slice('input:'.length));
+  return [...names];
+}
+
+/** 把 ComputePlan 的 Operand 编译成紧凑引用描述 */
+function compileOperand(operand: Operand, plan: ComputePlan): Ref {
+  if (typeof operand === 'number') {
+    return { kind: 'slot', slot: Number.isFinite(operand) ? Math.trunc(operand) : 0 };
+  }
+  const raw = String(operand);
+  let value = asFiniteNumber(
+    raw.startsWith(LITERAL_PREFIX) ? raw.slice(LITERAL_PREFIX.length)
+      : raw.startsWith(LEGACY_LITERAL_PREFIX) ? raw.slice(LEGACY_LITERAL_PREFIX.length)
+        : '',
+  );
+  if (raw.startsWith(LITERAL_PREFIX) || raw.startsWith(LEGACY_LITERAL_PREFIX)) {
+    if (value === undefined) value = 0;
+    return { kind: 'literal', value };
+  }
+  if (raw.startsWith(CONSTANT_PREFIX) || raw.startsWith('const:')) {
+    const name = raw.slice(raw.startsWith(CONSTANT_PREFIX) ? CONSTANT_PREFIX.length : 'const:'.length);
+    return { kind: 'literal', value: plan.constants?.[name] ?? 0 };
+  }
+  if (
+    raw.startsWith(INPUT_PREFIX) || raw.startsWith('@input:') ||
+    raw.startsWith('boundary:input:') || raw.startsWith('in.')
+  ) {
+    return { kind: 'input', names: inputNames(raw) };
+  }
+  if (raw === 't' || raw === 'time' || raw === '@time') return { kind: 'time' };
+  if (Object.prototype.hasOwnProperty.call(plan.constants ?? {}, raw)) {
+    return { kind: 'literal', value: (plan.constants as Record<string, number>)[raw] };
+  }
+  // 未知字符串按可调输入名解析（找不到时确定性回退 0）
+  return { kind: 'input', names: inputNames(raw) };
+}
+
+/** op 自身编码的值（T04 发射的 literal:N / constant:name / input:port 叶节点） */
+function compileSelfRef(op: string, plan: ComputePlan): Ref | undefined {
+  if (op.startsWith(LITERAL_PREFIX) || op.startsWith(LEGACY_LITERAL_PREFIX)) {
+    return compileOperand(op, plan);
+  }
+  if (op.startsWith('constant:')) {
+    const name = op.slice('constant:'.length);
+    return { kind: 'literal', value: plan.constants?.[name] ?? 0 };
+  }
+  if (op.startsWith(INPUT_PREFIX)) {
+    return { kind: 'input', names: inputNames(op) };
+  }
+  return undefined;
+}
+
+function readRef(
+  ref: Ref | SourceRef,
+  slots: Float64Array,
+  state: StateSnapshot,
+  time: number,
+  inputs: EvalInputs,
+): number {
+  switch (ref.kind) {
+    case 'literal': return ref.value;
+    case 'time': return time;
+    case 'slot': return slots[ref.slot] ?? 0;
+    case 'state': {
+      const group = state[ref.group];
+      return group?.[ref.index] ?? 0;
+    }
+    case 'input': {
+      for (const name of ref.names) {
+        if (Object.prototype.hasOwnProperty.call(inputs, name)) {
+          const value = inputs[name];
+          return typeof value === 'number' ? value : 0;
+        }
+        if (name === 't' || name === 'time') return time;
+      }
+      return 0;
+    }
+  }
+}
+
+/* ------------------------------ 计划编译 --------------------------------- */
+
+function maxReferencedSlot(plan: ComputePlan): number {
+  let max = -1;
+  const bump = (slot: number): void => {
+    if (Number.isFinite(slot) && slot > max && slot >= 0) max = Math.trunc(slot);
+  };
+  for (const s of plan.sources ?? []) bump(s.slot);
+  for (const n of plan.nodes ?? []) { bump(n.out); for (const o of n.in ?? []) if (typeof o === 'number') bump(o); }
+  for (const o of plan.outputs ?? []) bump(o.slot);
+  for (const s of plan.sinks ?? []) bump(s.slot);
+  return max + 1;
+}
+
+function sourceBindings(plan: ComputePlan, size: number): Array<SourceRef | undefined> {
+  const bindings: Array<SourceRef | undefined> = new Array<SourceRef | undefined>(size);
+  const indices = { continuous: 0, discrete: 0, zoh: 0 };
+  const sorted: Source[] = [...(plan.sources ?? [])].sort((a, b) => a.slot - b.slot);
+  for (const src of sorted) {
+    if (src.slot < 0 || src.slot >= size) continue;
+    const label = src.name ?? src.id;
+    switch (src.kind) {
+      case 'unitdelay-state':
+        bindings[src.slot] = { kind: 'state', group: 'discrete', index: indices.discrete++ };
+        break;
+      case 'zoh-latch':
+        bindings[src.slot] = { kind: 'state', group: 'zoh', index: indices.zoh++ };
+        break;
+      case 'integrator-state':
+        bindings[src.slot] = { kind: 'state', group: 'continuous', index: indices.continuous++ };
+        break;
+      case 'constant':
+        bindings[src.slot] = {
+          kind: 'literal',
+          value: plan.constants?.[label] ?? plan.constants?.[src.id] ?? 0,
+        };
+        break;
+      case 'input':
+        bindings[src.slot] = (label === 't' || label === 'time')
+          ? { kind: 'time' }
+          : { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) };
+        break;
+      default:
+        // boundary：来自连续/边界分区的采样边界值，由 inputs 显式注入
+        bindings[src.slot] = { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) };
+        break;
+    }
+  }
+  return bindings;
+}
+
+function nodeKind(node: InterpPlanNode): PlanNodeKind {
+  if (node.kind !== undefined) return node.kind;
+  const op = node.op.toLowerCase();
+  if (op.includes('general-for') || op.includes('while')) return 'general-for';
+  if (op.includes('bounded-for') || op.includes('for')) return 'bounded-for';
+  if (op.includes('if') || op.includes('else') || op.includes('branch')) return 'if';
+  if (op.includes('return')) return 'return';
+  return 'op';
+}
+
+function sinkStateIndex(sink: Sink, delays: readonly Source[], ordinal: number): number {
+  const label = sink.name.replace(/\.next$/, '');
+  const candidates = [sink.blockId, label, sink.name].filter((v): v is string => typeof v === 'string' && v !== '');
+  for (let i = 0; i < delays.length; i += 1) {
+    const src = delays[i];
+    const hit = candidates.some((c) =>
+      c === src.id || c === src.name || src.id === `${c}.y` || src.id === `${c}.next` ||
+      src.id.startsWith(`${c}.`) || (src.name !== undefined && src.name !== '' && src.id.endsWith(`.${c}`)));
+    if (hit) return i;
+  }
+  // 无显式对应时按槽位顺序对齐（plan.ts 的 stateLayout 即按此顺序）
+  return ordinal < delays.length ? ordinal : -1;
+}
+
+function compile(plan: ComputePlan, options: InterpOptions): Compiled {
+  const registry = options.registry ?? defaultFunctionRegistry;
+  const maxIterations = Math.max(1, Math.trunc(options.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS));
+  const size = Math.max(0, Math.trunc(plan.slots ?? 0), maxReferencedSlot(plan));
+  const bindings = sourceBindings(plan, size);
+  const rawNodes: readonly InterpPlanNode[] = (plan.nodes ?? []) as readonly InterpPlanNode[];
+
+  const instructions: Instruction[] = rawNodes.map((node) => {
+    const spec = registry.get(node.op);
+    const refs = (node.in ?? []).map((o) => compileOperand(o, plan));
+    // 注册算子用 signature.arity；statement 语句节点按 in 操作数个数直通
+    const arity = spec !== undefined ? spec.signature.arity : refs.length;
+    return {
+      id: node.id,
+      op: node.op,
+      kind: nodeKind(node),
+      refs,
+      out: Number.isFinite(node.out) ? Math.trunc(node.out) : 0,
+      ...(spec !== undefined ? { evalFn: spec.eval } : {}),
+      args: new Array<number>(arity).fill(0),
+      ...(spec === undefined ? { selfRef: compileSelfRef(node.op, plan) } : {}),
+    };
+  });
+  const byId = new Map<string, number>();
+  instructions.forEach((ins, i) => { if (!byId.has(ins.id)) byId.set(ins.id, i); });
+
+  // W_DYNAMIC_FLOW 通用循环：固定槽位窗口 = [sources.length, sources.length + maxLoopBodySlots)
+  const loopSlotStart = (plan.sources ?? []).length;
+  const loopSlotEnd = loopSlotStart + Math.max(0, plan.flow?.maxLoopBodySlots ?? 0);
+  const skip = new Set<number>();
+
+  for (let i = 0; i < rawNodes.length; i += 1) {
+    const node = rawNodes[i];
+    const ins = instructions[i];
+    const isLoop = ins.kind === 'bounded-for' || ins.kind === 'general-for';
+    if (!isLoop) continue;
+    const general = ins.kind === 'general-for';
+    let body: number[] = [];
+    if (node.body !== undefined) {
+      body = node.body.map((id) => byId.get(id)).filter((j): j is number => j !== undefined);
+    } else if (loopSlotEnd > loopSlotStart) {
+      // 无显式 body 时按"循环体单次执行最坏情况"的固定槽位推导连续体
+      for (let j = i + 1; j < instructions.length; j += 1) {
+        if (instructions[j].out < loopSlotStart || instructions[j].out >= loopSlotEnd) break;
+        body.push(j);
+      }
+    }
+    for (const j of body) skip.add(j);
+    const boundRef: Ref = node.bound !== undefined
+      ? { kind: 'literal', value: node.bound }
+      : (ins.refs[0] ?? { kind: 'literal', value: 0 });
+    const explicit = node.iterations ?? (Number.isFinite(node.bound) ? node.bound : undefined);
+    ins.loop = {
+      bound: boundRef,
+      body,
+      general,
+      maxIterations: Math.min(maxIterations, Math.max(1, Math.trunc(
+        explicit ?? (boundRef.kind === 'literal' ? boundRef.value : maxIterations),
+      ))),
+    };
+  }
+
+  const delays: Source[] = (plan.sources ?? [])
+    .filter((s) => s.kind === 'unitdelay-state')
+    .sort((a, b) => a.slot - b.slot);
+  const sinks: SinkWriteMeta[] = (plan.sinks ?? []).map((sink, ordinal) => ({
+    name: sink.name,
+    slot: Math.trunc(sink.slot),
+    kind: sink.kind,
+    ...(sink.blockId !== undefined ? { blockId: sink.blockId } : {}),
+    stateIndex: sinkStateIndex(sink, delays, ordinal),
+  }));
+  const outputs = (plan.outputs ?? []).map((o) => ({ name: o.name, slot: Math.trunc(o.slot) }));
+
+  // 编译器常量已在 compileOperand / sourceBindings 编译期内联，运行期不再查表
+  return { size, bindings, instructions, skip, sinks, outputs, maxIterations };
+}
+
+/* ------------------------------ 指令执行 --------------------------------- */
+
+function statementValue(
+  ins: Instruction,
+  args: readonly number[],
+  state: StateSnapshot,
+  time: number,
+  inputs: EvalInputs,
+  slots: Float64Array,
+): number {
+  if (ins.kind === 'if' && args.length >= 3) {
+    // T04 的 [condition, ...thenOuts, ...elseOuts]：等长双分支时按条件选一支
+    const branch = Math.floor((args.length - 1) / 2);
+    const chosen = args[0] !== 0 ? args[1] : args[1 + (branch > 0 ? branch : 1)];
+    return chosen ?? args[0] ?? 0;
+  }
+  if (args.length > 0) return args[0];
+  if (ins.selfRef !== undefined) return readRef(ins.selfRef, slots, state, time, inputs);
+  return 0;
+}
+
+interface RunContext {
+  instructions: Instruction[];
+  slots: Float64Array;
+  state: StateSnapshot;
+  time: number;
+  inputs: EvalInputs;
+  maxIterations: number;
+}
+
+function argsOf(ins: Instruction, ctx: RunContext): number[] {
+  const args = ins.args;
+  for (let i = 0; i < args.length; i += 1) {
+    const ref = ins.refs[i];
+    args[i] = ref === undefined ? 0 : readRef(ref, ctx.slots, ctx.state, ctx.time, ctx.inputs);
+  }
+  return args;
+}
+
+function runInstruction(ins: Instruction, ctx: RunContext, depth: number): void {
+  const args = argsOf(ins, ctx);
+  if (ins.loop !== undefined && depth < MAX_LOOP_NESTING) {
+    const bound = readRef(ins.loop.bound, ctx.slots, ctx.state, ctx.time, ctx.inputs);
+    const requested = ins.loop.general ? 1 : (Number.isFinite(bound) ? Math.max(0, Math.floor(bound)) : 0);
+    const iterations = Math.min(requested, ins.loop.maxIterations, ctx.maxIterations);
+    for (let k = 0; k < iterations; k += 1) {
+      for (const j of ins.loop.body) runInstruction(ctx.instructions[j], ctx, depth + 1);
+    }
+    const last = ins.loop.body.length > 0 ? ctx.instructions[ins.loop.body[ins.loop.body.length - 1]] : undefined;
+    ctx.slots[ins.out] = last !== undefined ? (ctx.slots[last.out] ?? 0) : (args[0] ?? 0);
+    return;
+  }
+  if (ins.evalFn !== undefined) {
+    ctx.slots[ins.out] = ins.evalFn(...args);
+    return;
+  }
+  ctx.slots[ins.out] = statementValue(ins, args, ctx.state, ctx.time, ctx.inputs, ctx.slots);
+}
+
+/* -------------------------------- 对外入口 ------------------------------- */
+
+/**
+ * 由 ComputePlan 编译一次紧凑指令表，返回无状态解释器。
+ * 编译期产物只读；运行期不分配大对象、不读取全局状态。
+ */
+export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}): Interpreter {
+  const c = compile(plan, options);
+  const ctxOf = (slots: Float64Array, state: StateSnapshot, time: number, inputs: EvalInputs): RunContext => ({
+    instructions: c.instructions, slots, state, time, inputs, maxIterations: c.maxIterations,
+  });
+
+  const boundaryLatch = (
+    state: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array,
+  ): void => {
+    for (let s = 0; s < c.size; s += 1) {
+      const binding = c.bindings[s];
+      slots[s] = binding === undefined ? 0 : readRef(binding, slots, state, time, inputs);
+    }
+  };
+
+  const evaluateNodes = (
+    state: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array,
+  ): void => {
+    const ctx = ctxOf(slots, state, time, inputs);
+    for (let i = 0; i < c.instructions.length; i += 1) {
+      if (c.skip.has(i)) continue;
+      runInstruction(c.instructions[i], ctx, 0);
+    }
+  };
+
+  const evalFn: ComputePlanEval = (state, time, inputs): SlotVector => {
+    const slots = new Float64Array(c.size);
+    // 1) 采样边界锁存（sources 固定槽位映射状态/输入/常量/边界）
+    boundaryLatch(state, time, inputs, slots);
+    // 2) nodes 按 plan.nodes 顺序求值（含直线语句、定界循环、通用循环）
+    evaluateNodes(state, time, inputs, slots);
+    return slots;
+  };
+
+  const sinkWrites = (slots: SlotVector): readonly SinkWrite[] => c.sinks.map((s) => ({
+    name: s.name,
+    slot: s.slot,
+    kind: s.kind,
+    ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
+    value: slots[s.slot] ?? 0,
+    stateIndex: s.stateIndex,
+  }));
+
+  const writeBack = (
+    state: StateSnapshot, writes: readonly SinkWrite[], time?: number,
+  ): StateSnapshot => {
+    if (writes.length === 0) return state;
+    const discrete = state.discrete.slice();
+    for (const w of writes) {
+      if (w.kind !== 'unitdelay' || w.stateIndex < 0) continue;
+      discrete[w.stateIndex] = w.value;
+    }
+    return {
+      continuous: state.continuous,
+      discrete,
+      zoh: state.zoh,
+      ...(state.time !== undefined || time !== undefined ? { time: state.time ?? time } : {}),
+    };
+  };
+
+  const outputs = (slots: SlotVector): Readonly<Record<string, number>> => {
+    const result: Record<string, number> = {};
+    for (const o of c.outputs) result[o.name] = slots[o.slot] ?? 0;
+    return result;
+  };
+
+  const step = (state: StateSnapshot, time: number, inputs: EvalInputs): InterpStep => {
+    const slots = evalFn(state, time, inputs) as Float64Array;
+    // 3) sinks 写回：整张 DAG 之后统一进行，不修改传入的 stage 快照
+    const writes = sinkWrites(slots);
+    const next = writeBack(state, writes, time);
+    // 4) outputs 赋值
+    const out = outputs(slots);
+    return { slots, state: next, outputs: out, sinkWrites: writes, phases: INTERP_EXECUTION_ORDER };
+  };
+
+  return {
+    plan,
+    slots: c.size,
+    eval: evalFn,
+    step,
+    boundaryLatch,
+    evaluateNodes,
+    sinkWrites,
+    writeBack,
+    outputs,
+  };
+}
+
+/** 便捷入口：由 ComputePlan 生成冻结契约里的 eval(stateSnapshot, time, inputs) */
+export function makeEval(plan: ComputePlan, options?: InterpOptions): ComputePlanEval {
+  return createInterpreter(plan, options).eval;
+}
+export const createEval = makeEval;
+
+/** 一次性无状态求值（不缓存编译产物，适合 headless 单次调用） */
+export function evalPlan(
+  plan: ComputePlan,
+  stateSnapshot: StateSnapshot,
+  time: number,
+  inputs: EvalInputs,
+  options?: InterpOptions,
+): SlotVector {
+  return createInterpreter(plan, options).eval(stateSnapshot, time, inputs);
+}
+
+/** 把纯函数 eval 注入 ComputePlan 的运行时可选字段；不修改传入对象 */
+export function attachEval(plan: ComputePlan, options?: InterpOptions): ComputePlan {
+  return { ...plan, eval: makeEval(plan, options) };
+}
+
+/** 一次性完整执行顺序（boundary-latch → nodes → sinks → outputs） */
+export function executePlan(
+  plan: ComputePlan,
+  stateSnapshot: StateSnapshot,
+  time: number,
+  inputs: EvalInputs,
+  options?: InterpOptions,
+): InterpStep {
+  return createInterpreter(plan, options).step(stateSnapshot, time, inputs);
+}
+
+export default createInterpreter;

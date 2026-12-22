@@ -1,0 +1,46 @@
+/**
+ * T17 EditorAdapter 公开入口。
+ *
+ * 上游库 API 只在本包内出现；外部一律通过 T00 冻结的 `EditorAdapter` /
+ * `ViewSelector` / `CanvasModel` 契约与本包交互（1.4.5 维护约束）。
+ */
+export { createEditorAdapter, default } from './editorAdapter';
+export type { EditorAdapterHandle, EditorAdapterOptions, FocusState } from './editorAdapter';
+export {
+  buildCanvasModel,
+  createViewSelector,
+  selectCanvasModel,
+  selectDocument,
+} from './selector';
+export type { CanvasNodeData, SelectorOptions } from './selector';
+export {
+  foldEvent,
+  foldEvents,
+  isValidConnection,
+  nextLineId,
+} from './events';
+export type {
+  AdapterEvent,
+  ConnectionEvent,
+  FoldContext,
+  FoldOptions,
+  NodeGeometryPatch,
+} from './events';
+export {
+  DEFAULT_NODE_HEIGHT,
+  DEFAULT_NODE_WIDTH,
+  GRID_COLUMNS,
+  GRID_ORIGIN_X,
+  GRID_ORIGIN_Y,
+  GRID_SIZE,
+  GRID_STEP_X,
+  GRID_STEP_Y,
+  defaultGridLayout,
+  nodePortAnchors,
+  normalizedRect,
+  portAnchors,
+  quantizePoint,
+  quantizePoints,
+  quantizeToGrid,
+} from './geometry';
+export type { Point, Rect } from './geometry';

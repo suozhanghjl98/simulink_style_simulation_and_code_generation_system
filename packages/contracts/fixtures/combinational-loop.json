@@ -1,0 +1,163 @@
+{
+  "caseId": "combinational-loop",
+  "description": "不经过状态元件的组合环：C1 阻断并可定位",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_combinational_loop",
+    "name": "combinational-loop",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(u, 1);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "c2",
+          "type": "Compute",
+          "params": {
+            "body": "return mul(u, 2);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c2",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 180,
+          "y": 140,
+          "w": 64,
+          "h": 48,
+          "style": "loop-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 380,
+          "y": 200,
+          "w": 64,
+          "h": 48,
+          "style": "loop-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 580,
+          "y": 140,
+          "w": 64,
+          "h": 48,
+          "style": "loop-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              244,
+              164
+            ],
+            [
+              340,
+              164
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              444,
+              224
+            ],
+            [
+              540,
+              224
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "loop",
+          "x": 100,
+          "y": 100
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [
+    "E_LOOP_NO_STATE"
+  ],
+  "goldenApplicable": false,
+  "golden": {
+    "semanticHash": "3b075e1a603db235209b98cbf9aab04829c46e01d0cebd5981b1d33b7047fcdb",
+    "computePlanHash": "<pending>",
+    "executablePlanHash": "<pending>",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A4"
+    ]
+  }
+}

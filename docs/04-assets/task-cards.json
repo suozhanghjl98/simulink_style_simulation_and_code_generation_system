@@ -1,0 +1,706 @@
+{
+  "source": "docs/04-执行任务分解.md",
+  "note": "机读派发视图；与源文档冲突时以源文档为准。同波次任务互不依赖实现。",
+  "rulesRef": "docs/04-执行任务分解.md 第 1 节派发通用规则",
+  "waves": [
+    "W0",
+    "W1",
+    "W2",
+    "W3",
+    "W4"
+  ],
+  "gates": {
+    "G0": "pnpm -w typecheck && pnpm -w lint && pnpm -w test",
+    "G1": "pnpm vitest run packages/blockspecs packages/compiler && pnpm -w lint",
+    "G2": "pnpm vitest run packages/compiler runtime/solver runtime/codegen",
+    "G3": "pnpm -w test + 各服务启动冒烟",
+    "G4": "pnpm -w verify && pnpm -w audit"
+  },
+  "cards": [
+    {
+      "id": "T00",
+      "title": "契约冻结与仓库骨架",
+      "wave": "W0",
+      "deps": [],
+      "dependencyNote": "W0 / 无",
+      "owns": [
+        "packages/contracts/src/**",
+        "packages/contracts/schema/**",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "tsconfig*.json",
+        "vitest.config.ts",
+        ".eslintrc*",
+        ".gitkeep"
+      ],
+      "reads": [
+        "docs/02-初期设计与演进路线.md",
+        "docs/03-简要方案.md",
+        "docs/04-assets/task-cards.json"
+      ],
+      "content": [
+        "按第 2 节表格写出四份 JSON Schema、TS 类型、中间 IR、全部阶段与运行时签名、诊断码与版本常量。",
+        "建立 pnpm workspace 与统一脚本，配置 TypeScript strict、Vitest、ESLint；`import '@xyflow/react'` 静态检查规则写进 lint 配置（仅允许 `apps/web/src/adapter/**`）。",
+        "写 `semanticHash(semantic)`：按\"块 ID → 端口名\"规范化后 SHA-256；写 Schema 校验工具与夹具格式说明。",
+        "校验 `docs/04-assets/task-cards.json`（本文档的机读派发视图）与本文档任务卡一致，不一致则回报 `GAP`。"
+      ],
+      "checks": [
+        "`pnpm -w typecheck`、`pnpm -w lint`、`pnpm -w test` 全绿。",
+        "四份 Schema 对各自正例通过、对缺字段反例报明确路径；`semanticHash` 对键顺序不同、`view` 不同、几何扰动的三组输入结果一致。",
+        "`task-cards.json` 含全部任务 ID、波次、依赖、独占写、检验目标字段，且与本文档第 4 节一致（由 `pnpm -w audit` 的一致性规则校验）。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T01",
+      "title": "BlockSpec 与 FunctionSpec 注册表",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/blockspecs/src/**",
+        "packages/blockspecs/src/*.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "四类块 `Integrator` / `ZOH` / `UnitDelay` / `Compute` 的 `BlockSpec`：端口签名、参数 JSON Schema、是否状态元件、采样周期约束、代码生成标志；不得含几何或颜色字段。",
+        "`FunctionSpec` 注册表：ID、签名、纯函数 `eval`、代码生成模板 `codegenTemplate`、数值类型规则；覆盖 03 号文档 2.2 节允许的算子（算术、min/max/sat、三角、sqrt/abs/exp/tanh、atan2、clamp 等）。",
+        "注册表查询 API 与完整性自检（ID 唯一、签名与模板参数个数一致）。"
+      ],
+      "checks": [
+        "`pnpm vitest run packages/blockspecs` 全绿；每个 `eval` 有正负例与边界值用例；任意 `BlockSpec` 不含 `x/y/w/h/style/color` 字段；注册表单例可被 T10/T13 以只读方式导入。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T02",
+      "title": "语义校验、规范化与语义哈希",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/validate.ts",
+        "packages/compiler/src/semanticHash.ts",
+        "packages/compiler/src/validate.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`validate(semantic, registry)`：Schema 校验 + 注入的 `BlockSpec` 注册表逐块校验 `params` + 端口引用完整性 + 边界元素（inputs / constants / probes）合法性；产出 `Diagnostic[]`（含 JSON Pointer `path` 与 `origin`）。单测用 mock 注册表，不依赖 T01 实现。",
+        "规范化：按\"块 ID → 端口名\"排序重建边表与节点顺序，去掉无关字段，输出 `NormalizedSemantic`。",
+        "`semanticHash` 基于规范化结果；不得读取 `view`。"
+      ],
+      "checks": [
+        "非法块类型、悬空端口、重复 ID、参数越界各产生正确诊断码且 `path` 可定位；同一语义两种输入顺序哈希相同；两份不同 `view` 与删除整段 `view` 哈希相同。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T03",
+      "title": "Goto/From 展平与边表规范化",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00；输入为 T00 冻结的 `NormalizedSemantic` 类型，单测用构造的 fixture，不依赖 T02 实现",
+      "owns": [
+        "packages/compiler/src/flatten.ts",
+        "packages/compiler/src/flatten.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`flatten(normalized)`：tag 唯一 Goto、From 可多个、类型/维度一致、初期全局作用域；`From` 输出端口重连到 `Goto` 输入源，展平为直接边。",
+        "展平后按\"块 ID → 端口名\"重建边表、规范化节点生成顺序，输出 `FlattenedModel`。",
+        "诊断 `E_GOTO_TAG`（缺失/重复/类型不符）并可定位块/端口。"
+      ],
+      "checks": [
+        "`Goto/From` 模型与等价直接连线模型经展平后逐字段相同（为 1.1 节第 3 条提供前置）；多 From、嵌套 tag 冲突、类型不符用例齐全。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T04",
+      "title": "受限函数体解析与流程静态展开分析",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/body/**"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "解析 `Compute` 受限函数体为 `FunctionBodyIR`：字面量、编译器常量表 `constants`、输入端口、局部临时变量、`if/else`、定界/通用 `for`、注册算子调用；算子签名按 T00 冻结的 `FunctionSpec` 接口校验，用 mock 注册表自测，不依赖 T01 实现。",
+        "强制\"内部只含编译器常量\"：任何可调量必须声明为输入端口；发现持久变量、递归、I/O、副作用、隐式时间访问报 `E_COMPUTE_STATE`。",
+        "流程静态展开分析：上界为编译器常量、分支条件可判定时展开为直线节点或定界 `for`；否则产出 `W_DYNAMIC_FLOW`（`severity: warning`，不阻断），并标记\"循环体单次执行最坏情况\"槽位需求。",
+        "输出算子节点与语句序列，供 T07/T08 消费。"
+      ],
+      "checks": [
+        "可静态展开的分支与循环无告警且展开长度确定；不可确定的循环产生 `W_DYNAMIC_FLOW` 且 IR 仍可继续编译；函数体内引用非编译器常量被拒绝；局部临时变量每次求值重建（IR 中无状态节点）。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T05",
+      "title": "采样周期推断与 rateGroups",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/rates.ts",
+        "packages/compiler/src/rates.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`inferRates(flat)`：`ZOH` / `1/z` 周期取值 `T_i` 或 `default`；`default` 取输入分析周期，多输入取 gcd；输入全为编译器常量或连续侧信号时回退 `T_min`。",
+        "`Compute` 输出周期 = 各输入周期 gcd；编译器常量不携带周期；连续侧信号只经 ZOH 入离散域。",
+        "校验 `T_min = k_min·h` 与 `T_i = m_i·T_min`，不满足报 `E_RATE`；生成 `rateGroups`（`k_i = m_i·k_min`）。",
+        "提供 `n mod k_i == 0` 的到期判定纯函数。"
+      ],
+      "checks": [
+        "`T_min` / `2T_min` / `3T_min` / `default` 组合用例结果周期正确；gcd 传播正确；非整数倍周期报 `E_RATE`；改 `h` 后 `k_min` 重算且整除性被校验。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T06",
+      "title": "图构造与 C1/C2/C3 约束检查",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/graph.ts",
+        "packages/compiler/src/graph.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`buildGraph(flat, bodyIR, rateInfo)`：构造 `(S, F, E)`，`S` 为 `1/s`、`ZOH`、`1/z` 输出端，`F` 为算子节点、外部输入、编译器常量，每条信号带 `period`。",
+        "C1：算子子图必须 DAG，违反报 `E_LOOP_NO_STATE` 并定位块/端口。C2：任意反馈环必含至少一个 `S` 元件。",
+        "C3：以 `UnitDelay.u` 与对外输出端口为根做反向闭包，闭包遇到 `Integrator` 输出端报 `E_DISCRETE_SRC`；闭包本身即候选离散分区。",
+        "产出 `Partition` 划分：连续/边界分区合法源为 `Integrator` 输出、外部输入、编译器常量；离散分区合法源为 `1/z` 输出、ZOH 保持值、编译器常量、可调输入源。"
+      ],
+      "checks": [
+        "组合环、经状态元件的合法环、离散引用连续、多个 `1/z` 首尾相接四组用例的通过/拒绝与诊断码正确；每条诊断的 `origin` 可唯一定位块/端口；Goto/From 展平后与表达式展开后的图均满足 C1/C2。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T07",
+      "title": "优化：常量折叠、CSE、死节点消除",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/optimize.ts",
+        "packages/compiler/src/optimize.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`optimize(graph)`：常量折叠、公共子表达式消除、死节点消除；编译器常量表内联。",
+        "CSE 依赖 T00 冻结的规范化节点生成顺序，保证 `Goto/From` 与直接连线得到完全相同的节点集合与 ID。",
+        "优化不得改变 `flow.warnings` 与诊断；不可静态展开流程的循环体节点保留。"
+      ],
+      "checks": [
+        "折叠/CSE/死节点各有效果断言；优化前后 `eval` 语义等价；两种等价输入（`Goto/From` 与直接连线）优化后 IR 逐字段相同。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T08",
+      "title": "拓扑排序、活跃区间与 slot 压缩",
+      "wave": "W1",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W1 / T00",
+      "owns": [
+        "packages/compiler/src/plan.ts",
+        "packages/compiler/src/plan.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "各分区 DAG 拓扑排序，得到 `nodes` 线性序（含分支/定界循环的语句序列）。",
+        "活跃区间 `[i, last_use(i)]`，`last_use` 计入 `nodes.in`、`outputs`、`sinks`；不可展开流程按循环体单次最坏情况复用固定槽位。",
+        "线性扫描复用 slot；`sources` 固定槽位不参与复用；ZOH 锁存值占固定采样边界槽位，`1/z` 状态占独立状态槽位。",
+        "产出 `ComputePlan`（`partition`、`period`、`rateGroups`、`flow`、`sources`、`nodes`、`slots`、`outputs`、`sinks`、`constants`）与 `ExecutablePlan`（`stateLayout`、`initialValues`、`tick`、`inputSources`、`probes`、`solverConfig`）；`sinks` 仅 `unitdelay`。"
+      ],
+      "checks": [
+        "拓扑序满足所有依赖；`slots < 连线数`；写回值在被 `sinks` 消费前不被复用；`nodes → sinks → outputs` 顺序固定；`ComputePlan` 通过 03 号文档 2.6 节字段级 Schema 校验。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T09",
+      "title": "编译器总装与缓存",
+      "wave": "W2",
+      "deps": [
+        "T01",
+        "T02",
+        "T03",
+        "T04",
+        "T05",
+        "T06",
+        "T07",
+        "T08"
+      ],
+      "dependencyNote": "W2 / T01–T08",
+      "owns": [
+        "packages/compiler/src/index.ts",
+        "packages/compiler/src/cache.ts",
+        "packages/compiler/src/index.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "`compile(semantic)` 按 02 号文档 1.4.2 的 10 步顺序串联各阶段；错误阻断、警告进入诊断列表。",
+        "缓存键 = `semanticHash + COMPILER_VERSION`；命中直接返回 `ComputePlan` / `ExecutablePlan`。",
+        "编译器不读 `view`、不做数值积分、不依赖 Web 框架，可 headless 调用。"
+      ],
+      "checks": [
+        "对 T23 全部示例夹具编译成功并产出 golden `ComputePlan`（哈希对齐 T00 夹具占位经 T23 更新后的值）；缓存命中不改变产物；同一语义两份 view 产物哈希相同；组合环与 `E_RATE` 用例阻断并返回可定位诊断。"
+      ],
+      "level": "compiler-module"
+    },
+    {
+      "id": "T10",
+      "title": "解释执行器",
+      "wave": "W2",
+      "deps": [
+        "T01",
+        "T08"
+      ],
+      "dependencyNote": "W2 / T01、T08",
+      "owns": [
+        "runtime/solver/interp.ts",
+        "runtime/solver/interp.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**",
+        "packages/blockspecs/**"
+      ],
+      "content": [
+        "按 `plan.nodes` 顺序执行，`slots[node.out] = FunctionSpec[node.op].eval(...)`；支持展开后的直线语句、定界循环与通用循环节点。",
+        "`eval(stateSnapshot, time, inputs)` 为无状态纯函数入口，可在一步内以不同 stage 状态多次调用；不得读取全局状态。",
+        "固定执行顺序：采样边界锁存 → `nodes` 求值 → `sinks` 写回 → `outputs` 赋值；`1/z` 写回在整张 DAG 之后。"
+      ],
+      "checks": [
+        "单个 `ComputePlan` 重复求值逐位一致；不同 stage 快照互不污染；槽位复用不改变结果；`1/z` 环形串联每拍只移一位、N 拍回起点、无同拍穿透。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T11",
+      "title": "Euler 求解器与状态布局",
+      "wave": "W2",
+      "deps": [
+        "T00",
+        "T08"
+      ],
+      "dependencyNote": "W2 / T08（W1 的 `ComputePlan` / `ExecutablePlan` 类型）、T00 冻结的 `eval` 接口；求值器以函数参数注入，单测用解析可算的 mock 导数，真实解释执行器集成在 T24",
+      "owns": [
+        "runtime/solver/state.ts",
+        "runtime/solver/euler.ts",
+        "runtime/solver/state.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "按 `ExecutablePlan.stateLayout` 紧凑布局连续状态、离散状态、ZOH 锁存值，初值取自 `initialValues`；`eval` 求值器注入，不在本卡实现算子求值。",
+        "单步顺序按 03 号文档 2.8 节：连续 ComputePlan 求值 → 到期速率组按周期从小到大执行（ZOH 节拍开头锁存、nodes、sinks 写回、outputs 赋值）→ `x_c += h·dx` → 记录探针。",
+        "仅固定步长显式 Euler；`SolverConfig.type` 预留扩展；多步/隐式所需历史缓冲属运行时私有，不写入 `ComputePlan`。"
+      ],
+      "checks": [
+        "mock 解析 ODE 下 Euler 结果与解析解在容差内一致且 `h` 减半误差按预期下降；单步顺序与 ZOH 节拍锁存、区间恒定断言齐全；多速率组同时到期按周期从小到大执行；重复运行逐位一致（真实混合闭环精度由 T24 端到端验证）。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T12",
+      "title": "帧缓冲与 min/max 降采样",
+      "wave": "W2",
+      "deps": [
+        "T08"
+      ],
+      "dependencyNote": "W2 / T08",
+      "owns": [
+        "runtime/solver/frame.ts",
+        "runtime/solver/frame.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "帧内累积探针数据，按屏幕像素宽度生成 min/max 包络或等间隔抽样；不做每步分配。",
+        "`Frame` 含 `kind`、`seq`、`t0`、`t1`、`signals[{id,t[],v[]|min[],max[]}]`、`state`；`seq` 单调递增。",
+        "长时间运行的滚动窗口与内存上限策略。"
+      ],
+      "checks": [
+        "尖峰被 min/max 包络保留；传输量与步长解耦（步长减半、帧大小有界）；长跑内存稳定；`seq` 连续无重复。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T13",
+      "title": "C99 代码生成器",
+      "wave": "W2",
+      "deps": [
+        "T01",
+        "T08"
+      ],
+      "dependencyNote": "W2 / T01、T08",
+      "owns": [
+        "runtime/codegen/c99.ts",
+        "runtime/codegen/report.ts",
+        "runtime/codegen/c99.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**",
+        "packages/blockspecs/**"
+      ],
+      "content": [
+        "仅从 `DiscretePartition.ComputePlan` 加 `ExecutablePlan` 附加契约生成：`rateGroups` 分频任务入口 → `ModelState` / `ModelIn` / `ModelOut` / `model_init` / `model_step`。",
+        "生成顺序：采样边界锁存（ZOH 输入来自 `ModelIn`，当拍可见）→ 静态槽位数组 `real_t v[N]` → 按拓扑序语句（直线代码、定界循环或通用循环）→ `1/z` 状态统一写回 → 输出赋值；`sources` 固定槽位直接映射状态/输入。",
+        "运算符由 `FunctionSpec.codegenTemplate` 提供；可调量只在 `ModelIn`；编译器常量内联；`flow.warnings` 写入代码报告；块 ID 注释保留以便追溯。",
+        "生成代码无 `malloc`、无递归、无隐式全局状态、无未定界循环。"
+      ],
+      "checks": [
+        "生成的 C99 通过 `-std=c99 -Wall -Werror` 编译；静态数组大小等于 `plan.slots`；生成顺序断言（写回语句在所有 `v[...]` 赋值之后）；报告含 `W_DYNAMIC_FLOW` 与块 ID → 语句映射；连续侧积分器与探针不出现在生成代码中。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T14",
+      "title": "SolverRuntime JSON-RPC 进程",
+      "wave": "W3",
+      "deps": [
+        "T10",
+        "T11",
+        "T12"
+      ],
+      "dependencyNote": "W3 / T10、T11、T12",
+      "owns": [
+        "runtime/solver/stdio.ts",
+        "runtime/solver/stdio.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "实现 `create` / `init` / `advance` / `set_param` / `read_probe` / `pause` / `resume` / `stop` / `close`，JSON-RPC over stdio；`advance` 批量推进返回 `Frame`，不每步一次调用。",
+        "帧边界检查控制命令；`set_param` 只作用于 `inputSources` 且帧边界生效；改 `h` 触发 `k_min` 与 `rateGroups` 重算，不满足 `E_RATE` 拒绝。",
+        "运行时私有历史缓冲；不解析模型文档；跨平台路径与进程通信。"
+      ],
+      "checks": [
+        "九方法契约测试齐全；命令只在帧边界生效且可复现；`set_param` 非可调源被拒绝；`resume` 后与不中断运行逐位一致；`close` 无残留子进程。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T15",
+      "title": "代码生成等价性 harness",
+      "wave": "W3",
+      "deps": [
+        "T10",
+        "T11",
+        "T13"
+      ],
+      "dependencyNote": "W3 / T10、T11、T13",
+      "owns": [
+        "runtime/codegen/equivalence.ts",
+        "runtime/codegen/harness/**",
+        "runtime/codegen/equivalence.test.ts"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "探测系统 C 编译器（`clang` → `gcc` → `cc` → `cl`），把 `model_step` 编译为主机共享库；无可用编译器时标记 `SKIP` 并回报，不使任务失败。",
+        "同一组输入向量分别驱动解释执行与生成代码，逐位比对输出与状态；严格比对用 `-ffp-contract=off`、禁 fast-math，CSE/常量折叠同序。",
+        "覆盖混合闭环、环形 `1/z`、多速率、不可静态展开流程四类用例。"
+      ],
+      "checks": [
+        "四类用例输出与状态逐位一致；编译器缺失时明确回报 `SKIP` 原因；比对失败时打印首个不一致的 `seq` / 槽位 / 信号名以便定位。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T16",
+      "title": "API 与作业层",
+      "wave": "W3",
+      "deps": [
+        "T00",
+        "T09"
+      ],
+      "dependencyNote": "W3 / T09（W2）、T00 冻结的 `SolverRuntime` 接口与进程启动契约；单测用 mock 子进程，真实运行时集成在 T24",
+      "owns": [
+        "services/api/**"
+      ],
+      "reads": [
+        "packages/contracts/**",
+        "packages/compiler/**",
+        "runtime/solver/**"
+      ],
+      "content": [
+        "Fastify 服务：模型版本存取、编译作业、运行作业、`SolverRuntime` 子进程管理、帧转发；API 层不做数值积分。",
+        "同一 WebSocket 以 `kind` 区分 `{kind:\"frame\"}` 与 `{kind:\"cmd\", seq, cmd, ...}`，命令在帧边界生效并回 `{kind:\"ack\", seq}`。",
+        "`SolverConfig`（type、h、容差）下发；`semantic` 与 `view` 分别持久化、分别 diff；编译请求只提交 `semanticHash`。"
+      ],
+      "checks": [
+        "编译/运行/暂停/继续/停止全链路契约测试；`ack.seq` 与命令因果一致；拖动 `view` 不触发编译作业（语义哈希不变）；无语义计算落在 API 层。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T17",
+      "title": "EditorAdapter（画布适配层）",
+      "wave": "W3",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W3 / T00 冻结的 `AppStore` / `Command` 接口；单测用 mock store，真实 store 集成在 T24",
+      "owns": [
+        "apps/web/src/adapter/**"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "唯一允许 `import '@xyflow/react'` 的位置；实现受控 `nodes` / `edges` 由 selector 从 `semantic + view` 派生，端口由 `BlockSpec.ports` 生成，几何由 `view` 覆盖。",
+        "交互事件（移动、连线、增删、选择）一律折成 `Command` 交给 store；提供 `mount` / `render` / `destroy` 与事件订阅。",
+        "实现 `ID → 视图节点` 定位，供诊断列表点击聚焦；端口锚点用相对坐标。",
+        "补默认几何：缺失 `view.nodes` 时按网格布局生成；孤儿视图节点静默丢弃；坐标量化到网格。"
+      ],
+      "checks": [
+        "契约测试覆盖\"事件 → Command → selector → 画布\"闭环；拖动只产生 `view` 变更且语义哈希不变；删除整段 `view` 仍能渲染；静态检查确认库 API 只出现在 `adapter` 包。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T18",
+      "title": "Zustand store 与 Command 栈",
+      "wave": "W3",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W3 / T00",
+      "owns": [
+        "apps/web/src/store/**"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "单一 store 持有 `ModelDocument`；`dispatch(cmd)` 按 `Command.target` 写 `semantic` / `view` / 两段；`undo` / `redo` 用 Immer patches，整条 Command 回滚。",
+        "语义变更触发 `semanticHash` 重算并标记\"需编译\"；纯视图变更不触发。",
+        "选中态、运行态、波形数据置于独立 store，不写入 `ModelDocument.view`。"
+      ],
+      "checks": [
+        "三类命令分流正确；撤销后两段一致；纯视图命令后哈希与 `ComputePlan` 不变；随机几何扰动属性测试语义哈希稳定。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T19",
+      "title": "UI：块库与自定义节点",
+      "wave": "W3",
+      "deps": [
+        "T00",
+        "T01"
+      ],
+      "dependencyNote": "W3 / T01（W1）、T00 接口契约；画布挂载点用 mock",
+      "owns": [
+        "apps/web/src/ui/palette/**",
+        "apps/web/src/ui/nodes/**"
+      ],
+      "reads": [
+        "packages/blockspecs/**",
+        "packages/contracts/**"
+      ],
+      "content": [
+        "块库由 `BlockSpec` 生成（类型名、端口名、默认图标）；新增块类型只增加一个 React 节点组件；不得自定义端口名。"
+      ],
+      "checks": [
+        "四类块均可拖入画布并正确显示端口；渲染快照测试；无在 UI 层硬编码的端口名。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T20",
+      "title": "UI：参数面板、函数体编辑与诊断定位",
+      "wave": "W3",
+      "deps": [
+        "T00",
+        "T09"
+      ],
+      "dependencyNote": "W3 / T09（W2）、T00 接口契约；定位与编译诊断均用 mock",
+      "owns": [
+        "apps/web/src/ui/inspector/**"
+      ],
+      "reads": [
+        "packages/blockspecs/**",
+        "packages/contracts/**"
+      ],
+      "content": [
+        "rjsf 由 `BlockSpec.params` Schema 生成面板（`uiSchema` 仅用于外观）；受限函数体轻量文本编辑器；诊断列表按 `Diagnostic.path` 与 `origin` 调用 `EditorAdapter` 定位并高亮（含 `offset` 字符区间）。"
+      ],
+      "checks": [
+        "调参产生纯语义 Command；每条诊断可唯一定位到视图节点/端口；函数体修改触发后端权威诊断并回显，无前端语义推导。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T21",
+      "title": "UI：示波器与帧增量绘制",
+      "wave": "W3",
+      "deps": [
+        "T00",
+        "T12"
+      ],
+      "dependencyNote": "W3 / T12（W2）、T00 接口契约；帧数据用构造的 mock `Frame`",
+      "owns": [
+        "apps/web/src/ui/scope/**"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "uPlot 追加 `Frame.signals`，按 `seq` 增量绘制；滚动窗口外数据丢弃；探针开关与信号选择绑定 `semantic.config.probes` / `semantic.lines[].id`；不重采样、不推导、不仿真。"
+      ],
+      "checks": [
+        "长跑帧率与步长解耦、内存稳定；尖峰由 min/max 包络保留；`seq` 乱序/重复被正确处理；前端无语义计算。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T22",
+      "title": "UI：运行控制与 WebSocket 客户端",
+      "wave": "W3",
+      "deps": [
+        "T00"
+      ],
+      "dependencyNote": "W3 / T00 接口契约；WebSocket 客户端用 mock 服务端自测，真实 API 集成在 T24",
+      "owns": [
+        "apps/web/src/ui/controls/**"
+      ],
+      "reads": [
+        "packages/contracts/**"
+      ],
+      "content": [
+        "编译、运行、暂停、继续、单帧、停止与 `set_param`；客户端发 `{kind:\"cmd\", seq, ...}` 并等待 `{kind:\"ack\", seq}`；`kind` 区分帧与命令。"
+      ],
+      "checks": [
+        "控制命令与 ack 顺序一致；帧边界生效；断线重连后 `seq` 不回退；参数修改只作用于可调输入源。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T23",
+      "title": "示例模型与测试夹具",
+      "wave": "W3",
+      "deps": [
+        "T00",
+        "T09"
+      ],
+      "dependencyNote": "W3 / T00、T09（只读）",
+      "owns": [
+        "examples/**",
+        "packages/contracts/fixtures/*.json"
+      ],
+      "reads": [
+        "packages/contracts/schema/**"
+      ],
+      "content": [
+        "产出二阶 ODE、`1/s + Compute` 反馈环、`ZOH + 1/z` 混合闭环、Goto-From 与直接连线对照、多周期 gcd、环形 `1/z`、组合环、离散引用连续、可/不可静态展开流程、两份不同 `view` 共 10 组模型；为每组写期望诊断码与 golden `ComputePlan` 哈希。"
+      ],
+      "checks": [
+        "每组夹具通过 `validate` 或按期望被拒绝；golden 哈希由 T09 编译结果回填并双向一致；所有夹具含 `semantic`，至少一组缺 `view`。"
+      ],
+      "level": "component"
+    },
+    {
+      "id": "T24",
+      "title": "全链路集成与回归",
+      "wave": "W4",
+      "deps": [
+        "T14",
+        "T15",
+        "T16",
+        "T17",
+        "T18",
+        "T19",
+        "T20",
+        "T21",
+        "T22",
+        "T23"
+      ],
+      "dependencyNote": "W4 / T14–T23",
+      "owns": [
+        "tests/e2e/**",
+        "scripts/verify.ts"
+      ],
+      "reads": [],
+      "content": [
+        "打通\"前端画布 → Command → ModelDocument → 编译 → SolverRuntime → Frame → 示波器\"与\"离散分区 → C99 → 等价性比对\"两条链路。",
+        "把 02 号文档 1.1 节 10 条口径与 1.4.7 全部用例固化为带稳定测试 ID 的自动化用例；`pnpm -w verify` 串联 `typecheck` / `lint` / `test` / `test:e2e`。",
+        "记录每条口径对应的测试 ID 与最近结果。"
+      ],
+      "checks": [
+        "`pnpm -w verify` 全绿；10 条口径逐条有测试 ID 且全部通过；端到端用例覆盖 Goto-From 等价、环形 `1/z`、多周期、slot 复用、显示/逻辑解耦、实时绘图。"
+      ],
+      "level": "integration"
+    },
+    {
+      "id": "T25",
+      "title": "契约一致性与代码审计",
+      "wave": "W4",
+      "deps": [
+        "T09",
+        "T13",
+        "T17"
+      ],
+      "dependencyNote": "W4 / T09、T13、T17",
+      "owns": [
+        "scripts/audit.ts",
+        "docs/04-assets/audit-report.md"
+      ],
+      "reads": [],
+      "content": [
+        "静态检查：`@xyflow/react` 只出现在 `apps/web/src/adapter/**`；`packages/compiler/**` 不出现 `view` 字段读取或 Web 框架依赖；生成代码无 `malloc` / 递归；`sinks` 仅 `unitdelay`。",
+        "检查 `ComputePlan` / `ExecutablePlan` / `Frame` 与 T00 四份 Schema 的字段级一致；`sources` 固定槽位与状态布局对齐。",
+        "产出审计报告，列出每条不变式 I1–I7 的证据文件与测试 ID。"
+      ],
+      "checks": [
+        "`pnpm -w audit` 全绿；报告覆盖 I1–I7 且每条有可点击证据；任何越界引用返回非零退出码。"
+      ],
+      "level": "integration"
+    }
+  ]
+}

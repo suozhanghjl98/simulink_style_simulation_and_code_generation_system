@@ -1,0 +1,794 @@
+/**
+ * T13 C99 代码生成器：DiscretePartition.ComputePlan + ExecutablePlan 附加契约 → C99。
+ *
+ * 依据：02 号文档 1.2.7、03 号文档 2.6/2.7/2.8、04 号文档 T13 卡。
+ *
+ * 生成顺序（编排层裁决，固定不变）：
+ *   采样边界锁存（ZOH 输入来自 ModelIn，当拍可见）
+ *   → 静态槽位数组 real_t v[plan.slots]
+ *   → sources 固定槽位直接映射状态/输入
+ *   → 按 plan.nodes 拓扑序的语句（直线代码 / 定界循环 / 通用循环）
+ *   → 1/z 状态统一写回（sinks 仅 unitdelay）
+ *   → 输出赋值。
+ *
+ * 设计要点：
+ * 1) rateGroups 分频任务入口 model_task_* 与 model_step 共用唯一的静态计算函数
+ *    model_compute（due 掩码为显式参数），因此整份代码里只有一处线性语句序列，
+ *    「写回在所有 v[...] 赋值之后」在全文件范围内成立，且无递归（调用图深度 1）。
+ * 2) 编译器常量内联（含 T07 的 lit:<number> 字面量操作数）；可调量只在 ModelIn；
+ *    FunctionSpec.codegenTemplate 是唯一运算符出口（applyCodegenTemplate）。
+ *    plan.nodes[].op 必须是 FunctionSpec.id：constant/literal 等伪算子由编译期
+ *    constants / 固定槽位承载，生成侧不做伪算子兜底（specOf 保持严格注册表校验）。
+ * 3) 绝不读取 ExecutablePlan.continuousPlan / probes / boundaries 中的连续侧信息，
+ *    ModelState 只含 1/z 离散状态、ZOH 锁存值与显式步序号 s->n。
+ * 4) 块 ID 以 /* block: ... *\/ 注释保留并进入 CodegenReport.blockStatements 映射。
+ */
+import { COMPILER_VERSION } from '@ode/contracts';
+import type {
+  BlockStatementMapping,
+  CodegenReport,
+  ComputePlan,
+  ExecutablePlan,
+  FunctionRegistry,
+  FunctionSpec,
+  Operand,
+  PlanNode,
+  RateGroup,
+  Sink,
+  Source,
+  StateLayoutEntry,
+} from '@ode/contracts';
+import {
+  applyCodegenTemplate,
+  functionRegistry as defaultFunctionRegistry,
+} from '../../packages/blockspecs/src/index';
+import {
+  buildCodegenReport,
+  collectCodegenWarnings,
+  checkC99Invariants,
+  checkCodegenOrder,
+  hashComputePlan,
+  type InvariantIssue,
+} from './report';
+
+/** 生成期契约违约（输入不是合法离散分区或无法生成 C99） */
+export class C99CodegenError extends Error {
+  constructor(message: string) {
+    super(`T13 C99 codegen: ${message}`);
+    this.name = 'C99CodegenError';
+  }
+}
+
+export interface C99CodegenOptions {
+  /** 头文件 include guard / 文件名前缀 */
+  modelName?: string;
+  compilerVersion?: string;
+  planHash?: string;
+  /** 默认 T01 冻结单例；可注入只读注册表做隔离测试 */
+  registry?: FunctionRegistry;
+  /** general-for 的编译期硬上界（确定性执行时间） */
+  maxLoopIterations?: number;
+}
+
+export interface GeneratedCFile {
+  name: string;
+  content: string;
+}
+
+export interface C99GenerationResult {
+  /** model.h */
+  header: string;
+  /** model.c */
+  source: string;
+  /** 单一翻译单元（header 内联 + model.c），供 T15 直接送主机编译器 */
+  code: string;
+  files: GeneratedCFile[];
+  report: CodegenReport;
+  blockStatements: BlockStatementMapping[];
+  /** 生成期静态不变式自检结果，正常为空 */
+  invariantIssues: InvariantIssue[];
+  /** rateGroups 分频任务入口名（与 report.entryPoints 一致） */
+  taskEntryPoints: string[];
+}
+
+/* ------------------------------- 基础工具 ------------------------------- */
+
+function sanitize(raw: string): string {
+  let out = String(raw).replace(/[^A-Za-z0-9_]/g, '_');
+  if (!out || /^[0-9]/.test(out)) out = `f_${out}`;
+  return out;
+}
+
+/** 安全注释：去掉会终止 C 注释的字符与控制字符 */
+function safeComment(raw: string): string {
+  return String(raw).replace(/\*\//g, '* /').replace(/[\r\n]/g, ' ').slice(0, 200);
+}
+
+function formatReal(value: number): string {
+  if (!Number.isFinite(value)) {
+    throw new C99CodegenError(`非常数浮点字面量 ${String(value)} 无法内联为 C99 常量`);
+  }
+  const text = Object.is(value, -0) ? '-0.0' : String(value);
+  return /[.eE]/.test(text) ? text : `${text}.0`;
+}
+
+/** 逻辑名 → C 字段/函数标识符，冲突时追加序号，保证确定性 */
+class IdentifierTable {
+  private readonly used = new Set<string>();
+  private readonly byLogical = new Map<string, string>();
+
+  take(logical: string, prefix = ''): string {
+    const existing = this.byLogical.get(logical);
+    if (existing) return existing;
+    const base = sanitize(`${prefix}${logical}`);
+    let candidate = base;
+    let suffix = 2;
+    while (this.used.has(candidate)) candidate = `${base}_${suffix++}`;
+    this.used.add(candidate);
+    this.byLogical.set(logical, candidate);
+    return candidate;
+  }
+
+  get(logical: string): string | undefined {
+    return this.byLogical.get(logical);
+  }
+
+  /** 已分配标识符（按申请顺序） */
+  list(): string[] {
+    return [...this.byLogical.values()];
+  }
+}
+
+interface StateRef {
+  array: 'x_d' | 'zoh';
+  index: number;
+  id: string;
+  blockId?: string;
+  slot?: number;
+}
+
+/** 状态索引分配器：先按 slot，再按 id/blockId 匹配，最后按声明顺序取未占用的槽 */
+class StateAllocator {
+  private readonly used = new Set<number>();
+  private next = 0;
+
+  constructor(
+    private readonly refs: readonly StateRef[],
+    private readonly label: string,
+  ) {}
+
+  get size(): number {
+    return Math.max(1, ...this.refs.map((ref) => ref.index + 1));
+  }
+
+  /** 兜底索引：优先未占用槽，否则复用首个槽（避免非法索引） */
+  fallback(): number {
+    const free = this.refs.find((ref) => !this.used.has(ref.index));
+    return free ? this.claim(free.index) : (this.refs[0]?.index ?? 0);
+  }
+
+  allocate(keys: { slot?: number; id?: string; blockId?: string; name?: string } = {}): number {
+    const bySlot = keys.slot === undefined
+      ? undefined
+      : this.refs.find((ref) => ref.slot === keys.slot && !this.used.has(ref.index));
+    if (bySlot) return this.claim(bySlot.index);
+    const candidates = [keys.id, keys.name, keys.blockId].filter(
+      (key): key is string => typeof key === 'string' && key.length > 0,
+    );
+    const byId = this.refs.find(
+      (ref) =>
+        !this.used.has(ref.index) &&
+        candidates.some((key) => ref.id === key || ref.blockId === key),
+    );
+    if (byId) return this.claim(byId.index);
+    while (this.next < this.refs.length && this.used.has(this.refs[this.next].index)) {
+      this.next += 1;
+    }
+    if (this.next < this.refs.length) return this.claim(this.refs[this.next].index);
+    throw new C99CodegenError(`${this.label} 状态索引不足，无法匹配 ${JSON.stringify(keys)}`);
+  }
+
+  /** 不占用、仅按 id 查找（模型初值写入用） */
+  lookup(keys: { id?: string; blockId?: string; name?: string } = {}): number | undefined {
+    const candidates = [keys.id, keys.name, keys.blockId].filter(
+      (key): key is string => typeof key === 'string' && key.length > 0,
+    );
+    const ref = this.refs.find((entry) =>
+      candidates.some((key) => entry.id === key || entry.blockId === key),
+    );
+    return ref?.index;
+  }
+
+  private claim(index: number): number {
+    this.used.add(index);
+    return index;
+  }
+}
+
+function stateRefs(
+  entries: readonly StateLayoutEntry[] | undefined,
+  array: 'x_d' | 'zoh',
+  fallbackIds: readonly string[],
+): StateRef[] {
+  const source: readonly StateLayoutEntry[] =
+    entries && entries.length > 0
+      ? entries
+      : fallbackIds.map((id, index): StateLayoutEntry => ({ id, index }));
+  return source.map((entry, position) => ({
+    array,
+    index: Number.isInteger(entry.index) ? entry.index : position,
+    id: entry.id,
+    ...(entry.blockId !== undefined ? { blockId: entry.blockId } : {}),
+    ...(entry.slot !== undefined ? { slot: entry.slot } : {}),
+  }));
+}
+
+interface NormalizedGroup {
+  period: string;
+  k: number;
+  entry: string;
+  mask: string;
+  tasks: readonly string[];
+}
+
+function normalizeGroups(
+  plan: ComputePlan,
+  executable: Partial<ExecutablePlan>,
+  identifiers: IdentifierTable,
+): NormalizedGroup[] {
+  const raw: readonly RateGroup[] =
+    plan.rateGroups && plan.rateGroups.length > 0
+      ? plan.rateGroups
+      : (executable.tick?.rateGroups ?? executable.tickTable?.rateGroups ?? []);
+  const groups: RateGroup[] = raw.length > 0 ? [...raw] : [{ period: plan.period || 'T_min', k: 1 }];
+  groups.sort((a, b) => a.k - b.k || a.period.localeCompare(b.period));
+  const seen = new Set<number>();
+  const result: NormalizedGroup[] = [];
+  for (const group of groups) {
+    if (!Number.isInteger(group.k) || group.k < 1) {
+      throw new C99CodegenError(`rateGroup.k 必须是正整数: ${String(group.k)}`);
+    }
+    if (seen.has(group.k)) continue;
+    seen.add(group.k);
+    const index = result.length;
+    if (index >= 32) throw new C99CodegenError('rateGroups 超过 32 组，due 掩码无法用 unsigned int 表示');
+    result.push({
+      period: group.period,
+      k: group.k,
+      entry: identifiers.take(`model_task_${group.period}`, ''),
+      mask: `1u << ${index}`,
+      tasks: group.tasks ?? [],
+    });
+  }
+  return result;
+}
+
+/**
+ * 语句所属分频组。离散分区节点可能携带不属于 rateGroups 的周期键
+ * （例如 Compute 函数体展开节点沿用 'continuous'）；不得据此假设生成侧存在连续分区，
+ * 该键不参与分频裁决，改由任务 ID / 块 ID 归组，最终确定性回退最快组（下标 0）。
+ */
+function groupIndex(
+  groups: readonly NormalizedGroup[],
+  keys: { period?: string; id?: string; blockId?: string },
+): number {
+  if (keys.period && keys.period !== 'continuous') {
+    const byPeriod = groups.findIndex((group) => group.period === keys.period);
+    if (byPeriod >= 0) return byPeriod;
+  }
+  const ids = [keys.id, keys.blockId].filter((key): key is string => !!key);
+  const byTask = groups.findIndex((group) => ids.some((id) => group.tasks.includes(id)));
+  return byTask >= 0 ? byTask : 0;
+}
+
+function guard(mask: string, body: string): string {
+  return `if ((due & (${mask})) != 0u) { ${body} }`;
+}
+
+/** 记录语句及其块 ID，供报告追溯 */
+interface EmittedStatement {
+  lines: string[];
+  blockId?: string;
+}
+
+class CodeBuilder {
+  readonly lines: string[] = [];
+  readonly statements: { text: string; line: number; blockId?: string }[] = [];
+
+  line(text = ''): void {
+    this.lines.push(text);
+  }
+
+  statement(lines: string[], blockId?: string): void {
+    const start = this.lines.length + 1;
+    for (const text of lines) this.lines.push(text);
+    this.statements.push({
+      text: lines.join('\n'),
+      line: start,
+      ...(blockId !== undefined ? { blockId } : {}),
+    });
+  }
+
+  text(): string {
+    return `${this.lines.join('\n')}\n`;
+  }
+}
+
+/* ------------------------------ 生成主流程 ------------------------------ */
+
+interface CodegenContext {
+  plan: ComputePlan;
+  executable: Partial<ExecutablePlan>;
+  registry: FunctionRegistry;
+  groups: NormalizedGroup[];
+  fields: IdentifierTable;
+  discrete: StateAllocator;
+  zoh: StateAllocator;
+  sourceExpr: Map<number, string>;
+  sourceById: Map<string, string>;
+  loopLimit: number;
+}
+
+/** 操作数表达式：整数=槽位；字符串=编译器常量/lit:/输入源/固定源 */
+function operandExpr(ctx: CodegenContext, operand: Operand): string {
+  if (typeof operand === 'number') {
+    const size = Math.max(1, ctx.plan.slots);
+    if (!Number.isInteger(operand) || operand < 0 || operand >= size) {
+      throw new C99CodegenError(`槽位操作数越界: ${String(operand)} (slots=${ctx.plan.slots})`);
+    }
+    return `v[${operand}]`;
+  }
+  const text = String(operand);
+  if (text.startsWith('lit:')) {
+    const value = Number(text.slice(4));
+    if (text.slice(4).trim() === '' || !Number.isFinite(value)) {
+      throw new C99CodegenError(`非法字面量操作数: ${text}`);
+    }
+    return formatReal(value);
+  }
+  const constantKey = text.startsWith('const.')
+    ? text.slice(6)
+    : text.startsWith('const:')
+      ? text.slice(6)
+      : text.startsWith('constants.')
+        ? text.slice(10)
+        : text;
+  const constants = ctx.plan.constants ?? {};
+  if (Object.prototype.hasOwnProperty.call(constants, constantKey)) {
+    return formatReal(constants[constantKey]);
+  }
+  const bySource = ctx.sourceById.get(text);
+  if (bySource) return bySource;
+  const known = ctx.fields.get(text);
+  return `in->${known ?? ctx.fields.take(text)}`;
+}
+
+function specOf(ctx: CodegenContext, node: PlanNode): FunctionSpec {
+  const spec = ctx.registry.get(node.op);
+  if (!spec) throw new C99CodegenError(`节点 ${node.id} 引用未知 FunctionSpec: ${node.op}`);
+  return spec;
+}
+
+/** 单节点表达式；if 节点首个操作数为条件时不进入模板 */
+function nodeExpression(ctx: CodegenContext, node: PlanNode): string {
+  const spec = specOf(ctx, node);
+  const arity = spec.signature.arity;
+  const operands =
+    node.kind === 'if' && node.in.length - 1 === arity ? node.in.slice(1) : node.in;
+  if (operands.length !== arity) {
+    throw new C99CodegenError(
+      `节点 ${node.id} 的 ${node.op} 需要 ${arity} 个操作数，实际 ${operands.length} 个`,
+    );
+  }
+  return applyCodegenTemplate(spec, operands.map((operand) => operandExpr(ctx, operand)));
+}
+
+/** 编译期可见的循环上界：优先取 lit:/常量操作数，否则用 flow.maxLoopBodySlots / 硬上限 */
+function boundedLoopLimit(ctx: CodegenContext, node: PlanNode): number {
+  const constants = ctx.plan.constants ?? {};
+  for (const operand of node.in) {
+    if (typeof operand === 'string' && operand.startsWith('lit:')) {
+      const value = Number(operand.slice(4));
+      if (Number.isInteger(value) && value >= 0) return Math.min(value, ctx.loopLimit);
+    }
+    if (typeof operand === 'string') {
+      const key = operand.replace(/^(const\.|const:|constants\.)/, '');
+      const value = constants[key];
+      if (Number.isInteger(value) && value >= 0) return Math.min(value, ctx.loopLimit);
+    }
+  }
+  const worst = ctx.plan.flow?.maxLoopBodySlots;
+  return Math.min(Number.isInteger(worst) && worst! > 0 ? worst! : ctx.loopLimit, ctx.loopLimit);
+}
+
+function nodeStatement(ctx: CodegenContext, node: PlanNode, sequence: number): string[] {
+  const expr = nodeExpression(ctx, node);
+  const tag = safeComment(
+    `block: ${node.blockId ?? node.id} | node: ${node.id} | op: ${node.op}${node.comment ? ` | ${node.comment}` : ''}`,
+  );
+  const assign = `v[${node.out}] = ${expr};`;
+  const kind = node.kind ?? 'op';
+  const lines: string[] = [];
+  if (kind === 'bounded-for') {
+    const limit = boundedLoopLimit(ctx, node);
+    const index = `_loop_i_${sequence}`;
+    lines.push(`/* ${tag} | 定界循环 ${limit} 次 */`);
+    lines.push(`{ int ${index}; for (${index} = 0; ${index} < ${limit}; ++${index}) { ${assign} } }`);
+  } else if (kind === 'general-for') {
+    const boundOperand = node.in.find((operand) => typeof operand === 'string');
+    const bound = boundOperand === undefined ? formatReal(ctx.loopLimit) : operandExpr(ctx, boundOperand);
+    const count = `_loop_n_${sequence}`;
+    const index = `_loop_i_${sequence}`;
+    lines.push(`/* ${tag} | 通用循环（编译期硬上界 MODEL_MAX_LOOP） */`);
+    lines.push(`{ int ${count} = (int)(${bound});`);
+    lines.push(`  if (${count} > MODEL_MAX_LOOP) { ${count} = MODEL_MAX_LOOP; }`);
+    lines.push(`  if (${count} < 0) { ${count} = 0; }`);
+    lines.push(`  int ${index}; for (${index} = 0; ${index} < ${count}; ++${index}) { ${assign} } }`);
+  } else if (kind === 'if') {
+    const condition = node.in.length > 0
+      ? operandExpr(ctx, node.in[0])
+      : '0.0';
+    lines.push(`/* ${tag} | 条件语句 */`);
+    lines.push(`if ((${condition}) != 0.0) { ${assign} }`);
+  } else {
+    lines.push(`/* ${tag} */`);
+    lines.push(assign);
+  }
+  return lines;
+}
+
+function sourceExpression(ctx: CodegenContext, source: Source): string {
+  switch (source.kind) {
+    case 'unitdelay-state':
+      return `s->x_d[${ctx.discrete.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
+    case 'zoh-latch':
+      return `s->zoh[${ctx.zoh.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
+    case 'input':
+    case 'boundary': {
+      const logical = source.name ?? source.id;
+      return `in->${ctx.fields.take(logical)}`;
+    }
+    case 'constant': {
+      const constants = ctx.plan.constants ?? {};
+      if (Object.prototype.hasOwnProperty.call(constants, source.id)) {
+        return formatReal(constants[source.id]);
+      }
+      if (source.name && Object.prototype.hasOwnProperty.call(constants, source.name)) {
+        return formatReal(constants[source.name]);
+      }
+      const numeric = Number(source.id);
+      return Number.isFinite(numeric) ? formatReal(numeric) : '0.0';
+    }
+    case 'integrator-state':
+      // C3 反向闭包：离散分区只允许 1/z 状态、ZOH 锁存值、编译器常量与 ModelIn 输入。
+      throw new C99CodegenError(`离散分区出现连续侧积分器源 ${source.id}（C3 违约）`);
+    default:
+      throw new C99CodegenError(`未知 source.kind: ${String(source.kind)}`);
+  }
+}
+
+function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, version: string): void {
+  const { plan } = ctx;
+  builder.line(`/* Generated by T13 C99 codegen (${safeComment(version)}); DO NOT EDIT. */`);
+  builder.line(`/* partition: ${safeComment(plan.partition)} | period: ${safeComment(plan.period)} */`);
+  const warnings = collectCodegenWarnings(plan);
+  if (warnings.length) {
+    builder.line(`/* codegen warnings: ${safeComment(warnings.join(', '))} */`);
+  }
+  builder.line(`#ifndef ${guard}`);
+  builder.line(`#define ${guard}`);
+  builder.line('');
+  builder.line('#include <math.h>');
+  builder.line('');
+  builder.line('typedef double real_t;');
+  builder.line(`#define MODEL_MAX_LOOP ${ctx.loopLimit}`);
+  builder.line('');
+  builder.line('/* ModelState: 1/z 离散状态 + ZOH 锁存值 + 显式步序号 s->n */');
+  builder.line('typedef struct {');
+  builder.line(`  real_t x_d[${Math.max(1, ctx.discrete.size)}];`);
+  builder.line(`  real_t zoh[${Math.max(1, ctx.zoh.size)}];`);
+  builder.line('  unsigned int n;');
+  builder.line('} ModelState;');
+  builder.line('');
+  builder.line('/* ZOH 采样边界输入与可调量只在 ModelIn；编译器常量全部内联 */');
+  builder.line('typedef struct {');
+  const fieldList = ctx.fields.list().length > 0 ? ctx.fields.list() : ['_reserved'];
+  for (const field of fieldList) builder.line(`  real_t ${field};`);
+  builder.line('} ModelIn;');
+  builder.line('');
+  builder.line('typedef struct {');
+  const outputs = plan.outputs ?? [];
+  const outFields = outputs.length > 0 ? outputs.map((out) => sanitize(out.name)) : ['_reserved'];
+  for (const field of outFields) builder.line(`  real_t ${field};`);
+  builder.line('} ModelOut;');
+  builder.line('');
+  builder.line('void model_init(ModelState *s, const ModelIn *in);');
+  builder.line('void model_step(ModelState *s, const ModelIn *in, ModelOut *out);');
+  for (const group of ctx.groups) {
+    builder.line(`/* rate group: ${safeComment(group.period)} (k=${group.k}, n mod ${group.k} == 0) */`);
+    builder.line(`void ${group.entry}(ModelState *s, const ModelIn *in, ModelOut *out);`);
+  }
+  builder.line('');
+  builder.line(`#endif /* ${guard} */`);
+}
+
+function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
+  const { plan, executable, groups } = ctx;
+  const slots = Math.max(1, plan.slots);
+  builder.line('/* 唯一的线性语句序列；due 为 rateGroups 到期掩码（显式参数，非全局状态） */');
+  builder.line('static void model_compute(ModelState *s, const ModelIn *in, ModelOut *out, unsigned int due) {');
+  builder.line('  (void)s; (void)in; (void)out; (void)due;');
+  builder.line('');
+  builder.line('  /* 1) 采样边界锁存：kT 时刻输入瞬时值来自 ModelIn，当拍可见 */');
+  for (const source of plan.sources ?? []) {
+    if (source.kind !== 'zoh-latch') continue;
+    const latchExpr = ctx.sourceExpr.get(source.slot);
+    const match = /^s->zoh\[(\d+)\]$/.exec(latchExpr ?? '');
+    if (!match) throw new C99CodegenError(`ZOH 锁存源 ${source.id} 未映射到状态布局`);
+    const logical = source.name ?? source.id;
+    const field = ctx.fields.take(logical);
+    const mask = groups[groupIndex(groups, { period: source.period, id: source.id })].mask;
+    builder.statement(
+      [`  ${guard(mask, `s->zoh[${match[1]}] = in->${field}; /* block: ${safeComment(source.id)} | ZOH 锁存 */`)}`],
+      source.id,
+    );
+  }
+  builder.line('');
+  builder.line(`  /* 2) 静态槽位数组，大小 = plan.slots = ${plan.slots} */`);
+  builder.line(`  real_t v[${slots}];`);
+  builder.line(`  { int _vinit; for (_vinit = 0; _vinit < ${slots}; ++_vinit) { v[_vinit] = 0.0; } }`);
+  builder.line('');
+  builder.line('  /* 3) sources 固定槽位：直接映射 1/z 状态 / ZOH 锁存值 / ModelIn / 内联常量 */');
+  for (const source of plan.sources ?? []) {
+    const expr = ctx.sourceExpr.get(source.slot) ?? '0.0';
+    builder.statement(
+      [`  v[${source.slot}] = ${expr}; /* block: ${safeComment(source.id)} | source.kind=${safeComment(source.kind)} */`],
+      source.id,
+    );
+  }
+  builder.line('');
+  builder.line('  /* 4) plan.nodes 拓扑序语句：直线代码 / 定界循环 / 通用循环 */');
+  (plan.nodes ?? []).forEach((node, sequence) => {
+    const mask = groups[groupIndex(groups, { period: node.period, id: node.id, blockId: node.blockId })].mask;
+    const lines = nodeStatement(ctx, node, sequence);
+    // 掩码包裹单/多行语句块，保持顺序与块 ID 注释
+    const wrapped = lines.length === 2 && lines[0].startsWith('/*')
+      ? [`  if ((due & (${mask})) != 0u) {`, `    ${lines[0]}`, `    ${lines[1]}`, '  }']
+      : [`  if ((due & (${mask})) != 0u) {`, ...lines.map((line) => `    ${line}`), '  }'];
+    builder.statement(wrapped, node.blockId ?? node.id);
+  });
+  builder.line('');
+  builder.line('  /* 5) 1/z 状态统一写回：sinks 仅 unitdelay，位于整张 DAG 求值之后 */');
+  for (const sink of plan.sinks ?? []) {
+    if (sink.kind !== 'unitdelay') {
+      throw new C99CodegenError(`sinks 仅允许 unitdelay，收到 ${String(sink.kind)}`);
+    }
+    const index = ctx.discrete.lookup({ id: sink.name, blockId: sink.blockId }) ??
+      ctx.discrete.fallback();
+    const mask = groups[groupIndex(groups, { period: sink.period, id: sink.name, blockId: sink.blockId })].mask;
+    builder.statement(
+      [
+        `  ${guard(mask, `s->x_d[${index}] = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`,
+      ],
+      sink.blockId ?? sink.name,
+    );
+  }
+  builder.line('');
+  builder.line('  /* 6) 输出赋值（多输出映射） */');
+  for (const output of plan.outputs ?? []) {
+    builder.statement(
+      [`  out->${sanitize(output.name)} = v[${output.slot}]; /* output: ${safeComment(output.name)} */`],
+      undefined,
+    );
+  }
+  builder.line('}');
+  builder.line('');
+}
+
+function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
+  const { executable } = ctx;
+  builder.line('void model_init(ModelState *s, const ModelIn *in) {');
+  builder.line('  (void)in;');
+  for (let i = 0; i < Math.max(1, ctx.discrete.size); i += 1) {
+    builder.line(`  s->x_d[${i}] = 0.0;`);
+  }
+  for (let i = 0; i < Math.max(1, ctx.zoh.size); i += 1) {
+    builder.line(`  s->zoh[${i}] = 0.0;`);
+  }
+  const initial = executable.initialValues ?? {};
+  const used = new Set<string>();
+  for (const [key, value] of Object.entries(initial)) {
+    const discrete = ctx.discrete.lookup({ id: key });
+    if (discrete !== undefined && !used.has(`x_d:${discrete}`)) {
+      used.add(`x_d:${discrete}`);
+      builder.line(`  s->x_d[${discrete}] = ${formatReal(value)}; /* initialValue: ${safeComment(key)} */`);
+      continue;
+    }
+    const zoh = ctx.zoh.lookup({ id: key });
+    if (zoh !== undefined && !used.has(`zoh:${zoh}`)) {
+      used.add(`zoh:${zoh}`);
+      builder.line(`  s->zoh[${zoh}] = ${formatReal(value)}; /* initialValue: ${safeComment(key)} */`);
+    }
+  }
+  builder.line('  s->n = 0u;');
+  builder.line('}');
+  builder.line('');
+}
+
+function emitTaskEntries(ctx: CodegenContext, builder: CodeBuilder): void {
+  for (const group of ctx.groups) {
+    builder.line(`void ${group.entry}(ModelState *s, const ModelIn *in, ModelOut *out) {`);
+    builder.line(`  model_compute(s, in, out, (${group.mask}));`);
+    builder.line('}');
+    builder.line('');
+  }
+}
+
+function emitStep(ctx: CodegenContext, builder: CodeBuilder): void {
+  const { executable } = ctx;
+  builder.line('void model_step(ModelState *s, const ModelIn *in, ModelOut *out) {');
+  builder.line('  unsigned int due = 0u;');
+  builder.line('  const unsigned int n = s->n;');
+  for (const group of ctx.groups) {
+    const k = Number.isInteger(group.k) && group.k > 0 ? group.k : 1;
+    builder.line(`  if (n % ${k}u == 0u) { due |= (${group.mask}); } /* ${safeComment(group.period)} */`);
+  }
+  builder.line('  model_compute(s, in, out, due);');
+  builder.line('  s->n = n + 1u;');
+  builder.line('}');
+  const tick = executable.tick ?? executable.tickTable;
+  if (tick && Number.isFinite(tick.h) && Number.isFinite(tick.T_min)) {
+    builder.line(`/* tick: h=${formatReal(tick.h)}, T_min=${formatReal(tick.T_min)}, k_min=${tick.k_min} */`);
+    builder.line('');
+  }
+}
+
+/** 生成代码报告的块 ID → 语句映射（按首次出现顺序聚合） */
+function toBlockStatements(
+  statements: readonly { text: string; line: number; blockId?: string }[],
+): BlockStatementMapping[] {
+  const map = new Map<string, BlockStatementMapping>();
+  for (const statement of statements) {
+    if (statement.blockId === undefined) continue;
+    const existing = map.get(statement.blockId);
+    if (existing) existing.statements.push(statement.text);
+    else {
+      map.set(statement.blockId, {
+        blockId: statement.blockId,
+        statements: [statement.text],
+        line: statement.line,
+      });
+    }
+  }
+  return [...map.values()];
+}
+
+/**
+ * 主入口。可直接传 `ComputePlan`（第二参数给 ExecutablePlan 附加契约），
+ * 也可只传 `ExecutablePlan`（自动取其 discretePlan）。
+ */
+export function generateC99(
+  input: ComputePlan | ExecutablePlan,
+  executable?: Partial<ExecutablePlan>,
+  options: C99CodegenOptions = {},
+): C99GenerationResult {
+  const isExecutable =
+    typeof (input as ExecutablePlan).discretePlan === 'object' &&
+    (input as ExecutablePlan).discretePlan !== null;
+  const plan: ComputePlan = isExecutable
+    ? (input as ExecutablePlan).discretePlan
+    : (input as ComputePlan);
+  const exec: Partial<ExecutablePlan> = executable ?? (isExecutable ? (input as ExecutablePlan) : {});
+  if (plan.partition !== 'discrete') {
+    throw new C99CodegenError(`只允许离散分区 ComputePlan，收到 ${String(plan.partition)}`);
+  }
+  const registry = options.registry ?? defaultFunctionRegistry;
+  const version = options.compilerVersion ?? COMPILER_VERSION;
+  const loopLimit = options.maxLoopIterations ?? 1024;
+  if (!Number.isInteger(loopLimit) || loopLimit < 1) {
+    throw new C99CodegenError('maxLoopIterations 必须是正整数');
+  }
+  const modelName = options.modelName ?? 'model';
+  const guard = `${sanitize(modelName).toUpperCase()}_H`;
+
+  const identifiers = new IdentifierTable();
+  // ModelIn 字段先登记可调输入源，再登记采样边界/显式输入源
+  for (const name of Object.keys(exec.inputSources ?? {})) identifiers.take(name);
+  for (const source of plan.sources ?? []) {
+    if (source.kind === 'zoh-latch' || source.kind === 'input' || source.kind === 'boundary') {
+      identifiers.take(source.name ?? source.id);
+    }
+  }
+  // 分频任务入口名使用独立命名空间，避免混入 ModelIn 字段
+  const groups = normalizeGroups(plan, exec, new IdentifierTable());
+  const discrete = new StateAllocator(
+    stateRefs(
+      exec.stateLayout?.discrete,
+      'x_d',
+      (plan.sinks ?? []).map((sink) => sink.name),
+    ),
+    '1/z 离散状态',
+  );
+  const zoh = new StateAllocator(
+    stateRefs(
+      exec.stateLayout?.zoh,
+      'zoh',
+      (plan.sources ?? []).filter((s) => s.kind === 'zoh-latch').map((s) => s.id),
+    ),
+    'ZOH 锁存值',
+  );
+  const ctx: CodegenContext = {
+    plan,
+    executable: exec,
+    registry,
+    groups,
+    fields: identifiers,
+    discrete,
+    zoh,
+    sourceExpr: new Map(),
+    sourceById: new Map(),
+    loopLimit,
+  };
+
+  // 预解析所有固定源表达式（分配状态索引），并登记字符串操作数用到的 ModelIn 字段
+  for (const source of plan.sources ?? []) {
+    const expr = sourceExpression(ctx, source);
+    ctx.sourceExpr.set(source.slot, expr);
+    ctx.sourceById.set(source.id, expr);
+    if (source.name) ctx.sourceById.set(source.name, expr);
+  }
+  for (const node of plan.nodes ?? []) {
+    for (const operand of node.in) operandExpr(ctx, operand);
+    nodeExpression(ctx, node); // 校验 arity 与 FunctionSpec
+  }
+
+  const headerBuilder = new CodeBuilder();
+  emitHeader(ctx, headerBuilder, guard, version);
+  const header = headerBuilder.text();
+  const builder = new CodeBuilder();
+  builder.line(`#include "${modelName}.h"`);
+  builder.line('');
+  emitCompute(ctx, builder);
+  emitInit(ctx, builder);
+  emitTaskEntries(ctx, builder);
+  emitStep(ctx, builder);
+  const source = builder.text();
+  const code = `${header}\n${source.replace(`#include "${modelName}.h"\n`, '')}`;
+
+  const blockStatements = toBlockStatements(builder.statements);
+  const taskEntryPoints = groups.map((group) => group.entry);
+  const entryPoints = ['model_init', 'model_step', ...taskEntryPoints];
+  const report = buildCodegenReport(plan, {
+    compilerVersion: version,
+    planHash: options.planHash ?? hashComputePlan(plan),
+    entryPoints,
+    blockStatements,
+    generatedFiles: [`${modelName}.h`, `${modelName}.c`],
+  });
+  const invariantIssues = [...checkC99Invariants(code), ...checkCodegenOrder(code)];
+  return {
+    header,
+    source,
+    code,
+    files: [
+      { name: `${modelName}.h`, content: header },
+      { name: `${modelName}.c`, content: source },
+    ],
+    report,
+    blockStatements,
+    invariantIssues,
+    taskEntryPoints,
+  };
+}
+
+/** 兼容别名：单一翻译单元 / 代码字符串入口 */
+export const emitC99 = generateC99;
+export function generateC99Code(
+  input: ComputePlan | ExecutablePlan,
+  executable?: Partial<ExecutablePlan>,
+  options: C99CodegenOptions = {},
+): string {
+  return generateC99(input, executable, options).code;
+}
+
+export { checkC99Invariants, checkCodegenOrder } from './report';

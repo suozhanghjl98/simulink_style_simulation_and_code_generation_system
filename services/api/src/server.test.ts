@@ -1,0 +1,307 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import {
+  compilerCacheKey,
+  semanticHash,
+  type AckMessage,
+  type Frame,
+  type SolverConfig,
+  type WireMessage,
+} from '@ode/contracts';
+import { MockCompileExecutor, MockSolverRuntime, makeDocument } from './mocks';
+import { createApiServer, type ApiServerHandle } from './server';
+
+const config: SolverConfig = { type: 'fixed-step-euler', h: 0.01, tolerance: 1e-9 };
+
+async function http<T>(
+  server: ApiServerHandle,
+  path: string,
+  init: RequestInit = {},
+): Promise<{ status: number; body: T }> {
+  const response = await fetch(`${server.url}${path}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(init.headers ?? {}) },
+  });
+  return { status: response.status, body: (await response.json()) as T };
+}
+
+class TestClient {
+  readonly messages: WireMessage[] = [];
+  readonly frames: Frame[] = [];
+  readonly acks: AckMessage[] = [];
+  private readonly waiters = new Map<number, (ack: AckMessage) => void>();
+
+  private constructor(readonly ws: WebSocket) {
+    ws.on('message', (raw: unknown) => {
+      const message = JSON.parse(String(raw)) as WireMessage;
+      this.messages.push(message);
+      if (message.kind === 'frame') this.frames.push(message);
+      if (message.kind === 'ack') {
+        this.acks.push(message);
+        const waiter = this.waiters.get(message.seq);
+        if (waiter) {
+          this.waiters.delete(message.seq);
+          waiter(message);
+        }
+      }
+    });
+  }
+
+  static connect(url: string): Promise<TestClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.once('open', () => resolve(new TestClient(ws)));
+      ws.once('error', reject);
+    });
+  }
+
+  send(seq: number, name: string, extras: Record<string, unknown> = {}): Promise<AckMessage> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`ack timeout: seq=${seq} cmd=${name}`)), 3000);
+      this.waiters.set(seq, (ack) => {
+        clearTimeout(timer);
+        resolve(ack);
+      });
+      this.ws.send(JSON.stringify({ kind: 'cmd', seq, cmd: name, ...extras }));
+    });
+  }
+
+  waitUntil(predicate: () => boolean, label: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        clearInterval(interval);
+        reject(new Error(`timeout: ${label}`));
+      }, 3000);
+      const interval = setInterval(() => {
+        if (predicate()) {
+          clearInterval(interval);
+          clearTimeout(timer);
+          resolve();
+        }
+      }, 5);
+    });
+  }
+
+  waitForFrames(count: number): Promise<void> {
+    return this.waitUntil(() => this.frames.length >= count, `frame count ${count}`);
+  }
+
+  close(): void {
+    this.ws.terminate();
+  }
+}
+
+let server: ApiServerHandle | undefined;
+let client: TestClient | undefined;
+
+afterEach(async () => {
+  client?.close();
+  client = undefined;
+  await server?.close();
+  server = undefined;
+});
+
+async function start() {
+  const executor = new MockCompileExecutor();
+  const runtime = new MockSolverRuntime();
+  server = await createApiServer({
+    compileExecutor: executor,
+    solverFactory: () => runtime,
+    solverConfig: config,
+    frameIntervalMs: 5,
+  });
+  return { server, executor, runtime };
+}
+
+describe('T16 HTTP：模型版本、分别 diff、编译作业只提交哈希、配置下发', () => {
+  it('保存模型 / 拖动 view / 分别 diff / 编译请求拒绝携带语义内容', async () => {
+    const { server: api, executor } = await start();
+    const saved = await http<{
+      version: number; semanticHash: string; semanticChanged: boolean; viewChanged: boolean;
+      compileJobId: string; diff: { semantic: unknown[]; view: unknown[] };
+    }>(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    expect(saved.status).toBe(200);
+    expect(saved.body.version).toBe(1);
+    expect(saved.body.semanticHash).toBe(semanticHash(makeDocument().semantic));
+    expect(saved.body.compileJobId).toBe('compile-1');
+    expect(api.compileJobs.count).toBe(1);
+
+    const jobs = await http<{ jobs: Array<{ request: Record<string, unknown> }> }>(api, '/jobs/compile');
+    expect(jobs.body.jobs).toHaveLength(1);
+    expect(Object.keys(jobs.body.jobs[0].request).sort()).toEqual(['cacheKey', 'modelId', 'semanticHash', 'version']);
+    expect(jobs.body.jobs[0].request.cacheKey).toBe(compilerCacheKey(saved.body.semanticHash));
+    expect(executor.requests).toHaveLength(1);
+
+    // 拖动 view：不触发编译作业、语义哈希不变
+    const dragged = await http<{
+      version: number; semanticHash: string; semanticChanged: boolean; viewChanged: boolean;
+      diff: { semantic: unknown[]; view: Array<{ path: string }> };
+    }>(api, '/models/m1/view', {
+      method: 'POST',
+      body: JSON.stringify({ view: { nodes: [{ id: 'i1', x: 500, y: 600 }] } }),
+    });
+    expect(dragged.body.semanticChanged).toBe(false);
+    expect(dragged.body.viewChanged).toBe(true);
+    expect(dragged.body.semanticHash).toBe(saved.body.semanticHash);
+    expect(dragged.body.diff.semantic).toEqual([]);
+    expect(dragged.body.diff.view.some((entry) => entry.path.startsWith('/view'))).toBe(true);
+    expect(api.compileJobs.count).toBe(1);
+    expect(executor.requests).toHaveLength(1);
+    expect(api.modelStore.needsCompile('m1')).toBe(false);
+
+    const diff = await http<{ semantic: unknown[]; view: unknown[] }>(api, '/models/m1/diff?from=1&to=2');
+    expect(diff.body.semantic).toEqual([]);
+    expect(diff.body.view.length).toBeGreaterThan(0);
+    const versions = await http<{ versions: Array<{ version: number }> }>(api, '/models/m1/versions');
+    expect(versions.body.versions.map((v) => v.version)).toEqual([1, 2]);
+    const document = await http<{ semantic: unknown; view: unknown }>(api, '/models/m1/versions/1');
+    expect(document.body.view).toEqual({ nodes: [{ id: 'i1', x: 10, y: 20 }] });
+
+    const forbidden = await http<{ error: string }>(api, '/models/m1/compile', {
+      method: 'POST',
+      body: JSON.stringify({ semantic: makeDocument().semantic }),
+    });
+    expect(forbidden.status).toBe(400);
+    expect(forbidden.body.error).toMatch(/only submit semanticHash/);
+    const accepted = await http<{ jobId: string; request: Record<string, unknown> }>(api, '/models/m1/compile', {
+      method: 'POST',
+      body: JSON.stringify({ semanticHash: saved.body.semanticHash }),
+    });
+    expect(accepted.body.request.semanticHash).toBe(saved.body.semanticHash);
+    expect(api.compileJobs.count).toBe(1); // 同哈希命中缓存
+  });
+
+  it('SolverConfig（type / h / 容差）下发', async () => {
+    const { server: api, runtime } = await start();
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    const put = await http<{ config: SolverConfig }>(api, '/models/m1/config', {
+      method: 'PUT',
+      body: JSON.stringify({ type: 'fixed-step-euler', h: 0.02, tolerance: 1e-7 }),
+    });
+    expect(put.body.config).toEqual({ type: 'fixed-step-euler', h: 0.02, tolerance: 1e-7 });
+    expect(api.getConfig('m1')).toEqual(put.body.config);
+    const get = await http<SolverConfig>(api, '/models/m1/config');
+    expect(get.body.h).toBe(0.02);
+    expect(runtime.calls).toEqual([]); // 未运行时不启动子进程
+  });
+});
+
+describe('T16 WebSocket：编译/运行/暂停/继续/停止全链路与 ack 因果', () => {
+  it('cmd.seq / ack.seq 一致，帧以 kind 区分，命令在帧边界生效', async () => {
+    const { server: api, runtime } = await start();
+    const saved = await http<{ semanticHash: string }>(api, '/models/m1', {
+      method: 'PUT',
+      body: JSON.stringify(makeDocument()),
+    });
+    client = await TestClient.connect(`${api.wsUrl}?modelId=m1`);
+
+    const a1 = await client.send(1, 'compile');
+    expect(a1).toMatchObject({ kind: 'ack', seq: 1, ok: true });
+    const a2 = await client.send(2, 'run');
+    expect(a2).toMatchObject({ kind: 'ack', seq: 2, ok: true });
+    await client.waitForFrames(1);
+
+    // 参数在帧边界生效，且 ack 与命令因果一致
+    const a3 = await client.send(3, 'set_param', { name: 'u', value: 2 });
+    expect(a3).toMatchObject({ kind: 'ack', seq: 3, ok: true });
+    expect(runtime.params.u).toBe(2);
+    // 命令在帧边界生效：生效前转发的帧仍是旧值，之后的新帧用新参数
+    const frames = client.frames;
+    await client.waitUntil(() => frames.some((frame) => frame.signals[0].v?.[0] === 2), 'frame after set_param');
+    expect(frames.some((frame) => frame.signals[0].v?.[0] === 2)).toBe(true);
+
+    const a4 = await client.send(4, 'pause');
+    const a5 = await client.send(5, 'resume');
+    const a6 = await client.send(6, 'stop');
+    expect([a4, a5, a6].map((ack) => ack.seq)).toEqual([4, 5, 6]);
+    expect([a1, a2, a3, a4, a5, a6].every((ack) => ack.ok === true)).toBe(true);
+
+    // 全链路九方法
+    const methods = new Set(runtime.methodNames());
+    for (const method of ['create', 'init', 'advance', 'set_param', 'pause', 'resume', 'stop', 'close']) {
+      expect(methods.has(method)).toBe(true);
+    }
+    expect(runtime.calls[0].args[1]).toEqual(config); // SolverConfig 下发到 create
+    expect(api.runJobs.list()).toEqual([]);
+
+    // 帧与 ack 通道以 kind 区分，帧 seq 单调递增
+    expect(client.messages.every((message) => message.kind === 'frame' || message.kind === 'ack')).toBe(true);
+    expect(client.frames.every((frame) => frame.kind === 'frame')).toBe(true);
+    for (let i = 1; i < client.frames.length; i += 1) {
+      expect(client.frames[i].seq).toBeGreaterThan(client.frames[i - 1].seq);
+    }
+    // 每个会话的 ack 与命令 seq 一一对齐，生效帧序号单调不减
+    const session = [...api.sessions][0];
+    expect(session.acks.map((ack) => ack.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(session.queue.applied.every((entry) => entry.ack.seq === entry.cmd.seq)).toBe(true);
+    for (let i = 1; i < session.queue.applied.length; i += 1) {
+      expect(session.queue.applied[i].frameSeq).toBeGreaterThanOrEqual(session.queue.applied[i - 1].frameSeq);
+    }
+    // 命令生效在帧边界：至少有命令在某个已转发帧之后生效
+    expect(session.queue.applied.some((entry) => entry.frameSeq > 0)).toBe(true);
+    expect(saved.body.semanticHash).toBe(api.modelStore.currentSemanticHash('m1'));
+  });
+
+  it('拖动 view 不产生编译作业，也不改变语义哈希（WS 会话进行中）', async () => {
+    const { server: api, executor } = await start();
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    client = await TestClient.connect(`${api.wsUrl}?modelId=m1`);
+    await client.send(1, 'compile');
+    const before = api.compileJobs.count;
+    const messagesBefore = client.messages.length;
+    const hash = api.modelStore.currentSemanticHash('m1');
+    for (let i = 0; i < 5; i += 1) {
+      await http(api, '/models/m1/view', {
+        method: 'POST',
+        body: JSON.stringify({ view: { nodes: [{ id: 'i1', x: i * 13, y: i * 7 }] } }),
+      });
+    }
+    expect(api.compileJobs.count).toBe(before);
+    expect(executor.requests).toHaveLength(before);
+    expect(api.modelStore.currentSemanticHash('m1')).toBe(hash);
+    expect(api.modelStore.needsCompile('m1')).toBe(false);
+    // 纯视图变更不产生任何新的 ack/frame（服务端不因 view 发控制消息）
+    expect(client.messages.length).toBe(messagesBefore);
+    expect(client.frames).toEqual([]);
+    expect(client.acks.map((ack) => ack.seq)).toEqual([1]);
+  });
+
+  it('无语义计算落在 API 层：源码与作业提交均只经注入的编译执行器', async () => {
+    const { server: api, executor } = await start();
+    const directory = fileURLToPath(new URL('.', import.meta.url));
+    const sources = readdirSync(directory)
+      .filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts') && name !== 'mocks.ts')
+      .map((name) => readFileSync(`${directory}${name}`, 'utf-8'))
+      .join('\n');
+    const forbiddenSymbols = [
+      'normalizeSemantic(', 'flatten(', 'inferRates(', 'buildGraph(', 'makePlan(',
+      'optimize(', 'elaborateBody(', 'validate(', 'eval(', 'x_c +=', 'dx/dt',
+      "from 'packages/compiler", "from 'runtime/solver", "from 'packages/blockspecs",
+    ];
+    for (const symbol of forbiddenSymbols) expect(sources).not.toContain(symbol);
+    expect(sources).not.toMatch(/@ode\/compiler|@ode\/runtime/);
+
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    expect(executor.requests.every((request) => !('semantic' in request) && !('view' in request))).toBe(true);
+    expect(api.compileJobs.submissions.every((request) => Object.keys(request).length === 4)).toBe(true);
+  });
+});
+
+describe('T16 生命周期', () => {
+  it('close 关闭服务与全部运行作业，不留端口占用', async () => {
+    const { server: api, runtime } = await start();
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    client = await TestClient.connect(`${api.wsUrl}?modelId=m1`);
+    await client.send(1, 'run');
+    await client.waitForFrames(1);
+    const url = api.url;
+    await api.close();
+    server = undefined;
+    expect(api.sessions.size).toBe(0);
+    expect(api.runJobs.list()).toEqual([]);
+    expect(runtime.closed).toBe(true);
+    await expect(fetch(`${url}/health`)).rejects.toThrow();
+  });
+});

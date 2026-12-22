@@ -1,0 +1,11 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+  - 'services/*'
+  - 'runtime/*'
+  - 'tests/*'
+  - 'examples/*'
+
+# esbuild 的 postinstall 必须执行，否则 vitest 无法运行（pnpm 10+ 默认拦截构建脚本）
+onlyBuiltDependencies:
+  - esbuild

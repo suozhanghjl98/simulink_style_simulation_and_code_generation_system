@@ -1,0 +1,202 @@
+{
+  "caseId": "goto-tag-error",
+  "description": "同一 tag 出现两个 Goto：E_GOTO_TAG 阻断（全局作用域）",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_goto_tag_error",
+    "name": "goto-tag-error",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(u, 1);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        },
+        {
+          "id": "g1",
+          "type": "Goto",
+          "params": {
+            "tag": "dup"
+          }
+        },
+        {
+          "id": "g2",
+          "type": "Goto",
+          "params": {
+            "tag": "dup"
+          }
+        },
+        {
+          "id": "f1",
+          "type": "From",
+          "params": {
+            "tag": "dup"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "g1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "g2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "f1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l3",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 240,
+          "y": 200,
+          "w": 64,
+          "h": 48,
+          "style": "bad-tag-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 440,
+          "y": 260,
+          "w": 64,
+          "h": 48,
+          "style": "bad-tag-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 640,
+          "y": 200,
+          "w": 64,
+          "h": 48,
+          "style": "bad-tag-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              304,
+              224
+            ],
+            [
+              400,
+              224
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              504,
+              284
+            ],
+            [
+              600,
+              284
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "bad-tag",
+          "x": 160,
+          "y": 160
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [
+    "E_GOTO_TAG"
+  ],
+  "registry": "alias-extended",
+  "goldenApplicable": false,
+  "golden": {
+    "semanticHash": "9a56288709a01d58c842a851715ae7c2d5132f4da764b9274843668ba2457a67",
+    "computePlanHash": "<pending>",
+    "executablePlanHash": "<pending>",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A3"
+    ]
+  }
+}

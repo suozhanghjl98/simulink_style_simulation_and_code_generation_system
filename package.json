@@ -1,0 +1,40 @@
+{
+  "name": "simulink-style-ode-kernel",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Simulink 风格最小 ODE 仿真与离散代码生成系统（Stage 1 workspace 根）",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint . --ext .ts,.tsx,.js,.cjs,.mjs --no-error-on-unmatched-pattern",
+    "test": "vitest run --passWithNoTests",
+    "test:e2e": "vitest run --passWithNoTests tests/e2e",
+    "verify": "pnpm -w typecheck && pnpm -w lint && pnpm -w test && pnpm -w test:e2e",
+    "audit": "node scripts/audit.ts",
+    "demo:build": "vite build --config apps/web/vite.config.ts",
+    "demo": "node --experimental-transform-types scripts/serve-demo.mjs"
+  },
+  "devDependencies": {
+    "@rjsf/core": "^6.11.1",
+    "@rjsf/utils": "^6.11.1",
+    "@rjsf/validator-ajv8": "^6.11.1",
+    "@types/node": "^22.10.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/ws": "^8.18.2",
+    "@typescript-eslint/parser": "^8.20.0",
+    "@xyflow/react": "^13.1.0",
+    "ajv": "^8.17.1",
+    "eslint": "^8.57.1",
+    "fastify": "^5.12.10",
+    "immer": "^11.2.15",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.7.3",
+    "uplot": "^1.6.32",
+    "vite": "5.4.21",
+    "vitest": "^2.1.8",
+    "ws": "^8.23.4",
+    "zustand": "^5.1.0"
+  }
+}

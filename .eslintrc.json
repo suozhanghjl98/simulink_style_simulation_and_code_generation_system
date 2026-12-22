@@ -1,0 +1,47 @@
+{
+  "root": true,
+  "env": {
+    "es2022": true,
+    "node": true,
+    "browser": true
+  },
+  "parser": "@typescript-eslint/parser",
+  "parserOptions": {
+    "ecmaVersion": 2022,
+    "sourceType": "module",
+    "ecmaFeatures": { "jsx": true }
+  },
+  "ignorePatterns": [
+    "node_modules/**",
+    "dist/**",
+    "coverage/**",
+    "docs/**",
+    ".git/**",
+    "**/*.json"
+  ],
+  "rules": {
+    "no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "@xyflow/react",
+            "message": "I1/1.4.5：@xyflow/react 只允许在 apps/web/src/adapter/** 中导入；其余层一律走 EditorAdapter 契约。"
+          }
+        ],
+        "patterns": [
+          {
+            "group": ["@xyflow/react/*"],
+            "message": "I1/1.4.5：@xyflow/react 子路径只允许在 apps/web/src/adapter/** 中导入。"
+          }
+        ]
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["apps/web/src/adapter/**/*.ts", "apps/web/src/adapter/**/*.tsx"],
+      "rules": { "no-restricted-imports": "off" }
+    }
+  ]
+}

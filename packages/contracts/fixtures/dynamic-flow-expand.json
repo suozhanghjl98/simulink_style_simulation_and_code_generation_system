@@ -1,0 +1,159 @@
+{
+  "caseId": "dynamic-flow-expand",
+  "description": "不可静态展开流程：上界依赖输入端口，发 W_DYNAMIC_FLOW 但仍可编译",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_dynamic_flow_expand",
+    "name": "dynamic-flow-expand",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "for (let i = 0; i < u; i++) { let t = add(u, 1); let s = mul(t, 2); } return 0;",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 210,
+          "y": 170,
+          "w": 64,
+          "h": 48,
+          "style": "dynamic-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 410,
+          "y": 230,
+          "w": 64,
+          "h": 48,
+          "style": "dynamic-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 610,
+          "y": 170,
+          "w": 64,
+          "h": 48,
+          "style": "dynamic-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              274,
+              194
+            ],
+            [
+              370,
+              194
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              474,
+              254
+            ],
+            [
+              570,
+              254
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "dynamic",
+          "x": 130,
+          "y": 130
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "expectedWarnings": [
+    "W_DYNAMIC_FLOW"
+  ],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "d7e759bf8a42e0dc0f49df68f876638ab3ea7a4c69399163354df7ad8d22baf8",
+    "computePlanHash": "147ef3308484921d872d2f70eca7dbffc703f601cd15d24688b88e4ef4b66402",
+    "executablePlanHash": "3286aa56123dd2ddb69c25057bd5c19b62b948b1f5fd3d15ffb68498cd5072f6",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A8"
+    ]
+  }
+}

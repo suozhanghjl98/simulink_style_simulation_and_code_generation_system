@@ -1,0 +1,164 @@
+/**
+ * ModelDocument 契约类型（与 schema/ModelDocument.schema.json 字段一一对应）。
+ * 语义 / 视图分离是 I1 的落点：编译器只读 Semantic，绝不读 View。
+ */
+import type { BlockType, SolverType, ValueType } from './constants';
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
+export type JsonObject = { [key: string]: JsonValue };
+
+/** JSON Schema（draft-07 子集），用于 BlockSpec.params / FunctionSpec 签名 */
+export interface JsonSchema {
+  $schema?: string;
+  $id?: string;
+  $ref?: string;
+  title?: string;
+  description?: string;
+  type?: string | string[];
+  enum?: JsonValue[];
+  const?: JsonValue;
+  default?: JsonValue;
+  required?: string[];
+  properties?: Record<string, JsonSchema>;
+  additionalProperties?: boolean | JsonSchema;
+  items?: JsonSchema | JsonSchema[];
+  definitions?: Record<string, JsonSchema>;
+  oneOf?: JsonSchema[];
+  anyOf?: JsonSchema[];
+  allOf?: JsonSchema[];
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number | boolean;
+  exclusiveMaximum?: number | boolean;
+  minLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  pattern?: string;
+  [key: string]: unknown;
+}
+
+export interface ModelDocument {
+  /** 冻结值见 constants.schemaVersion */
+  schemaVersion: string;
+  id: string;
+  name: string;
+  /** 编译器唯一输入 */
+  semantic: Semantic;
+  /** 可整段缺失：删除 view 仍须可 headless 编译 */
+  view?: View;
+}
+
+export interface Semantic {
+  blocks: SemanticBlock[];
+  lines: Line[];
+  boundaries: Boundaries;
+  config: SemanticConfig;
+  /** 编译器常量表；规范来源是 boundaries.constants，此处为兼容别名 */
+  constants?: Record<string, number>;
+  /** 对外输出端口；C3 反向闭包的根之一 */
+  outputs?: OutputDecl[];
+}
+
+export interface SemanticBlock {
+  id: string;
+  type: BlockType;
+  /** 由 BlockSpec.params 的 JSON Schema 校验；不含几何/颜色字段 */
+  params: Record<string, unknown>;
+  /** Compute 函数体签名导出的端口声明（可选） */
+  ports?: PortRef[];
+}
+
+export interface PortRef {
+  block: string;
+  port: string;
+}
+
+export interface Line {
+  id: string;
+  from: PortRef;
+  to: PortRef;
+  type?: ValueType;
+  dimension?: number;
+  signal?: string;
+}
+
+/** 边界元素不是块（I2） */
+export interface Boundaries {
+  inputs: InputDecl[];
+  /** 编译器常量表：编译期内联，不占槽位；可调量不得放这里 */
+  constants: Record<string, number>;
+  outputs?: OutputDecl[];
+}
+
+export interface InputDecl {
+  name: string;
+  type: ValueType;
+  dimension?: number;
+  default?: number;
+  tunable?: boolean;
+}
+
+export interface OutputDecl {
+  name: string;
+  type?: ValueType;
+  dimension?: number;
+  slot?: number;
+}
+
+export interface SemanticConfig {
+  solver: SolverConfig;
+  /** 探针不参与计算图，只在 ExecutablePlan 中登记采样位置 */
+  probes?: Probe[];
+}
+
+export interface SolverConfig {
+  /** Stage 1 唯一实现 fixed-step-euler；其余取值为 Stage 2 预留 */
+  type: SolverType;
+  /** 仿真步长 */
+  h: number;
+  /** h 的兼容别名 */
+  step?: number;
+  stop?: number;
+  tolerance?: number;
+  precisionMode?: 'strict' | 'fast';
+}
+
+export interface Probe {
+  id?: string;
+  signal: string;
+  name: string;
+  enabled?: boolean;
+}
+
+/** 纯显示契约，不参与语义哈希与编译 */
+export interface View {
+  nodes?: ViewNode[];
+  edges?: ViewEdge[];
+  annotations?: Annotation[];
+}
+
+export interface ViewNode {
+  id: string;
+  x: number;
+  y: number;
+  w?: number;
+  h?: number;
+  style?: string;
+  icon?: string;
+  label?: string;
+  collapsed?: boolean;
+}
+
+export interface ViewEdge {
+  id: string;
+  /** 连线折点 [x, y][] */
+  points?: Array<[number, number]>;
+}
+
+export interface Annotation {
+  id?: string;
+  text?: string;
+  x?: number;
+  y?: number;
+}

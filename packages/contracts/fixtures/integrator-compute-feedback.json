@@ -1,0 +1,166 @@
+{
+  "caseId": "integrator-compute-feedback",
+  "description": "1/s + Compute 反馈环：C2 通过，环必经状态元件，导数 DAG 拓扑序正确",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_integrator_compute_feedback",
+    "name": "integrator-compute-feedback",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "i1",
+          "type": "Integrator",
+          "params": {
+            "x0": 0.5
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(mul(u, const.kp), const.bias);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "i1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "i1",
+            "port": "dx"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [
+          {
+            "name": "ref",
+            "type": "real",
+            "default": 1,
+            "tunable": true
+          }
+        ],
+        "constants": {
+          "kp": 2,
+          "bias": 0.1
+        },
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 130,
+          "y": 90,
+          "w": 64,
+          "h": 48,
+          "style": "feedback-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 330,
+          "y": 150,
+          "w": 64,
+          "h": 48,
+          "style": "feedback-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 530,
+          "y": 90,
+          "w": 64,
+          "h": 48,
+          "style": "feedback-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              194,
+              114
+            ],
+            [
+              290,
+              114
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              394,
+              174
+            ],
+            [
+              490,
+              174
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "feedback",
+          "x": 50,
+          "y": 50
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "3d2096417311bf52f2df23b667d93a6111f06badcc9c536f71edb34da1ed733f",
+    "computePlanHash": "addb362dc30b71b5e49e77324fce99020bcaa33d2be360b4107251564f330c21",
+    "executablePlanHash": "03a7d793186bb09daaee835eda3c32d9ccab0bf7b6439d7224ff47d60132cb51",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A1",
+      "A2"
+    ]
+  }
+}

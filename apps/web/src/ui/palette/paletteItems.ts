@@ -1,0 +1,75 @@
+/**
+ * 由 `BlockRegistry`（即 BlockSpec 集合）生成块库条目（T19）。
+ *
+ * 新增块类型：只需在注册表增加一条 BlockSpec，块库自动出现对应条目，
+ * 显示类型名、端口名与默认图标；此处没有按块类型分支，也没有端口名字面量。
+ */
+import type { BlockRegistry, BlockSpec } from '@ode/contracts';
+import { portHandleId } from './ports';
+import type { PaletteItem } from './types';
+
+/** 默认图标按语义类别派生，不按块类型硬编码，也不含端口名 */
+const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
+  state: '▤',
+  compute: 'ƒ',
+  alias: '↝',
+});
+
+const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
+  state: '状态元件',
+  compute: '计算块',
+  alias: '连接别名',
+});
+
+export function defaultIconFor(spec: BlockSpec): string {
+  return DEFAULT_ICON_BY_KIND[spec.kind] ?? '▢';
+}
+
+export function groupFor(spec: BlockSpec): string {
+  return GROUP_BY_KIND[spec.kind] ?? '其它';
+}
+
+function paletteItemFor(spec: BlockSpec): PaletteItem {
+  return Object.freeze({
+    spec,
+    id: spec.id,
+    label: spec.id,
+    icon: defaultIconFor(spec),
+    kind: spec.kind,
+    group: groupFor(spec),
+    stateElement: spec.isStateElement,
+    ports: Object.freeze(
+      spec.ports.map((port) =>
+        Object.freeze({
+          name: port.name,
+          direction: port.direction,
+          type: port.type,
+          handleId: portHandleId(port),
+        }),
+      ),
+    ),
+  });
+}
+
+/** 纯函数：注册表 → 冻结的块库条目数组 */
+export function createPaletteItems(registry: BlockRegistry): readonly PaletteItem[] {
+  return Object.freeze(registry.list().map(paletteItemFor));
+}
+
+/** 按语义类别分组，保持注册表顺序 */
+export function groupPaletteItems(
+  items: readonly PaletteItem[],
+): ReadonlyArray<{ readonly group: string; readonly items: readonly PaletteItem[] }> {
+  const groups: Array<{ group: string; items: PaletteItem[] }> = [];
+  for (const item of items) {
+    let bucket = groups.find((entry) => entry.group === item.group);
+    if (!bucket) {
+      bucket = { group: item.group, items: [] };
+      groups.push(bucket);
+    }
+    bucket.items.push(item);
+  }
+  return Object.freeze(
+    groups.map((entry) => Object.freeze({ group: entry.group, items: Object.freeze(entry.items) })),
+  );
+}

@@ -1,0 +1,170 @@
+{
+  "caseId": "unitdelay-ring",
+  "description": "三个 1/z 首尾相接的环形串联，注入单脉冲后每拍只移动一位",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_unitdelay_ring",
+    "name": "unitdelay-ring",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 1
+          }
+        },
+        {
+          "id": "d2",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        },
+        {
+          "id": "d3",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "d2",
+            "port": "y"
+          },
+          "to": {
+            "block": "d3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "d3",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 170,
+          "y": 130,
+          "w": 64,
+          "h": 48,
+          "style": "ring-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 370,
+          "y": 190,
+          "w": 64,
+          "h": 48,
+          "style": "ring-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 570,
+          "y": 130,
+          "w": 64,
+          "h": 48,
+          "style": "ring-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              234,
+              154
+            ],
+            [
+              330,
+              154
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              434,
+              214
+            ],
+            [
+              530,
+              214
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "ring",
+          "x": 90,
+          "y": 90
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "e55c1649bb098fc8c87a77cf8aeefb6a279d2297d0035a73a19d6aa820611bfb",
+    "computePlanHash": "e1c7d94bc04ffd6c2321c98091b743800b9f252ada3c3b87cd55c2687229dd5f",
+    "executablePlanHash": "ee485f93aadc70602d037c06a1762175790fa6271ad12e92d5a160c73b126991",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A9"
+    ]
+  }
+}

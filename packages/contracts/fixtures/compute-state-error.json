@@ -1,0 +1,158 @@
+{
+  "caseId": "compute-state-error",
+  "description": "Compute 函数体引用非编译器常量：E_COMPUTE_STATE 阻断",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_compute_state_error",
+    "name": "compute-state-error",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return kp_tune;",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 230,
+          "y": 190,
+          "w": 64,
+          "h": 48,
+          "style": "bad-body-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 430,
+          "y": 250,
+          "w": 64,
+          "h": 48,
+          "style": "bad-body-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 630,
+          "y": 190,
+          "w": 64,
+          "h": 48,
+          "style": "bad-body-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              294,
+              214
+            ],
+            [
+              390,
+              214
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              494,
+              274
+            ],
+            [
+              590,
+              274
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "bad-body",
+          "x": 150,
+          "y": 150
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [
+    "E_COMPUTE_STATE"
+  ],
+  "goldenApplicable": false,
+  "golden": {
+    "semanticHash": "b9c79f0352f210ef31fe020980672d0d215b0acfc27cae2338e4f7ff47c61716",
+    "computePlanHash": "<pending>",
+    "executablePlanHash": "<pending>",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A10"
+    ]
+  }
+}

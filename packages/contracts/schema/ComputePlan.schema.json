@@ -1,0 +1,160 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ode-contracts.local/schema/ComputePlan.schema.json",
+  "title": "ComputePlan",
+  "description": "03 号文档 2.6 字段级契约 + 02 号文档 1.2.4。拓扑序 + 活跃区间 slot 压缩的可序列化产物。运行时 eval 为 TS 侧注入的无状态纯函数入口，不作为 JSON 字段校验。",
+  "type": "object",
+  "required": [
+    "partition",
+    "period",
+    "rateGroups",
+    "flow",
+    "sources",
+    "nodes",
+    "slots",
+    "outputs",
+    "sinks",
+    "constants"
+  ],
+  "properties": {
+    "partition": { "type": "string", "enum": ["continuous", "discrete"] },
+    "period": {
+      "type": "string",
+      "minLength": 1,
+      "description": "T_min | m*T_min | continuous"
+    },
+    "rateGroups": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/RateGroup" }
+    },
+    "flow": { "$ref": "#/definitions/FlowInfo" },
+    "sources": {
+      "type": "array",
+      "description": "固定槽位源，不参与 slot 复用；ZOH 锁存值占采样边界槽位，1/z 状态占独立状态槽位",
+      "items": { "$ref": "#/definitions/Source" }
+    },
+    "nodes": {
+      "type": "array",
+      "description": "已按拓扑序排列；节点 ID 由规范化节点生成顺序冻结",
+      "items": { "$ref": "#/definitions/PlanNode" }
+    },
+    "slots": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "实际所需中间值槽位数；对应生成代码静态数组 real_t v[slots]"
+    },
+    "outputs": {
+      "type": "array",
+      "items": { "$ref": "#/definitions/PlanOutput" }
+    },
+    "sinks": {
+      "type": "array",
+      "description": "仅 unitdelay；1/z 写回统一在整张 DAG 求值之后",
+      "items": { "$ref": "#/definitions/Sink" }
+    },
+    "constants": {
+      "type": "object",
+      "description": "编译器常量表，编译期内联；可调量只在 inputSources / ModelIn",
+      "additionalProperties": { "type": "number" }
+    },
+    "eval": {
+      "description": "运行时注入：eval(stateSnapshot, time, inputs) -> slots；无状态纯函数，JSON 中不存在"
+    }
+  },
+  "definitions": {
+    "RateGroup": {
+      "type": "object",
+      "required": ["period", "k"],
+      "properties": {
+        "period": { "type": "string", "minLength": 1, "description": "T_min 或 m*T_min" },
+        "k": { "type": "integer", "minimum": 1, "description": "k_i = T_i/h = m_i*k_min；n mod k_i == 0 到期" },
+        "m": { "type": "integer", "minimum": 1, "description": "m_i = T_i/T_min" },
+        "tasks": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "FlowInfo": {
+      "type": "object",
+      "required": ["unrolled", "warnings"],
+      "properties": {
+        "unrolled": { "type": "boolean", "description": "流程控制是否已静态展开为直线节点/定界循环" },
+        "warnings": {
+          "type": "array",
+          "description": "W_DYNAMIC_FLOW 等警告，不阻断编译、仿真与代码生成",
+          "items": { "type": "string" }
+        },
+        "maxLoopBodySlots": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "不可展开流程按循环体单次执行最坏情况复用的固定槽位数"
+        }
+      }
+    },
+    "Source": {
+      "type": "object",
+      "required": ["slot", "kind", "id"],
+      "properties": {
+        "slot": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "unitdelay-state",
+            "zoh-latch",
+            "integrator-state",
+            "input",
+            "constant",
+            "boundary"
+          ]
+        },
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "period": { "type": "string" }
+      }
+    },
+    "Operand": {
+      "description": "槽位下标（整数）或编译器常量引用（如 const.kp）",
+      "oneOf": [
+        { "type": "integer", "minimum": 0 },
+        { "type": "string", "minLength": 1 }
+      ]
+    },
+    "PlanNode": {
+      "type": "object",
+      "required": ["id", "op", "in", "out"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "op": { "type": "string", "minLength": 1, "description": "FunctionSpec.id" },
+        "in": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/Operand" }
+        },
+        "out": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "type": "string",
+          "enum": ["op", "assign", "if", "bounded-for", "general-for", "return"]
+        },
+        "blockId": { "type": "string", "description": "块 ID 注释保留以便追溯" },
+        "period": { "type": "string" },
+        "comment": { "type": "string" }
+      }
+    },
+    "PlanOutput": {
+      "type": "object",
+      "required": ["name", "slot"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "slot": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Sink": {
+      "type": "object",
+      "required": ["name", "slot", "kind"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "slot": { "type": "integer", "minimum": 0 },
+        "kind": { "type": "string", "const": "unitdelay" },
+        "blockId": { "type": "string" },
+        "period": { "type": "string" }
+      }
+    }
+  }
+}

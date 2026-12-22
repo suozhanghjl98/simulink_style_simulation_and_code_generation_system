@@ -1,0 +1,205 @@
+{
+  "caseId": "second-order-ode",
+  "description": "二阶常微分方程：两个 1/s 串联 + Compute 反馈，Euler 结果可与解析解比对",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_second_order_ode",
+    "name": "second-order-ode",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "i1",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "i2",
+          "type": "Integrator",
+          "params": {
+            "x0": 1
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(mul(const.a, x1), mul(const.b, x0));",
+            "inputs": [
+              "x1",
+              "x0"
+            ],
+            "outputs": [
+              "y"
+            ]
+          },
+          "ports": [
+            {
+              "block": "c1",
+              "port": "x1"
+            },
+            {
+              "block": "c1",
+              "port": "x0"
+            }
+          ]
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "i1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "x1"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "i2",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "x0"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "i1",
+            "port": "dx"
+          }
+        },
+        {
+          "id": "l3",
+          "from": {
+            "block": "i1",
+            "port": "y"
+          },
+          "to": {
+            "block": "i2",
+            "port": "dx"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "a": -0.5,
+          "b": -2
+        },
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 2
+        },
+        "probes": [
+          {
+            "id": "p1",
+            "signal": "l1",
+            "name": "x0"
+          }
+        ]
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 120,
+          "y": 80,
+          "w": 64,
+          "h": 48,
+          "style": "ode-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 320,
+          "y": 140,
+          "w": 64,
+          "h": 48,
+          "style": "ode-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 520,
+          "y": 80,
+          "w": 64,
+          "h": 48,
+          "style": "ode-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              184,
+              104
+            ],
+            [
+              280,
+              104
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              384,
+              164
+            ],
+            [
+              480,
+              164
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "ode",
+          "x": 40,
+          "y": 40
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "fd544737ab47f48e05a75c56e093bc8cf60d775ec846f95cdd7da89a62380e34",
+    "computePlanHash": "d1ff626406e89b250a00d55c8faabd62c5d1dec62f900251b5b06c5e204cfcc7",
+    "executablePlanHash": "001774bb97b68d65656263ee19b59e0c2735f28046c6778e7ea977ca140999d9",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A1"
+    ]
+  }
+}

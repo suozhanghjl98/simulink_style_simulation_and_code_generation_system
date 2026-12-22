@@ -1,0 +1,182 @@
+{
+  "caseId": "goto-from-vs-direct",
+  "description": "Goto-From 别名模型；展平后与 goto-from-direct-wired 的 ComputePlan 完全一致",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_goto_from_vs_direct",
+    "name": "goto-from-vs-direct",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(u, 1);",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        },
+        {
+          "id": "g1",
+          "type": "Goto",
+          "params": {
+            "tag": "feedback"
+          }
+        },
+        {
+          "id": "f1",
+          "type": "From",
+          "params": {
+            "tag": "feedback"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "g1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "f1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 150,
+          "y": 110,
+          "w": 64,
+          "h": 48,
+          "style": "goto-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 350,
+          "y": 170,
+          "w": 64,
+          "h": 48,
+          "style": "goto-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 550,
+          "y": 110,
+          "w": 64,
+          "h": 48,
+          "style": "goto-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              214,
+              134
+            ],
+            [
+              310,
+              134
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              414,
+              194
+            ],
+            [
+              510,
+              194
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "goto",
+          "x": 70,
+          "y": 70
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "registry": "alias-extended",
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "01a2bf5abe19a137e397e63ddbd5da59d79fca462a3f3f7a12aae960833ebde4",
+    "computePlanHash": "029b77c972852b525b295d0d5283dd9c2206f2eaeee096573ba35566aea22cd2",
+    "executablePlanHash": "ad40308a2fa9ab1143402d95332678a8840a596867fc2cc9dc605351f13560a7",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A3"
+    ]
+  }
+}

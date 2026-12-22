@@ -1,0 +1,159 @@
+{
+  "caseId": "static-flow-expand",
+  "description": "可静态展开流程：可判定 if/else 与定界 for，无 W_DYNAMIC_FLOW 告警",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_static_flow_expand",
+    "name": "static-flow-expand",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "let acc = 0; if (const.N > 0) { let a = add(u, const.kp); acc = a; } else { let b = mul(u, 2); acc = b; } for (let i = 0; i < const.N; i++) { let s = add(u, 1); } return acc;",
+            "inputs": [
+              "u"
+            ],
+            "outputs": [
+              "y"
+            ]
+          }
+        },
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 0
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "N": 3,
+          "kp": 2.5
+        },
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 200,
+          "y": 160,
+          "w": 64,
+          "h": 48,
+          "style": "static-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 400,
+          "y": 220,
+          "w": 64,
+          "h": 48,
+          "style": "static-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 600,
+          "y": 160,
+          "w": 64,
+          "h": 48,
+          "style": "static-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              264,
+              184
+            ],
+            [
+              360,
+              184
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              464,
+              244
+            ],
+            [
+              560,
+              244
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "static",
+          "x": 120,
+          "y": 120
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "b9157c2d49648e8986df57c52a240f7d85f5be5bd1e9a909aa505da295d410dd",
+    "computePlanHash": "37b027ebc14dcac7c6342b8616551eb611a3d14c547a323b0e1842d9b79ed3a5",
+    "executablePlanHash": "3aba6b1917b149696488ec50eb414b78ad5af1ece9c5603fbf79df4f185053bf",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A8"
+    ]
+  }
+}

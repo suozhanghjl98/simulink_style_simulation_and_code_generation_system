@@ -1,0 +1,267 @@
+{
+  "caseId": "multi-rate-gcd",
+  "description": "多周期 gcd：T_min / 2T_min / 3T_min 与 default 周期传播",
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_multi_rate_gcd",
+    "name": "multi-rate-gcd",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": 0.01,
+            "x0": 1
+          }
+        },
+        {
+          "id": "d2",
+          "type": "UnitDelay",
+          "params": {
+            "ts": 0.02,
+            "x0": 2
+          }
+        },
+        {
+          "id": "d3",
+          "type": "UnitDelay",
+          "params": {
+            "ts": 0.03,
+            "x0": 3
+          }
+        },
+        {
+          "id": "d4",
+          "type": "UnitDelay",
+          "params": {
+            "ts": "default",
+            "x0": 4
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "return add(add(a, b), add(c, d));",
+            "inputs": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "outputs": [
+              "y"
+            ]
+          },
+          "ports": [
+            {
+              "block": "c1",
+              "port": "a"
+            },
+            {
+              "block": "c1",
+              "port": "b"
+            },
+            {
+              "block": "c1",
+              "port": "c"
+            },
+            {
+              "block": "c1",
+              "port": "d"
+            }
+          ]
+        }
+      ],
+      "lines": [
+        {
+          "id": "l0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "a"
+          }
+        },
+        {
+          "id": "l1",
+          "from": {
+            "block": "d2",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "b"
+          }
+        },
+        {
+          "id": "l2",
+          "from": {
+            "block": "d3",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "c"
+          }
+        },
+        {
+          "id": "l3",
+          "from": {
+            "block": "d4",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "d"
+          }
+        },
+        {
+          "id": "l4",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l5",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l6",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l7",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d4",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.01,
+          "stop": 1
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 160,
+          "y": 120,
+          "w": 64,
+          "h": 48,
+          "style": "rates-compute",
+          "label": "Compute"
+        },
+        {
+          "id": "d1",
+          "x": 360,
+          "y": 180,
+          "w": 64,
+          "h": 48,
+          "style": "rates-delay",
+          "icon": "1/z"
+        },
+        {
+          "id": "i1",
+          "x": 560,
+          "y": 120,
+          "w": 64,
+          "h": 48,
+          "style": "rates-integrator"
+        }
+      ],
+      "edges": [
+        {
+          "id": "l0",
+          "points": [
+            [
+              224,
+              144
+            ],
+            [
+              320,
+              144
+            ]
+          ]
+        },
+        {
+          "id": "l1",
+          "points": [
+            [
+              424,
+              204
+            ],
+            [
+              520,
+              204
+            ]
+          ]
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "rates",
+          "x": 80,
+          "y": 80
+        }
+      ]
+    }
+  },
+  "expectedDiagnostics": [],
+  "goldenApplicable": true,
+  "golden": {
+    "semanticHash": "4300f2d83d10b5f053d59642d2e0832f939b1abdc3e20d271899093665f45ba8",
+    "computePlanHash": "d2fb6cee2cc340a90a726be09b2d05067c0650912f3e2b88d5eef8663c8070d4",
+    "executablePlanHash": "d293f61c966a613407761bd421cfcacd00473da46455fb9a48ffa629d0a09ad6",
+    "compilerVersion": "1.0.0-stage1",
+    "acceptanceIds": [
+      "A7"
+    ]
+  }
+}

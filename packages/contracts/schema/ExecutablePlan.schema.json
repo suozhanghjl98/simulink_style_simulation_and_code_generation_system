@@ -1,0 +1,118 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ode-contracts.local/schema/ExecutablePlan.schema.json",
+  "title": "ExecutablePlan",
+  "description": "02 号文档 1.2.5 / 03 号文档 2.6。状态布局、初值、节拍表、可调输入源、探针表；是 C99 代码生成的附加契约。",
+  "type": "object",
+  "required": [
+    "stateLayout",
+    "initialValues",
+    "tick",
+    "discretePlan",
+    "continuousPlan",
+    "inputSources",
+    "probes",
+    "solverConfig"
+  ],
+  "properties": {
+    "stateLayout": { "$ref": "#/definitions/StateLayout" },
+    "initialValues": { "$ref": "#/definitions/InitialValues" },
+    "tick": { "$ref": "#/definitions/TickTable" },
+    "tickTable": { "$ref": "#/definitions/TickTable", "description": "tick 的兼容别名" },
+    "discretePlan": { "$ref": "https://ode-contracts.local/schema/ComputePlan.schema.json" },
+    "continuousPlan": { "$ref": "https://ode-contracts.local/schema/ComputePlan.schema.json" },
+    "inputSources": {
+      "type": "object",
+      "description": "作为函数输入传入的可调量；生成代码中位于 ModelIn；set_param 只作用于它们且在帧边界生效",
+      "additionalProperties": { "$ref": "#/definitions/InputSourceDef" }
+    },
+    "probes": {
+      "type": "array",
+      "description": "探针不参与计算图，只在此登记采样位置",
+      "items": { "$ref": "#/definitions/ProbeBinding" }
+    },
+    "solverConfig": {
+      "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/SolverConfig"
+    },
+    "boundaries": {
+      "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/Boundaries"
+    }
+  },
+  "definitions": {
+    "StateLayout": {
+      "type": "object",
+      "description": "连续状态、离散状态、ZOH 锁存值分别连续存放的紧凑布局",
+      "required": ["continuous", "discrete", "zoh"],
+      "properties": {
+        "continuous": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/StateLayoutEntry" }
+        },
+        "discrete": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/StateLayoutEntry" }
+        },
+        "zoh": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/StateLayoutEntry" }
+        }
+      }
+    },
+    "StateLayoutEntry": {
+      "type": "object",
+      "required": ["id", "index"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "index": { "type": "integer", "minimum": 0, "description": "紧凑状态数组中的下标" },
+        "blockId": { "type": "string" },
+        "kind": { "type": "string" },
+        "slot": { "type": "integer", "minimum": 0, "description": "对应 ComputePlan.sources 的固定槽位" }
+      }
+    },
+    "InitialValues": {
+      "type": "object",
+      "description": "stateLayout 中每个 id 的初值",
+      "additionalProperties": { "type": "number" }
+    },
+    "TickTable": {
+      "type": "object",
+      "required": ["h", "T_min", "k_min", "rateGroups"],
+      "properties": {
+        "h": { "type": "number", "exclusiveMinimum": 0 },
+        "T_min": { "type": "number", "exclusiveMinimum": 0 },
+        "k_min": { "type": "integer", "minimum": 1, "description": "T_min = k_min*h" },
+        "rateGroups": {
+          "type": "array",
+          "items": {
+            "$ref": "https://ode-contracts.local/schema/ComputePlan.schema.json#/definitions/RateGroup"
+          }
+        },
+        "n": { "type": "integer", "minimum": 0, "description": "当前步序号，n mod k_i == 0 到期" }
+      }
+    },
+    "InputSourceDef": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "tunable": { "type": "boolean" },
+        "defaultValue": { "type": "number" },
+        "type": { "type": "string" },
+        "slot": { "type": "integer", "minimum": 0 },
+        "blockId": { "type": "string" }
+      }
+    },
+    "ProbeBinding": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "signal": { "type": "string" },
+        "slot": { "type": "integer", "minimum": 0 },
+        "source": { "type": "string" },
+        "kind": { "type": "string" }
+      }
+    }
+  }
+}
