@@ -3,7 +3,7 @@
 **任务卡**：`docs/04-执行任务分解.md` 第 4 节 T24 / 第 6 节全局验收映射
 **依据**：`docs/02-初期设计与演进路线.md` 1.1 节 10 条验收口径、1.4.7 验收用例；`docs/03-简要方案.md` 3/4/6 节
 **独占写**：`tests/e2e/**`、`scripts/verify.ts`（未改其他路径）
-**最近运行**：2026-12-22（界面与运行时行为改造轮后复跑），`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `60 files / 726 passed / 0 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 34 passed / 0 skipped`；`pnpm -w run audit` C01–C10 10/10。
+**最近运行**：2026-12-22（界面与运行时行为改造轮后复跑），`pnpm -w verify` → typecheck/lint/test/test:e2e 全绿；全仓 `61 files / 726 passed / 0 skipped / 0 failed`，其中 `pnpm -w test:e2e` = `13 files / 34 passed / 0 skipped`；`pnpm -w run audit` C01–C10 10/10。
 **显式验证入口**：`node scripts/verify.ts`（串联 `pnpm -w run typecheck|lint|test|test:e2e`，逐步 PASS/FAIL 汇总）；根 `package.json` 的 `verify` 脚本为等价串联，未修改。
 
 ---
@@ -68,7 +68,7 @@
 
 | 命令 | 结果 |
 |---|---|
-| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；60 文件 / 726 passed / 0 skipped / 0 failed） |
+| `pnpm -w verify` | PASS（typecheck / lint / test / test:e2e 全绿；61 文件 / 726 passed / 0 skipped / 0 failed） |
 | `pnpm -w typecheck` | PASS |
 | `pnpm -w lint` | PASS |
 | `pnpm -w run audit` | PASS（C01–C10 共 10 条全绿；`SKIP [PENDING-T24]` 已因 e2e/verify.ts 落地消失） |
