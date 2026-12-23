@@ -24,6 +24,27 @@ function quoted(name: string): RegExp {
   return new RegExp(`(['"\`])${name}\\1`);
 }
 
+/** 含三个 Observer 探针的语义文档：结果页波形树 / 多面板用例共用 */
+function observerDocument(): ModelDocument {
+  const base = emptyModelDocument();
+  return {
+    ...base,
+    semantic: {
+      ...base.semantic,
+      blocks: [
+        { id: 'obs_theta', type: 'Observer', params: { name: 'theta', group: '状态' } },
+        { id: 'obs_omega', type: 'Observer', params: { name: 'omega', group: '状态' } },
+        { id: 'obs_sin', type: 'Observer', params: { name: 'sin(theta)', group: '中间量' } },
+      ],
+      lines: [
+        { id: 'L4', from: { block: 'i_theta', port: 'x' }, to: { block: 'obs_theta', port: 'u' } },
+        { id: 'L5', from: { block: 'i_omega', port: 'x' }, to: { block: 'obs_omega', port: 'u' } },
+        { id: 'L6', from: { block: 'sin_th', port: 'y' }, to: { block: 'obs_sin', port: 'u' } },
+      ],
+    },
+  };
+}
+
 describe('T27 装配层静态纪律', () => {
   it('装配代码不 import 画布库', () => {
     for (const { relative, text } of sources) {
@@ -164,11 +185,13 @@ describe('T27 装配层接线', () => {
       expect(q('[data-testid="page-model"]')).toBeNull();
       expect(q('[data-testid="editor-canvas"]')).toBeNull();
 
-      // 结果展示页：示波器 / 节点组件预览
+      // 结果展示页：左侧波形选择树 / 右侧示波器（不再包含节点组件预览）
       await act(async () => { app.route.set('results'); });
       expect(q('[data-testid="page-results"]')).not.toBeNull();
       expect(q('[data-testid="scope-host"]')).not.toBeNull();
-      expect(q('[data-testid="node-preview"]')).not.toBeNull();
+      expect(q('[data-testid="scope-tree"]')).not.toBeNull();
+      expect(q('[data-testid="node-preview"]')).toBeNull();
+      expect(q('[data-testid="page-results"]')?.textContent ?? '').not.toContain('节点组件预览');
       expect(q('[data-testid="run-controls"]')).toBeNull();
 
       // 切回建模页：画布重新挂载
@@ -179,6 +202,194 @@ describe('T27 装配层接线', () => {
     } finally {
       app.dispose();
       document.body.replaceChildren();
+    }
+  });
+
+  it('结果展示页波形树：分组折叠展开，多选框三态联动选择', async () => {
+    const { app, q, qAll, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    try {
+      await act(async () => { app.route.set('results'); });
+      const activeCurveIds = (): string[] =>
+        app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId);
+      const rootBox = q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]');
+      const groupState = q<HTMLInputElement>('[data-testid="scope-group-toggle-状态"]');
+      const groupMiddle = q<HTMLInputElement>('[data-testid="scope-group-toggle-中间量"]');
+      const thetaBox = q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_theta"]');
+      const sinBox = q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_sin"]');
+      expect(rootBox && groupState && groupMiddle && thetaBox && sinBox).toBeTruthy();
+      expect(qAll('.scope-tree-group')).toHaveLength(2);
+      // 首次绑定时 enabled 探针全部进入当前（首个）绘图面板
+      expect(activeCurveIds()).toEqual(['obs_theta', 'obs_omega', 'obs_sin']);
+      expect(rootBox!.checked).toBe(true);
+      expect(rootBox!.indeterminate).toBe(false);
+
+      // 取消分组「状态」：组内两条关闭，组外 sin 保持；根节点变半选
+      await fireClick(groupState);
+      expect(activeCurveIds()).toEqual(['obs_sin']);
+      expect(q<HTMLInputElement>('[data-testid="scope-group-toggle-状态"]')!.checked).toBe(false);
+      expect(q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]')!.indeterminate).toBe(true);
+
+      // 逐条取消最后一条：根节点变为未选
+      await fireClick(sinBox);
+      expect(activeCurveIds()).toEqual([]);
+      expect(q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]')!.checked).toBe(false);
+      expect(q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]')!.indeterminate).toBe(false);
+
+      // 根节点全选：所有波形恢复选中（顺序按目录顺序）
+      await fireClick(q('[data-testid="scope-tree-root-checkbox"]'));
+      expect(activeCurveIds()).toEqual(['obs_theta', 'obs_omega', 'obs_sin']);
+      expect(q<HTMLInputElement>('[data-testid="scope-group-toggle-状态"]')!.checked).toBe(true);
+
+      // 分组折叠/展开：折叠后叶子隐藏且选择不变
+      await fireClick(q('[data-testid="scope-tree-group-caret-状态"]'));
+      expect(q('[data-testid="scope-tree-signal-obs_theta"]')).toBeNull();
+      expect(q('[data-testid="scope-tree-signal-obs_sin"]')).not.toBeNull();
+      expect(activeCurveIds()).toEqual(['obs_theta', 'obs_omega', 'obs_sin']);
+      await fireClick(q('[data-testid="scope-tree-group-caret-状态"]'));
+      expect(q('[data-testid="scope-tree-signal-obs_theta"]')).not.toBeNull();
+
+      // 根节点折叠：隐藏全部子分组
+      await fireClick(q('[data-testid="scope-tree-root-caret"]'));
+      expect(qAll('.scope-tree-group')).toHaveLength(0);
+      await fireClick(q('[data-testid="scope-tree-root-caret"]'));
+      expect(qAll('.scope-tree-group')).toHaveLength(2);
+    } finally {
+      // 复位 hash 路由，避免影响后续默认挂载到建模页的用例
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('结果展示页绘图面板：多面板独立曲线、面板设置与缩放工具', async () => {
+    const { app, q, qAll, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    try {
+      await act(async () => { app.route.set('results'); });
+      expect(q('[data-testid="plot-panel-count"]')).not.toBeNull();
+      expect(q('[data-testid="plot-panel-grid"]')).not.toBeNull();
+      expect(q('[data-testid="panel-settings"]')).not.toBeNull();
+      expect(qAll('[data-testid^="plot-panel-panel-"]')).toHaveLength(1);
+      expect(q('[data-testid="plot-panel-empty-panel-1"]')).toBeNull();
+      expect(q('[data-testid="plot-chart-panel-1"]')).not.toBeNull();
+      expect(
+        app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId),
+      ).toEqual(['obs_theta', 'obs_omega', 'obs_sin']);
+
+      // 面板数量改为 2：出现第二个面板且初始为空
+      const countInput = q<HTMLInputElement>('[data-testid="plot-panel-count"]');
+      expect(countInput?.value).toBe('1');
+      await setInputValue(countInput, '2');
+      expect(app.plotWorkspace.getState().panels).toHaveLength(2);
+      expect(qAll('[data-testid^="plot-panel-panel-"]')).toHaveLength(2);
+      expect(q<HTMLInputElement>('[data-testid="plot-panel-count"]')?.value).toBe('2');
+      expect(q('[data-testid="plot-panel-empty-panel-2"]')).not.toBeNull();
+      expect(q('[data-testid="plot-chart-panel-2"]')).toBeNull();
+
+      // 选中第二个面板：左侧树复选框全部未选（默认只有面板 1 有曲线）
+      await fireClick(q('[data-testid="plot-panel-panel-2"]'));
+      expect(app.plotWorkspace.getActivePanel().id).toBe('panel-2');
+      expect(q('[data-testid="active-panel-label"]')?.textContent).toContain('面板 2');
+      expect(q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_theta"]')!.checked).toBe(false);
+      expect(q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]')!.checked).toBe(false);
+      expect(app.plotWorkspace.getState().panels[0].curves).toHaveLength(3);
+
+      // 勾选一条曲线只影响当前（第二）面板
+      await fireClick(q('[data-testid="scope-signal-toggle-obs_theta"]'));
+      expect(
+        app.plotWorkspace.getState().panels[1].curves.map((curve) => curve.signalId),
+      ).toEqual(['obs_theta']);
+      expect(
+        app.plotWorkspace.getState().panels[0].curves.map((curve) => curve.signalId),
+      ).toEqual(['obs_theta', 'obs_omega', 'obs_sin']);
+      expect(q('[data-testid="plot-panel-empty-panel-2"]')).toBeNull();
+      expect(q('[data-testid="plot-chart-panel-2"]')).not.toBeNull();
+      expect(q('[data-testid="active-panel-label"]')?.textContent).toContain('已选 1 条曲线');
+
+      // 右侧面板设置：标题 / 轴标签
+      const titleInput = q<HTMLInputElement>('[data-testid="panel-title-input"]');
+      expect(titleInput?.value).toBe('绘图面板 2');
+      await setInputValue(titleInput, '相轨迹');
+      expect(app.plotWorkspace.getActivePanel().title).toBe('相轨迹');
+      expect(q('[data-testid="plot-panel-panel-2"]')?.textContent).toContain('相轨迹');
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-x-label"]'), '时间 t (s)');
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-y-label"]'), '角度 θ (rad)');
+      expect(app.plotWorkspace.getActivePanel()).toMatchObject({
+        xLabel: '时间 t (s)',
+        yLabel: '角度 θ (rad)',
+      });
+      // 修改设置不改变面板 1
+      expect(app.plotWorkspace.getState().panels[0].title).toBe('绘图面板 1');
+
+      // 轴范围：自动 -> 手动（输入 min/max）
+      const xMin = q<HTMLInputElement>('[data-testid="panel-x-min"]');
+      expect(xMin?.disabled).toBe(true);
+      await setSelectValue(q<HTMLSelectElement>('[data-testid="panel-x-range-mode"]'), 'manual');
+      expect(app.plotWorkspace.getActivePanel().xRange.mode).toBe('manual');
+      expect(q<HTMLInputElement>('[data-testid="panel-x-min"]')?.disabled).toBe(false);
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-x-min"]'), '-1');
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-x-max"]'), '5');
+      expect(app.plotWorkspace.getActivePanel().xRange).toEqual({ mode: 'manual', min: -1, max: 5 });
+      await setSelectValue(q<HTMLSelectElement>('[data-testid="panel-y-range-mode"]'), 'manual');
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-y-min"]'), '0');
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-y-max"]'), '10');
+      expect(app.plotWorkspace.getActivePanel().yRange).toEqual({ mode: 'manual', min: 0, max: 10 });
+
+      // 绘图样式：网格 / 图例 / 背景色
+      await fireClick(q('[data-testid="panel-show-grid"]'));
+      expect(app.plotWorkspace.getActivePanel().showGrid).toBe(false);
+      await fireClick(q('[data-testid="panel-show-legend"]'));
+      expect(app.plotWorkspace.getActivePanel().showLegend).toBe(false);
+      await setInputValue(q<HTMLInputElement>('[data-testid="panel-background"]'), '#fff4e6');
+      expect(app.plotWorkspace.getActivePanel().background).toBe('#fff4e6');
+
+      // 曲线样式：颜色 / 线型 / 线宽 / marker 开关与大小
+      const styleItem = q('[data-testid="curve-style-obs_theta"]');
+      expect(styleItem).not.toBeNull();
+      await setInputValue(q<HTMLInputElement>('[data-testid="curve-color-obs_theta"]'), '#ff0000');
+      await setSelectValue(q<HTMLSelectElement>('[data-testid="curve-line-style-obs_theta"]'), 'dashed');
+      const widthInput = q<HTMLInputElement>('[data-testid="curve-width-obs_theta"]');
+      await setInputValue(widthInput, '3');
+      expect(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]')?.disabled).toBe(true);
+      await fireClick(q('[data-testid="curve-markers-obs_theta"]'));
+      expect(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]')?.disabled).toBe(false);
+      await setInputValue(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]'), '6');
+      const curve = app.plotWorkspace.getState().panels[1].curves[0];
+      expect(curve).toMatchObject({
+        signalId: 'obs_theta',
+        color: '#ff0000',
+        lineStyle: 'dashed',
+        width: 3,
+        showMarkers: true,
+        markerSize: 6,
+      });
+
+      // 工具按钮：先选中面板再设置工具，按钮高亮且不影响其它面板
+      await fireClick(q('[data-testid="plot-tool-pan-panel-2"]'));
+      expect(app.plotWorkspace.getState().panels[1].tool).toBe('pan');
+      expect(app.plotWorkspace.getState().panels[0].tool).toBe('box');
+      expect(
+        q('[data-testid="plot-tool-pan-panel-2"]')?.classList.contains('is-active'),
+      ).toBe(true);
+      expect(q('[data-testid="plot-tool-pan-panel-2"]')?.getAttribute('aria-pressed')).toBe('true');
+
+      // 从面板 1 直接点击面板 2 的工具按钮：自动选中面板 2 并切换工具
+      await fireClick(q('[data-testid="plot-panel-panel-1"]'));
+      expect(app.plotWorkspace.getActivePanel().id).toBe('panel-1');
+      await fireClick(q('[data-testid="plot-tool-x-panel-2"]'));
+      expect(app.plotWorkspace.getActivePanel().id).toBe('panel-2');
+      expect(app.plotWorkspace.getState().panels[1].tool).toBe('x');
+      expect(q('[data-testid="plot-tool-x-panel-2"]')?.classList.contains('is-active')).toBe(true);
+      expect(q('[data-testid="plot-tool-pan-panel-2"]')?.classList.contains('is-active')).toBe(false);
+
+      // 重置缩放：面板 2 有曲线时按钮可用，点击保持选中面板且不抛错
+      const resetButton = q<HTMLButtonElement>('[data-testid="plot-reset-view-panel-2"]');
+      expect(resetButton?.disabled).toBe(false);
+      await fireClick(resetButton);
+      expect(app.plotWorkspace.getActivePanel().id).toBe('panel-2');
+      // 有曲线的面板 1 工具按钮可用
+      expect(q<HTMLButtonElement>('[data-testid="plot-tool-box-panel-1"]')?.disabled).toBe(false);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
     }
   });
 });
@@ -264,6 +475,26 @@ async function mountApp(options: Parameters<typeof createApp>[1] = {}) {
       document.body.replaceChildren();
     },
   };
+}
+
+async function setInputValue(target: HTMLInputElement | null, value: string): Promise<void> {
+  expect(target).toBeTruthy();
+  const input = target as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  await act(async () => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function setSelectValue(target: HTMLSelectElement | null, value: string): Promise<void> {
+  expect(target).toBeTruthy();
+  const select = target as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  await act(async () => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
 }
 
 async function fireClick(target: Element | null | undefined): Promise<void> {
@@ -1051,6 +1282,292 @@ describe('P0 编译状态、全局诊断与定位', () => {
       inspector = q('[data-testid="inspector"]')!;
       expect(inspector.getAttribute('data-block-id')).toBe('Compute-1');
     } finally {
+      await dispose();
+    }
+  });
+});
+
+/* ---------------------- 工程保存与加载（工程文件） ---------------------- */
+
+function loadedProjectDocument(): ModelDocument {
+  const base = emptyModelDocument();
+  return {
+    ...base,
+    id: 'mdl_loaded_project',
+    name: '加载测试模型',
+    semantic: {
+      ...base.semantic,
+      blocks: [
+        { id: 'new_i', type: 'Integrator', params: { x0: 0.5 } },
+        { id: 'new_c', type: 'Compute', params: { body: 'def f(u):\n    return mul(u, 2)' } },
+        { id: 'new_obs', type: 'Observer', params: { name: 'y_out', group: '输出' } },
+      ],
+      lines: [
+        { id: 'new_L1', from: { block: 'new_c', port: 'y' }, to: { block: 'new_i', port: 'dx/dt' } },
+        { id: 'new_L2', from: { block: 'new_i', port: 'x' }, to: { block: 'new_obs', port: 'u' } },
+      ],
+      config: { solver: { type: 'fixed-step-euler', h: 0.01, stop: 1 } },
+    },
+    view: {
+      nodes: [
+        { id: 'new_i', x: 80, y: 60, label: '积分器' },
+        { id: 'new_c', x: 280, y: 60 },
+        { id: 'new_obs', x: 480, y: 60 },
+      ],
+      edges: [],
+    },
+  };
+}
+
+async function chooseProjectFile(input: HTMLInputElement, file: File): Promise<void> {
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  await act(async () => {
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe('工程保存与加载', () => {
+  it('各页面页头均提供保存工程/加载工程按钮与隐藏文件输入，点击加载触发文件选择', async () => {
+    const { app, root, q, dispose } = await mountApp({
+      store: createAppStore(observerDocument()),
+    });
+    try {
+      expect(q('[data-testid="save-project-button"]')?.textContent).toBe('保存工程');
+      expect(q('[data-testid="load-project-button"]')?.textContent).toBe('加载工程');
+      const input = q<HTMLInputElement>('[data-testid="load-project-input"]');
+      expect(input).not.toBeNull();
+      expect(input?.getAttribute('type')).toBe('file');
+      expect(input?.getAttribute('accept')).toBe('.json,application/json');
+      expect(input?.style.display).toBe('none');
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(3);
+
+      const clickSpy = vi.spyOn(input!, 'click').mockImplementation(() => undefined);
+      await fireClick(q('[data-testid="load-project-button"]'));
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => { app.route.set('results'); });
+      expect(q('[data-testid="page-results"]')).not.toBeNull();
+      expect(q('[data-testid="save-project-button"]')).not.toBeNull();
+      expect(q('[data-testid="load-project-button"]')).not.toBeNull();
+      expect(q('[data-testid="load-project-input"]')).not.toBeNull();
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('保存工程：下载格式化 JSON，文件名按模型名称清理并带 .json，释放 ObjectURL 且清理临时链接', async () => {
+    const project = observerDocument();
+    project.name = '单摆/模型: v1';
+    const { app, q, dispose } = await mountApp({ store: createAppStore(project) });
+    const captured: { blob?: Blob; download?: string; href?: string | null } = {};
+    const createObjectURL = vi.fn((blob: Blob) => {
+      captured.blob = blob;
+      return 'blob:fake-project-url';
+    });
+    const revokeObjectURL = vi.fn();
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const hadRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjectURL,
+    });
+    const clickSpy = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this instanceof HTMLAnchorElement) {
+        captured.download = this.download;
+        captured.href = this.getAttribute('href');
+      }
+    });
+    try {
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(captured.blob).toBeInstanceOf(Blob);
+      const text = await captured.blob!.text();
+      expect(text).toBe(JSON.stringify(app.store.getDocument(), null, 2));
+      expect(captured.download).toBe('单摆_模型_ v1.json');
+      expect(captured.download?.endsWith('.json')).toBe(true);
+      expect(captured.href).toBe('blob:fake-project-url');
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:fake-project-url');
+      expect(document.querySelectorAll('a[download]')).toHaveLength(0);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已保存');
+    } finally {
+      clickSpy.mockRestore();
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+      if (hadRevoke) Object.defineProperty(URL, 'revokeObjectURL', hadRevoke);
+      else Reflect.deleteProperty(URL, 'revokeObjectURL');
+      await dispose();
+    }
+  });
+
+  it('保存工程：环境缺少下载 API 时优雅降级并提示，不抛未捕获异常', async () => {
+    const { app, q, dispose } = await mountApp({
+      store: createAppStore(observerDocument()),
+    });
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+    try {
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('保存工程失败');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('不支持');
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(3);
+    } finally {
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+      await dispose();
+    }
+  });
+
+  it('加载工程：合法 JSON 切换当前文档、回到建模页并刷新画布/目录，后续编译重新同步后端', async () => {
+    const store = createAppStore(observerDocument());
+    const fetchMock = vi.fn(async (_url: unknown, init?: { method?: string }) => {
+      if (init?.method === 'PUT') return { ok: true, json: async () => ({}) };
+      return { ok: true, json: async () => ({ jobs: [] }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const { app, q, dispose } = await mountApp({ store });
+    const compileSpy = vi
+      .spyOn(app.controller, 'compile')
+      .mockResolvedValue({ seq: 1, ok: true });
+    const target = loadedProjectDocument();
+    const putCalls = (): Array<{ url: unknown; body?: unknown }> =>
+      fetchMock.mock.calls
+        .filter(([url, init]) => url === '/models/default' && init?.method === 'PUT')
+        .map(([url, init]) => ({ url, body: (init as { body?: unknown } | undefined)?.body }));
+    try {
+      // 先编译旧文档，登记后端同步快照
+      await act(async () => { await app.compileModel(); });
+      expect(putCalls()).toHaveLength(1);
+
+      // 先切到结果展示页：加载成功后应自动回到建模页
+      await act(async () => { app.route.set('results'); });
+      expect(q('[data-testid="page-results"]')).not.toBeNull();
+      expect(
+        app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId),
+      ).toContain('obs_theta');
+
+      const input = q<HTMLInputElement>('[data-testid="load-project-input"]')!;
+      const file = {
+        name: 'loaded.json',
+        type: 'application/json',
+        text: async () => JSON.stringify(target),
+      } as unknown as File;
+      await chooseProjectFile(input, file);
+
+      expect(app.store.getDocument()).toEqual(target);
+      expect(app.route.get()).toBe('model');
+      expect(window.location.hash).toBe('#/model');
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
+      expect(app.adapter.isMounted()).toBe(true);
+      expect(app.adapter.getCanvas().nodes.map((node) => node.id)).toEqual([
+        'new_c',
+        'new_i',
+        'new_obs',
+      ]);
+      expect(app.adapter.getCanvas().edges.map((edge) => edge.id)).toEqual([
+        'new_L1',
+        'new_L2',
+      ]);
+      expect(selectionStore.getState().selectedIds).toEqual([]);
+      expect(selectionStore.getState().selectedEdgeIds).toEqual([]);
+      expect(app.store.getHistory().undo).toHaveLength(0);
+      expect(app.store.getHistory().redo).toHaveLength(0);
+      expect(app.store.needsCompile()).toBe(true);
+      expect(app.modelUi.getState().compile).toBe('dirty');
+      expect(app.modelUi.getState().diagnostics).toEqual([]);
+      expect(q('[data-testid="compile-status"]')?.textContent).toBe('待编译');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已加载');
+      expect(q('[data-testid="block-count"]')?.textContent).toContain('块 3 / 线 2');
+
+      // 结果页目录随 store 更新：旧探针移除，新探针进入目录；旧曲线被清理
+      expect(app.scope.getCatalog().probes.map((probe) => probe.id)).toEqual(['new_obs']);
+      expect(app.scope.getCatalog().lines.map((line) => line.id)).toEqual([
+        'new_L1',
+        'new_L2',
+      ]);
+      expect(
+        app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId),
+      ).not.toContain('obs_theta');
+
+      // 加载后的下一次编译必须把新文档重新 PUT 到后端（旧同步缓存已失效）
+      await act(async () => { await app.compileModel(); });
+      const puts = putCalls();
+      expect(puts.length).toBeGreaterThanOrEqual(2);
+      expect(JSON.parse(String(puts[puts.length - 1].body))).toEqual(target);
+      expect(compileSpy).toHaveBeenCalledTimes(2);
+
+      // 再次加载同一文档后编译，仍应重新 PUT（证明加载时显式清空了同步缓存）
+      await chooseProjectFile(input, file);
+      const putsBeforeReloadCompile = putCalls().length;
+      await act(async () => { await app.compileModel(); });
+      expect(putCalls().length).toBe(putsBeforeReloadCompile + 1);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('加载工程：非法 JSON / 缺 semantic 结构 / 读取失败时保留当前文档并提示错误', async () => {
+    const initial = observerDocument();
+    initial.name = '原模型';
+    const store = createAppStore(initial);
+    const before = store.getDocument();
+    const { app, q, dispose } = await mountApp({ store });
+    try {
+      const input = q<HTMLInputElement>('[data-testid="load-project-input"]')!;
+      const brokenFile = {
+        name: 'broken.json',
+        type: 'application/json',
+        text: async () => '{ "semantic": ',
+      } as unknown as File;
+      await chooseProjectFile(input, brokenFile);
+      expect(app.store.getDocument()).toBe(before);
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(3);
+      expect(app.route.get()).toBe('model');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('加载工程失败');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('JSON');
+
+      const missingSemantic = {
+        name: 'missing.json',
+        type: 'application/json',
+        text: async () => JSON.stringify({ id: 'x', name: '缺语义', semantic: { blocks: {}, lines: [] } }),
+      } as unknown as File;
+      await chooseProjectFile(input, missingSemantic);
+      expect(app.store.getDocument()).toBe(before);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('加载工程失败');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('semantic.blocks');
+
+      const unreadable = {
+        name: 'unreadable.json',
+        type: 'application/json',
+        text: async () => {
+          throw new Error('模拟读取失败');
+        },
+      } as unknown as File;
+      await chooseProjectFile(input, unreadable);
+      expect(app.store.getDocument()).toBe(before);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('加载工程失败');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('模拟读取失败');
+      expect(app.store.getDocument().semantic.lines).toHaveLength(3);
+    } finally {
+      await act(async () => { app.route.set('model'); });
       await dispose();
     }
   });

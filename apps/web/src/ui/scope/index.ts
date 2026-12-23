@@ -12,4 +12,40 @@ export {
 } from './signals';
 export { createUPlotAdapter } from './uPlotAdapter';
 export type { UPlotAdapterOptions } from './uPlotAdapter';
+export { ScopeSignalTree } from './signalTree';
+export type { ScopeSignalTreeProps } from './signalTree';
+export {
+  CURVE_COLORS,
+  PANEL_MAX_COUNT,
+  PANEL_MIN_COUNT,
+  createPlotWorkspaceStore,
+} from './plotWorkspace';
+export type {
+  AxisRangeConfig,
+  AxisRangeMode,
+  CurveStyle,
+  CurveStylePatch,
+  LineDashStyle,
+  PlotPanel,
+  PlotPanelPatch,
+  PlotTool,
+  PlotWorkspaceState,
+  PlotWorkspaceStore,
+} from './plotWorkspace';
+export {
+  buildPanelPlotData,
+  buildSeriesSpecs,
+  dashPattern,
+  panelStructureKey,
+  resolveManualRange,
+  seriesModeOf,
+  signalLabel,
+} from './plotModel';
+export type { PanelSeriesSpec } from './plotModel';
+export {
+  PanelSettings,
+  PlotPanelsBoard,
+  ScopeSidebar,
+} from './plotPanels';
+export type { PlotScopeServices } from './plotPanels';
 export type * from './types';

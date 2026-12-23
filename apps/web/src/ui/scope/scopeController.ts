@@ -48,6 +48,8 @@ export class ScopeController {
   private aliases = new Map<string, SignalResolution>();
   private selection = new Set<string>();
   private readonly slots = new Map<string, SeriesSlot>();
+  private readonly listeners = new Set<() => void>();
+  private revision = 0;
 
   private effectiveMaxPoints: number;
   private effectiveMaxSignals: number;
@@ -69,6 +71,22 @@ export class ScopeController {
     });
   }
 
+  /** 数据变更订阅：每批帧提交、reset 或重新绑定后通知绘制层读取最新列。 */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  /** 单调递增的修订号，供 useSyncExternalStore 作为快照。 */
+  getRevision(): number {
+    return this.revision;
+  }
+
+  private notify(): void {
+    this.revision += 1;
+    for (const listener of [...this.listeners]) listener();
+  }
+
   /** 绑定语义：探针开关与可选信号以 semantic 为唯一来源。 */
   configure(semantic: Semantic): SignalCatalog {
     this.catalog = buildSignalCatalog(semantic);
@@ -81,6 +99,7 @@ export class ScopeController {
       }
     }
     this.applyVisibility();
+    this.notify();
     return this.catalog;
   }
 
@@ -147,11 +166,12 @@ export class ScopeController {
   /** 帧入口；返回本次实际提交的帧 seq 列表（便于 T24 接线与调试）。 */
   onFrame(frame: Frame): number[] {
     const ready = this.sequencer.push(frame);
+    if (ready.length === 0) return [];
     for (const item of ready) {
       this.applyWindowPolicy(item.window);
       for (const signal of item.signals ?? []) {
         const resolution = this.aliases.get(signal.id);
-        if (!resolution || !this.selection.has(resolution.id)) {
+        if (!resolution) {
           this.skippedSignalsValue += 1;
           continue;
         }
@@ -186,6 +206,7 @@ export class ScopeController {
           this.skippedSignalsValue += 1;
           continue;
         }
+        // 数据采集与绘制选择解耦：无论曲线是否显示都追加到数据列。
         const result = slot.signal.append(signal);
         if (result.appended === 0) {
           // 无效帧列不创建绘制适配器（无补点、无推导）
@@ -193,10 +214,16 @@ export class ScopeController {
           this.skippedSignalsValue += 1;
           continue;
         }
-        slot.adapter.setData(slot.signal.data(), this.resetScales);
-        this.adapterCallsValue += 1;
+        const visible = this.selection.has(resolution.id);
+        if (created) this.setAdapterShown(slot, visible);
+        // 仅可见曲线触发旧绘制适配器；隐藏曲线的数据已保留在列存储中。
+        if (visible) {
+          slot.adapter.setData(slot.signal.data(), this.resetScales);
+          this.adapterCallsValue += 1;
+        }
       }
     }
+    this.notify();
     return ready.map((item) => item.seq);
   }
 
@@ -233,6 +260,11 @@ export class ScopeController {
     return this.slots.get(id)?.signal.data();
   }
 
+  /** 该信号的数据模式（value / envelope）；尚无数据时返回 undefined。 */
+  getSeriesMode(id: string): SignalMode | undefined {
+    return this.slots.get(id)?.signal.mode;
+  }
+
   /**
    * 页面（DOM 容器）卸载后重新挂载：只换绘制适配器，把已有曲线重画到新容器。
    * RollingSignal 数据、slots 集合与 FrameSequencer 状态全部保留，帧序号连续。
@@ -255,6 +287,7 @@ export class ScopeController {
     for (const id of [...this.slots.keys()]) this.destroySlot(id);
     this.skippedSignalsValue = 0;
     this.adapterCallsValue = 0;
+    this.notify();
   }
 
   destroy(): void {

@@ -11,17 +11,17 @@ import {
   useCallback,
   useEffect,
   useRef,
-  useState,
   useSyncExternalStore,
+  type ChangeEvent as ReactChangeEvent,
   type DragEvent as ReactDragEvent,
   type ReactElement,
+  type ReactNode,
   type RefCallback,
 } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
   BlockRegistry,
   BlockSpec,
-  CanvasNode,
   Command,
   Diagnostic,
   ModelDocument,
@@ -50,16 +50,24 @@ import {
   type SelectionState,
 } from './store';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
-import { BlockNode, createNodeComponentMap, resolveNodeComponent, type NodeComponentMap } from './ui/nodes';
+import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
-import { ScopeController, createUPlotAdapter, probeSeriesId } from './ui/scope';
+import {
+  PanelSettings,
+  PlotPanelsBoard,
+  ScopeController,
+  ScopeSidebar,
+  createPlotWorkspaceStore,
+  type PlotWorkspaceStore,
+} from './ui/scope';
 import {
   RunController,
   createRunControlPanel,
   type AckResult,
   type RunControlPanel,
 } from './ui/controls';
+import { parseProject, serializeProject, suggestProjectFilename } from './projectFile';
 
 /** 注入点全部可选，便于替换注册表 / store / 画布适配层 / 通道地址。 */
 export interface AppOptions {
@@ -85,6 +93,7 @@ export interface AppServices {
   readonly store: AppStoreHandle;
   readonly adapter: EditorAdapterHandle;
   readonly scope: ScopeController;
+  readonly plotWorkspace: PlotWorkspaceStore;
   readonly controller: RunController;
   readonly runPanel: RunControlPanel;
   readonly components: NodeComponentMap;
@@ -102,6 +111,12 @@ export interface AppServices {
   clearNotice(): void;
   /** 重新绑定适配器提示通道（适配器 destroy 会清空订阅集合，重新 mount 后调用） */
   resubscribeAdapterNotice(): void;
+  /** 下载当前工程为格式化 JSON 文件 */
+  saveProject(): void;
+  /** 以给定文档替换当前工程（清空历史、选择与诊断，回到建模页） */
+  loadProject(document: ModelDocument): void;
+  /** 读取并加载用户选择的工程文件；失败时保留当前文档并提示，返回是否成功 */
+  loadProjectFile(file: Blob): Promise<boolean>;
   dispose(): void;
 }
 
@@ -315,29 +330,18 @@ export function createAppServices(
     }, 3000);
   };
 
+  const plotWorkspace = createPlotWorkspaceStore();
   const scope = new ScopeController({
     // 构造时数据为空，uPlot 需每帧重算比例尺才能把曲线落到画布内
     resetScales: true,
     // 结果页保留完整曲线，切页不清数据
     retainAll: true,
-    createAdapter: (signalId, mode) => {
-      const host = holder.scopeHost;
-      // 挂载前的帧只走协议校验，不创建绘制实例
-      if (!host) return { setData() {} };
-      const target = doc.createElement('div');
-      target.className = 'scope-plot';
-      target.setAttribute('data-signal-id', signalId);
-      host.appendChild(target);
-      const adapter = createUPlotAdapter({ target, signalId, mode, width: 420, height: 160 });
-      return {
-        setData: adapter.setData,
-        setSeriesShown: adapter.setSeriesShown,
-        destroy: () => {
-          adapter.destroy?.();
-          target.remove();
-        },
-      };
-    },
+    // 新绘制层由结果页的 PlotPanelsBoard 负责，这里只做数据列采集，旧适配器空实现
+    createAdapter: () => ({
+      setData() {},
+      setSeriesShown() {},
+      destroy() {},
+    }),
   });
 
   const controller = new RunController({
@@ -462,6 +466,7 @@ export function createAppServices(
     }),
     store.subscribe((next) => {
       scope.configure(next.semantic);
+      plotWorkspace.syncCatalog(scope.getCatalog());
     }),
     store.subscribe(() => {
       // 任何成功的文档变更（如成功连线/移动/编辑）都清除旧提示
@@ -482,6 +487,7 @@ export function createAppServices(
   };
   resubscribeAdapterNotice();
   scope.configure(store.getDocument().semantic);
+  plotWorkspace.syncCatalog(scope.getCatalog());
 
   /** 选中同步：adapter 内部选中态 + 独立 selectionStore */
   const syncSelection = (
@@ -591,11 +597,124 @@ export function createAppServices(
     return newId;
   };
 
+  /* --------------------------- 工程保存 / 加载 --------------------------- */
+
+  /** 下载当前工程：格式化 JSON → Blob → 临时隐藏链接触发下载并释放 ObjectURL */
+  const saveProject = (): void => {
+    const current = store.getDocument();
+    const filename = suggestProjectFilename(current);
+    let text: string;
+    try {
+      text = serializeProject(current);
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const BlobCtor = (globalThis as { Blob?: typeof Blob }).Blob;
+    const UrlCtor = (globalThis as { URL?: typeof URL }).URL;
+    if (
+      typeof BlobCtor !== 'function' ||
+      !UrlCtor ||
+      typeof UrlCtor.createObjectURL !== 'function'
+    ) {
+      showNotice('保存工程失败：当前环境不支持文件下载');
+      return;
+    }
+    let objectUrl: string | undefined;
+    let anchor: HTMLAnchorElement | undefined;
+    try {
+      const blob = new BlobCtor([text], { type: 'application/json' });
+      objectUrl = UrlCtor.createObjectURL(blob);
+      anchor = doc.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.style.display = 'none';
+      const parent = doc.body ?? doc.documentElement;
+      if (parent && typeof parent.appendChild === 'function') parent.appendChild(anchor);
+      anchor.click();
+      clearNotice();
+      showNotice(`工程已保存：${filename}`);
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      try {
+        if (anchor && anchor.parentNode) anchor.parentNode.removeChild(anchor);
+      } catch {
+        // 清理临时节点失败不影响下载
+      }
+      if (objectUrl !== undefined && typeof UrlCtor.revokeObjectURL === 'function') {
+        try {
+          UrlCtor.revokeObjectURL(objectUrl);
+        } catch {
+          // 忽略释放失败
+        }
+      }
+    }
+  };
+
+  const resetSelectionForProject = (): void => {
+    adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+    selectionStore.getState().clear();
+  };
+
+  /** 应用新工程：替换文档、清空历史/选择/诊断、作废后端同步缓存并切回建模页 */
+  const applyLoadedProject = (next: ModelDocument): void => {
+    clearNotice();
+    resetSelectionForProject();
+    store.reset(next);
+    // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
+    lastSyncedBody = '';
+    modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
+    route.set('model');
+    clearNotice();
+    showNotice('工程已加载');
+  };
+
+  const loadProject = (next: ModelDocument): void => {
+    applyLoadedProject(next);
+  };
+
+  const readProjectFile = async (file: Blob): Promise<string> => {
+    const readable = file as Blob & { text?: () => Promise<string> };
+    if (typeof readable.text === 'function') return await readable.text();
+    const ReaderCtor = (globalThis as { FileReader?: typeof FileReader }).FileReader;
+    if (typeof ReaderCtor !== 'function') throw new Error('当前环境不支持读取文件');
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new ReaderCtor();
+      reader.onload = () => {
+        resolve(typeof reader.result === 'string' ? reader.result : '');
+      };
+      reader.onerror = () => {
+        const detail = reader.error?.message;
+        reject(new Error(detail ?? '无法读取文件内容'));
+      };
+      reader.readAsText(file);
+    });
+  };
+
+  const loadProjectFile = async (file: Blob): Promise<boolean> => {
+    let text: string;
+    try {
+      text = await readProjectFile(file);
+    } catch (error) {
+      showNotice(`加载工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    const parsed = parseProject(text);
+    if (!parsed.ok) {
+      showNotice(`加载工程失败：${parsed.error}`);
+      return false;
+    }
+    applyLoadedProject(parsed.document);
+    return true;
+  };
+
   return {
     registry,
     store,
     adapter,
     scope,
+    plotWorkspace,
     controller,
     runPanel,
     components: createNodeComponentMap(registry),
@@ -650,6 +769,9 @@ export function createAppServices(
     },
     clearNotice,
     resubscribeAdapterNotice,
+    saveProject,
+    loadProject,
+    loadProjectFile,
     route,
     dispose() {
       clearNoticeTimer();
@@ -1119,40 +1241,21 @@ function ControlsHost(props: { services: AppServices }): ReactElement {
  * 页面切走时不清数据，切回时以新 DOM 容器重画已有曲线。
  * ref 用 useCallback 稳定，避免每次重渲染被 React 反复 attach/detach。
  */
-function ScopeHost(props: { services: AppServices }): ReactElement {
+function ScopeHost(props: { services: AppServices; children?: ReactNode }): ReactElement {
   const setHost: RefCallback<HTMLDivElement> = useCallback((element) => {
     const previous = props.services.holder.scopeHost;
     const next = element ?? undefined;
     props.services.holder.scopeHost = next;
     if (previous !== next && next) props.services.scope.reattach();
   }, [props.services]);
-  return createElement('div', {
-    ref: setHost,
-    className: 'scope-host',
-    'data-testid': 'scope-host',
-  });
-}
-
-/** 节点组件预览：节点与端口签名仍由注册表 + selector 派生 */
-function NodePreview(props: { services: AppServices }): ReactElement {
-  const { services } = props;
-  const current = useCurrentDocument(services.store);
-  const canvas = buildCanvasModel(current.semantic, current.view, services.registry);
-  const nodes: readonly CanvasNode[] = canvas.nodes;
   return createElement(
     'div',
-    { className: 'node-preview', 'data-testid': 'node-preview' },
-    ...nodes.map((node) => {
-      const type = String(node.data?.type ?? '');
-      const spec = services.registry.get(type);
-      if (!spec) return null;
-      const Component = resolveNodeComponent(services.components, type) ?? BlockNode;
-      return createElement(
-        'div',
-        { key: node.id, className: 'node-preview-item', 'data-block-type': type },
-        createElement(Component, { spec, node }),
-      );
-    }),
+    {
+      ref: setHost,
+      className: 'scope-host',
+      'data-testid': 'scope-host',
+    },
+    props.children,
   );
 }
 
@@ -1160,6 +1263,17 @@ function NodePreview(props: { services: AppServices }): ReactElement {
 
 function useRoute(services: AppServices): PageRoute {
   return useSyncExternalStore(services.route.subscribe, services.route.get, () => 'model');
+}
+
+/** 非建模页的提示：建模页由画布内 ModelNotice 展示同一 notice，这里覆盖其余页面 */
+function HeaderNotice(props: { services: AppServices; route: PageRoute }): ReactElement | null {
+  const ui = useModelUi(props.services);
+  if (props.route === 'model' || !ui.notice) return null;
+  return createElement(
+    'span',
+    { className: 'header-notice', 'data-testid': 'canvas-notice', role: 'alert' },
+    ui.notice,
+  );
 }
 
 /** 页头：三个页面各自有独立 URL，切换不重建服务对象 */
@@ -1170,6 +1284,7 @@ function AppHeader(props: {
   typeCount: number;
 }): ReactElement {
   const { services, route, current, typeCount } = props;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   return createElement(
     'header',
     { className: 'app-header' },
@@ -1196,7 +1311,54 @@ function AppHeader(props: {
         ),
       ),
     ),
+    createElement(HeaderNotice, { services, route }),
     createElement('span', { className: 'spacer' }),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        className: 'project-button',
+        'data-testid': 'save-project-button',
+        title: '将当前工程下载为 JSON 文件',
+        onClick: () => services.saveProject(),
+      },
+      '保存工程',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        className: 'project-button project-button-load',
+        'data-testid': 'load-project-button',
+        title: '从本地 JSON 文件加载工程',
+        onClick: () => {
+          fileInputRef.current?.click();
+        },
+      },
+      '加载工程',
+    ),
+    createElement('input', {
+      ref: fileInputRef,
+      type: 'file',
+      accept: '.json,application/json',
+      className: 'project-file-input',
+      'data-testid': 'load-project-input',
+      'aria-hidden': 'true',
+      tabIndex: -1,
+      style: { display: 'none' },
+      onChange: (event: ReactChangeEvent<HTMLInputElement>) => {
+        const input = event.target;
+        const file = input.files && input.files.length > 0 ? input.files[0] : undefined;
+        if (!file) return;
+        void services.loadProjectFile(file).finally(() => {
+          try {
+            input.value = '';
+          } catch {
+            // 某些环境禁止清空 file input，忽略即可
+          }
+        });
+      },
+    }),
     createElement(
       'span',
       { 'data-testid': 'block-count' },
@@ -1362,93 +1524,39 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
   );
 }
 
-/** 观测器信号分组选择：按 group 一键显示/隐藏，也可逐条勾选 */
-function ScopeSignalGroups(props: { services: AppServices }): ReactElement {
-  const { services } = props;
-  const [, forceRender] = useState(0);
-  const catalog = services.scope.getCatalog();
-  const probes = catalog.probes;
-  if (probes.length === 0) {
-    return createElement(
-      'div',
-      { className: 'scope-groups', 'data-testid': 'scope-groups' },
-      createElement('span', { className: 'scope-groups-empty' }, '（无已连接的观测器信号）'),
-    );
-  }
-  const groups: string[] = [];
-  for (const probe of probes) {
-    const group = probe.group ?? '默认';
-    if (!groups.includes(group)) groups.push(group);
-  }
-  const refresh = (): void => forceRender((value) => value + 1);
-  return createElement(
-    'div',
-    { className: 'scope-groups', 'data-testid': 'scope-groups' },
-    ...groups.map((group) => {
-      const inGroup = probes.filter((probe) => (probe.group ?? '默认') === group);
-      const seriesIds = inGroup.map((probe) => probeSeriesId(probe));
-      const allSelected = seriesIds.every((id) => services.scope.isSelected(id));
-      return createElement(
-        'div',
-        { key: group, className: 'scope-group', 'data-group': group },
-        createElement(
-          'label',
-          { className: 'scope-group-label' },
-          createElement('input', {
-            type: 'checkbox',
-            'data-testid': `scope-group-toggle-${group}`,
-            checked: allSelected,
-            onChange: (event: { target: { checked: boolean } }) => {
-              services.scope.setGroupEnabled(group, event.target.checked);
-              refresh();
-            },
-          }),
-          `分组：${group}`,
-        ),
-        ...inGroup.map((probe) =>
-          createElement(
-            'label',
-            { key: probe.id, className: 'scope-signal-label' },
-            createElement('input', {
-              type: 'checkbox',
-              'data-testid': `scope-signal-toggle-${probe.id}`,
-              checked: services.scope.isSelected(probeSeriesId(probe)),
-              onChange: (event: { target: { checked: boolean } }) => {
-                services.scope.setProbeEnabled(probe.id, event.target.checked);
-                refresh();
-              },
-            }),
-            `${probe.label}${probe.lineId ? ` ← ${probe.lineId}` : ''}`,
-          ),
-        ),
-      );
-    }),
-  );
-}
-
-/** 结果展示页：示波器 / 节点组件预览 */
+/** 结果展示页：左侧波形选择树 / 中间多绘图面板 / 右侧面板设置 */
 function ResultsPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
+  const plotServices = { scope: services.scope, plotWorkspace: services.plotWorkspace };
   return createElement(
     'main',
     { className: 'page page-results', 'data-testid': 'page-results' },
     createElement(
       'section',
-      { className: 'panel' },
+      { className: 'panel scope-sidebar' },
+      createElement('h2', { className: 'panel-title' }, '波形选择'),
+      createElement(ScopeSidebar, { services: plotServices }),
+    ),
+    createElement(
+      'section',
+      { className: 'panel scope-main' },
       createElement('h2', { className: 'panel-title' }, '示波器'),
-      createElement(ScopeSignalGroups, { services }),
-      createElement(ScopeHost, { services }),
+      createElement(
+        ScopeHost,
+        { services },
+        createElement(PlotPanelsBoard, { services: plotServices }),
+      ),
       createElement(
         'p',
         { className: 'canvas-hint' },
-        '波形按帧增量绘制，显示有界滚动窗口；运行作业切换时曲线自动重建。',
+        '每个绘图面板独立选择曲线与样式；工具条支持框选放大、单轴放大、拖动平移与重置缩放。新帧只追加数据，不重置手动缩放视图。',
       ),
     ),
     createElement(
       'section',
-      { className: 'panel' },
-      createElement('h2', { className: 'panel-title' }, '节点组件预览'),
-      createElement(NodePreview, { services }),
+      { className: 'panel scope-settings' },
+      createElement('h2', { className: 'panel-title' }, '面板设置'),
+      createElement(PanelSettings, { services: plotServices }),
     ),
   );
 }

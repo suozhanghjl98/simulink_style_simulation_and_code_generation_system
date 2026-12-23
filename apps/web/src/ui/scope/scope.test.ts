@@ -246,7 +246,11 @@ describe('探针开关与信号选择绑定 semantic 契约 + 前端无语义计
       valueSignal('x0', [0], [7]),
     ]));
     expect(controller.getData('l2')).toEqual([[0], [42]]);
-    expect(controller.getData('l1')).toBeUndefined();
+    // 数据采集与显示解耦：未显示/未勾选的目录内信号同样追加数据列
+    expect(controller.getData('l1')).toEqual([[0], [7]]);
+    // 旧绘制适配器只跟随显示选择：隐藏曲线不触发 setData
+    expect(hub.byId.get('l1')?.calls).toBe(0);
+    expect(hub.byId.get('l2')?.calls).toBe(1);
     expect(controller.selectSignals(['p0'])).toEqual(['l1']); // 探针别名归一化
     expect(controller.setProbeEnabled('missing', true)).toBe(false);
   });
@@ -262,10 +266,12 @@ describe('探针开关与信号选择绑定 semantic 契约 + 前端无语义计
       { id: 'p1', name: 'x1', signal: 'l2', enabled: true },
     ]));
     expect(oldAdapter?.destroyed).toBe(false);
-    expect(oldAdapter?.shown.get(1)).toBe(false); // 探针关闭只隐藏曲线
+    expect(oldAdapter?.shown.get(1)).toBe(false); // 探针关闭只隐藏旧适配器，不影响采集
     expect(controller.snapshot().visibleIds).toEqual(['l2']);
+    const hiddenCalls = oldAdapter?.calls;
     controller.onFrame(mockFrame(1, [valueSignal('x0', [1], [9])]));
-    expect(controller.getData('l1')).toEqual([[0], [1]]); // 隐藏曲线的窗口不再追加
+    expect(controller.getData('l1')).toEqual([[0, 1], [1, 9]]); // 隐藏曲线仍持续采集数据
+    expect(oldAdapter?.calls).toBe(hiddenCalls); // 隐藏曲线不驱动旧绘制适配器
     controller.onFrame(mockFrame(2, [valueSignal('x1', [2], [8])]));
     expect(controller.getData('l2')).toEqual([[2], [8]]);
 
@@ -299,5 +305,77 @@ describe('探针开关与信号选择绑定 semantic 契约 + 前端无语义计
     expect('h' in options).toBe(false);
     expect('step' in options).toBe(false);
     expect(() => new ScopeController(options)).not.toThrow();
+  });
+});
+
+
+describe('数据采集与绘制分离 + 状态订阅', () => {
+  it('subscribe 通知与 getRevision 单调递增：configure / 有效帧 / reset', () => {
+    const hub = new AdapterHub();
+    const controller = new ScopeController({ createAdapter: hub.create });
+    const seen: number[] = [];
+    const off = controller.subscribe(() => seen.push(controller.getRevision()));
+    expect(controller.getRevision()).toBe(0);
+    controller.configure(mockSemantic(defaultProbes()));
+    expect(controller.getRevision()).toBe(1);
+    expect(seen).toEqual([1]);
+    controller.onFrame(mockFrame(0, [valueSignal('x0', [0], [1])]));
+    expect(controller.getRevision()).toBe(2);
+    expect(seen).toEqual([1, 2]);
+    // 重复帧未提交：不通知、不递增
+    expect(controller.onFrame(mockFrame(0, [valueSignal('x0', [0], [999])]))).toEqual([]);
+    expect(controller.getRevision()).toBe(2);
+    expect(seen).toEqual([1, 2]);
+    controller.reset();
+    expect(controller.getRevision()).toBe(3);
+    expect(seen).toEqual([1, 2, 3]);
+    off();
+    controller.onFrame(mockFrame(1, [valueSignal('x0', [1], [2])]));
+    expect(controller.getRevision()).toBe(4);
+    expect(seen).toEqual([1, 2, 3]);
+  });
+
+  it('隐藏/未选曲线仍持续采集，getSeriesMode 区分 value / envelope', () => {
+    const hub = new AdapterHub();
+    const controller = new ScopeController({ createAdapter: hub.create, retainAll: true });
+    controller.configure(mockSemantic(defaultProbes()));
+    expect(controller.getSeriesMode('l1')).toBeUndefined();
+    expect(controller.getSeriesMode('l2')).toBeUndefined();
+    controller.selectSignals(['l2']);
+    for (let seq = 0; seq < 3; seq += 1) {
+      controller.onFrame(mockFrame(seq, [
+        valueSignal('x0', [seq], [seq * 2]),
+        envelopeSignal('x1', [seq], [-(seq + 1)], [seq + 1]),
+      ]));
+    }
+    expect(controller.getSeriesMode('l1')).toBe('value');
+    expect(controller.getSeriesMode('l2')).toBe('envelope');
+    expect(controller.getData('l1')).toEqual([[0, 1, 2], [0, 2, 4]]);
+    expect(controller.getData('l2')).toEqual([[0, 1, 2], [-1, -2, -3], [1, 2, 3]]);
+    expect(hub.byId.get('l1')?.calls).toBe(0);
+    expect(hub.byId.get('l2')?.calls).toBe(3);
+    expect(controller.snapshot().adapterCalls).toBe(3);
+
+    // configure 关闭全部探针：隐藏曲线仍留在目录内，继续采集数据列
+    controller.configure(mockSemantic([
+      { id: 'p0', name: 'x0', signal: 'l1', enabled: false },
+      { id: 'p1', name: 'x1', signal: 'l2', enabled: false },
+    ]));
+    expect(controller.snapshot().visibleIds).toEqual([]);
+    controller.onFrame(mockFrame(3, [valueSignal('x0', [3], [6])]));
+    expect(controller.getData('l1')).toEqual([[0, 1, 2, 3], [0, 2, 4, 6]]);
+    expect(controller.snapshot().adapterCalls).toBe(3);
+  });
+
+  it('envelope 隐藏曲线：禁用后新帧仍追加 min/max 三列', () => {
+    const hub = new AdapterHub();
+    const controller = new ScopeController({ createAdapter: hub.create, retainAll: true });
+    controller.configure(mockSemantic(defaultProbes()));
+    controller.selectSignals([]);
+    controller.onFrame(mockFrame(0, [envelopeSignal('x1', [0], [-5], [5])]));
+    controller.onFrame(mockFrame(1, [envelopeSignal('x1', [1], [-6], [6])]));
+    expect(controller.getData('l2')).toEqual([[0, 1], [-5, -6], [5, 6]]);
+    expect(hub.byId.get('l2')?.calls).toBe(0);
+    expect(controller.snapshot().visibleIds).toEqual([]);
   });
 });
