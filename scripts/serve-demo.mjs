@@ -167,7 +167,7 @@ console.log(`  语义哈希:  ${savedBody.semanticHash}`);
 console.log(`  编译作业:  ${savedBody.compileJobId ?? 'n/a'} (${server.compileJobs.get(savedBody.compileJobId)?.status ?? 'n/a'})`);
 console.log(`  探针:      ${(demoDocument.semantic.config?.probes ?? []).map((p) => p.id).join(', ') || '无'}`);
 console.log('');
-console.log('  在页面上依次点击「连接运行时」和「运行」，示波器将显示反馈波形。');
+console.log('  在页面上依次点击「连接运行时」和「运行」，示波器将显示单摆角度 θ 波形。');
 console.log('');
 
 const shutdown = async () => {

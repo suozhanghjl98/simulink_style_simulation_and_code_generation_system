@@ -30,6 +30,29 @@ function snapshot(state: {
   };
 }
 
+/** move-node 的拖拽合并 token（仅非空字符串生效） */
+function coalesceToken(cmd: Command): string | undefined {
+  if (cmd.kind !== 'move-node') return undefined;
+  const value = (cmd.payload ?? {}).coalesce;
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/** move-node 触及的节点 id 集合（排序去重后作为可比较的键） */
+function moveNodeIdKey(cmd: Command): string | undefined {
+  const payload = cmd.payload ?? {};
+  const ids: string[] = [];
+  if (Array.isArray(payload.nodes)) {
+    for (const item of payload.nodes) {
+      const id = typeof item === 'object' && item !== null ? (item as { id?: unknown }).id : undefined;
+      if (typeof id === 'string' && id.length > 0) ids.push(id);
+    }
+  } else if (typeof payload.id === 'string' && payload.id.length > 0) {
+    ids.push(payload.id);
+  }
+  if (ids.length === 0) return undefined;
+  return [...new Set(ids)].sort().join('\u0000');
+}
+
 function selectionIds(payload: Record<string, unknown>): string[] {
   if (Array.isArray(payload.ids)) {
     return payload.ids.filter((value): value is string => typeof value === 'string');
@@ -81,7 +104,11 @@ export function createAppStore(
     dispatch(cmd: Command): void {
       // 选中态完全独立：不产生 ModelDocument 变更，也不占 Command 栈
       if (isSelectionCommand(cmd)) {
-        selection.getState().setSelection(selectionIds(cmd.payload ?? {}));
+        const payload = cmd.payload ?? {};
+        const edgeIds = Array.isArray(payload.edgeIds)
+          ? payload.edgeIds.filter((value): value is string => typeof value === 'string')
+          : [];
+        selection.getState().setSelection(selectionIds(payload), edgeIds);
         return;
       }
 
@@ -114,10 +141,34 @@ export function createAppStore(
         before,
         after,
       };
+      // 拖拽一次撤销：同 token、同 target、同节点 id 集合的连续 move-node 合并为一条历史。
+      // patches 追加在后（D0→…→Dn 重放），inversePatches 前置（Dn→…→D0 回滚），保留最早 before。
+      const token = coalesceToken(cmd);
+      const previous = current.undoStack[current.undoStack.length - 1];
+      const previousKey = previous ? moveNodeIdKey(previous.cmd) : undefined;
+      const canMerge =
+        token !== undefined &&
+        previous !== undefined &&
+        previous.target === cmd.target &&
+        coalesceToken(previous.cmd) === token &&
+        previousKey !== undefined &&
+        previousKey === moveNodeIdKey(cmd);
+      const nextEntry: HistoryEntry = canMerge
+        ? {
+            ...previous,
+            cmd,
+            patches: [...previous.patches, ...patches],
+            inversePatches: [...inversePatches, ...previous.inversePatches],
+            after,
+          }
+        : entry;
+      const undoStack = canMerge
+        ? [...current.undoStack.slice(0, -1), nextEntry]
+        : [...current.undoStack, nextEntry];
       state.setState({
         document,
         ...after,
-        undoStack: limited([...current.undoStack, entry]),
+        undoStack: limited(undoStack),
         redoStack: [],
         lastCommand: cmd,
       });

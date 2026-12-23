@@ -26,7 +26,7 @@ import { nodePortAnchors } from './geometry';
 import type { Point } from './geometry';
 import { createViewSelector } from './selector';
 import { createFlowBridge, type CanvasSelection } from './xyflow';
-import type { FlowBridge } from './xyflow';
+import type { FlowBridge, FlowFocus } from './xyflow';
 
 export interface FocusState {
   id?: string;
@@ -56,6 +56,10 @@ export interface EditorAdapterHandle extends EditorAdapter {
   getSelection(): CanvasSelection;
   getFocus(): FocusState;
   isMounted(): boolean;
+  /** 画布非法连接/非法改接等用户可见提示通道；返回取消订阅函数 */
+  subscribeNotice(handler: (message: string) => void): () => void;
+  /** 屏幕坐标 → flow 坐标（块库拖入落点）；画布实例不可用时返回 undefined */
+  toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined;
 }
 
 const EMPTY_SELECTION: CanvasSelection = { nodeIds: [], edgeIds: [] };
@@ -81,6 +85,7 @@ const EMPTY_REGISTRY: BlockRegistry = {
 export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorAdapterHandle {
   const selector = options.selector ?? createViewSelector({ grid: options.grid });
   const handlers = new Set<(cmd: Command) => void>();
+  const noticeHandlers = new Set<(message: string) => void>();
   let bridge: FlowBridge | undefined = options.bridge;
   let store: AppStore | undefined;
   let registry: BlockRegistry = EMPTY_REGISTRY;
@@ -95,9 +100,25 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     for (const handler of [...handlers]) handler(cmd);
   }
 
+  function notifyNotice(message: string): void {
+    for (const handler of [...noticeHandlers]) {
+      try {
+        handler(message);
+      } catch {
+        // 单个订阅者异常不影响其它订阅者与画布
+      }
+    }
+  }
+
+  /** 当前聚焦目标：仅在存在聚焦节点时输出，供 FlowBridge 渲染聚焦标记 */
+  function focusTarget(): FlowFocus | undefined {
+    if (!focusState.id) return undefined;
+    return { id: focusState.id, ...(focusState.port !== undefined ? { port: focusState.port } : {}) };
+  }
+
   function pushSelection(next: CanvasSelection): void {
     selection = { nodeIds: [...next.nodeIds], edgeIds: [...next.edgeIds] };
-    if (mounted) bridge?.update(canvas, selection);
+    if (mounted) bridge?.update(canvas, selection, focusTarget());
   }
 
   const onEvent = (event: AdapterEvent): void => {
@@ -115,11 +136,11 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     }
   };
 
-  bridge = bridge ?? createFlowBridge(onEvent);
+  bridge = bridge ?? createFlowBridge(onEvent, notifyNotice);
   function render(next: ModelDocument): void {
     document = next;
     canvas = selector(next.semantic, next.view, registry);
-    if (mounted) bridge?.update(canvas, selection);
+    if (mounted) bridge?.update(canvas, selection, focusTarget());
   }
 
   function teardown(): void {
@@ -150,6 +171,20 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     destroy(): void {
       teardown();
       handlers.clear();
+      noticeHandlers.clear();
+    },
+    subscribeNotice(handler: (message: string) => void): () => void {
+      noticeHandlers.add(handler);
+      return () => {
+        noticeHandlers.delete(handler);
+      };
+    },
+    toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined {
+      try {
+        return bridge?.toFlowPosition(clientX, clientY);
+      } catch {
+        return undefined;
+      }
     },
     subscribe(handler: (cmd: Command) => void): () => void {
       handlers.add(handler);
@@ -205,7 +240,10 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
         ...(target.port && anchors[target.port] ? { anchor: anchors[target.port] } : {}),
         node,
       };
-      // 聚焦即选中：折成 select Command 交给 store（选中态独立，不写 view）
+      // 通过画布聚焦让目标节点居中可见；headless/实例未就绪时桥接层静默 no-op
+      bridge?.focusNode(node.id);
+      // 聚焦即选中：折成 select Command 交给 store（选中态独立，不写 view），
+      // 随后的受控 update 会带上 focusTarget() 渲染 data-node-focused / 端口聚焦标记
       handle.handleEvent({ type: 'select', ids: [node.id] });
     },
   };

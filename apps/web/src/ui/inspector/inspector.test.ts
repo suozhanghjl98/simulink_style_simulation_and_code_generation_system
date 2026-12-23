@@ -37,6 +37,18 @@ const NODES: readonly CanvasNode[] = [
   },
 ];
 
+function setInputValue(
+  input: HTMLInputElement | HTMLTextAreaElement,
+  value: string,
+): void {
+  const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
 function setup(respond?: (body: string) => readonly Diagnostic[]) {
   const commands: Command[] = [];
   const adapter = createMockEditorAdapter(NODES);
@@ -56,6 +68,31 @@ function setup(respond?: (body: string) => readonly Diagnostic[]) {
   return {
     adapter,
     backend,
+    commands,
+    inspector,
+    dispose() {
+      act(() => inspector.dispose());
+      document.body.replaceChildren();
+    },
+  };
+}
+
+function mountOwned(overrides: Partial<Parameters<typeof createInspector>[0]> = {}) {
+  const commands: Command[] = [];
+  const adapter = createMockEditorAdapter(NODES);
+  let inspector!: ReturnType<typeof createInspector>;
+  act(() => {
+    inspector = createInspector({
+      spec: COMPUTE_SPEC,
+      blockId: 'c1',
+      params: { body: COMPUTE_BODY, inputs: ['u'], outputs: ['y'] },
+      adapter,
+      dispatch: (cmd) => commands.push(cmd),
+      ...overrides,
+    });
+    document.body.appendChild(inspector.element);
+  });
+  return {
     commands,
     inspector,
     dispose() {
@@ -149,6 +186,119 @@ describe('createInspector / 诊断定位', () => {
     await vi.waitFor(() => expect(inspector.diagnosticsPanel.getDiagnostics()).toEqual(authoritative));
     expect(items()).toHaveLength(1);
     expect(items()[0].getAttribute('data-offset')).toBe('2:7');
+    dispose();
+  });
+
+  it('只读身份行显示块 ID 与类型；未提供 onLabelChange 时不显示显示名称输入', () => {
+    const { inspector, dispose } = mountOwned();
+    const identity = inspector.element.querySelector('[data-testid="block-identity"]');
+    expect(identity?.textContent).toBe('块 ID：c1 · 类型：Compute');
+    expect(inspector.element.querySelector('[data-testid="block-label-input"]')).toBeNull();
+    dispose();
+  });
+
+  it('显示名称输入只回调 onLabelChange；setLabel 外部回写同值 no-op', () => {
+    const labels: string[] = [];
+    const { inspector, dispose } = mountOwned({
+      label: '主计算',
+      onLabelChange: (label) => labels.push(label),
+    });
+    const input = inspector.element.querySelector(
+      '[data-testid="block-label-input"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.value).toBe('主计算');
+    expect(input.placeholder).toBe('c1');
+    setInputValue(input, '新名称');
+    expect(labels).toEqual(['新名称']);
+    expect(input.value).toBe('新名称');
+
+    act(() => inspector.setLabel('外部名称'));
+    expect(input.value).toBe('外部名称');
+    expect(inspector.element.querySelector('[data-testid="block-label-input"]')).toBe(input);
+    input.focus();
+    input.setSelectionRange(1, 3);
+    act(() => inspector.setLabel('外部名称'));
+    expect(input.selectionStart).toBe(1);
+    expect(input.selectionEnd).toBe(3);
+    expect(labels).toEqual(['新名称']);
+    dispose();
+  });
+
+  it('setParams 同值 no-op 不打断焦点；不同值同步参数表单与函数体且不产生 Command', () => {
+    const { commands, inspector, dispose } = mountOwned();
+    const editor = inspector.bodyEditor!;
+    const bodyInput = editor.textarea;
+    const firstInput = inspector.paramPanel.element.querySelector('#root_inputs_0') as HTMLInputElement;
+    firstInput.focus();
+    act(() => inspector.setParams({ body: COMPUTE_BODY, inputs: ['u'], outputs: ['y'] }));
+    expect(inspector.paramPanel.element.querySelector('#root_inputs_0')).toBe(firstInput);
+    expect(document.activeElement).toBe(firstInput);
+    expect(editor.textarea).toBe(bodyInput);
+    expect(commands).toEqual([]);
+
+    const newBody = 'y = add(u, 2);';
+    act(() =>
+      inspector.setParams({ body: newBody, inputs: ['u', 'v'], outputs: ['y', 'z'] }),
+    );
+    expect(commands).toEqual([]);
+    expect(editor.textarea).toBe(bodyInput);
+    expect(editor.getBody()).toBe(newBody);
+    expect(
+      (inspector.paramPanel.element.querySelector('#root_inputs_1') as HTMLInputElement).value,
+    ).toBe('v');
+    expect(
+      (inspector.paramPanel.element.querySelector('#root_outputs_1') as HTMLInputElement).value,
+    ).toBe('z');
+
+    // 仅外部更新 inputs 且 body 未变：textarea 节点与选区保持不变
+    bodyInput.focus();
+    bodyInput.setSelectionRange(3, 5);
+    act(() =>
+      inspector.setParams({ body: newBody, inputs: ['u', 'v', 'w'], outputs: ['y', 'z'] }),
+    );
+    expect(editor.textarea).toBe(bodyInput);
+    expect(bodyInput.selectionStart).toBe(3);
+    expect(bodyInput.selectionEnd).toBe(5);
+    expect(editor.getBody()).toBe(newBody);
+    expect(commands).toEqual([]);
+    dispose();
+  });
+
+  it('Compute 的 inputs/outputs 数组可增删改，修改产生 set-param 语义 Command', () => {
+    const { commands, inspector, dispose } = mountOwned();
+    const panel = inspector.paramPanel.element;
+    const item0 = panel.querySelector('#root_inputs_0') as HTMLInputElement;
+    setInputValue(item0, 'v');
+    expect(commands.at(-1)).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'c1', params: { inputs: ['v'], outputs: ['y'], body: COMPUTE_BODY } },
+    });
+
+    // 新增项初始为空串（不满足 minLength 1 → 不 dispatch），填入合法值后 dispatch
+    act(() => {
+      (panel.querySelector('#root_inputs__add') as HTMLButtonElement).click();
+    });
+    const added = panel.querySelector('#root_inputs_1') as HTMLInputElement;
+    expect(added).not.toBeNull();
+    const before = commands.length;
+    setInputValue(added, 'w');
+    expect(commands.length).toBe(before + 1);
+    expect(commands.at(-1)).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'c1', params: { inputs: ['v', 'w'] } },
+    });
+
+    act(() => {
+      (panel.querySelector('#root_outputs_0__remove') as HTMLButtonElement).click();
+    });
+    expect(commands.at(-1)).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'c1', params: { inputs: ['v', 'w'], outputs: [] } },
+    });
     dispose();
   });
 

@@ -1,70 +1,60 @@
 {
   "schemaVersion": "0.2",
-  "id": "mdl_demo_hybrid_loop",
-  "name": "混合闭环示例（1/s + ZOH + 1/z + Compute）",
+  "id": "mdl_demo_small_pendulum",
+  "name": "小幅度单摆示例（显式 sin 块 + 1/s 反馈）",
   "semantic": {
     "blocks": [
-      { "id": "i1", "type": "Integrator", "params": { "x0": 1 } },
-      { "id": "z1", "type": "ZOH", "params": { "ts": 0.01 } },
-      { "id": "d1", "type": "UnitDelay", "params": { "ts": 0.02, "x0": 3 } },
-      { "id": "d2", "type": "UnitDelay", "params": { "ts": 0.02, "x0": 5 } },
+      { "id": "i_theta", "type": "Integrator", "params": { "x0": 0.2 } },
+      { "id": "i_omega", "type": "Integrator", "params": { "x0": 0 } },
       {
-        "id": "cc",
+        "id": "sin_th",
         "type": "Compute",
-        "params": { "body": "return mul(u, -0.5);", "inputs": ["u"], "outputs": ["y"] }
+        "params": { "body": "return sin(u);", "inputs": ["u"], "outputs": ["y"] }
       },
       {
-        "id": "c1",
+        "id": "gain_k",
         "type": "Compute",
-        "params": { "body": "return add(u, 1);", "inputs": ["u"], "outputs": ["y"] }
+        "params": { "body": "return mul(u, -9.81);", "inputs": ["u"], "outputs": ["y"] }
       }
     ],
     "lines": [
-      { "id": "L0", "from": { "block": "i1", "port": "x" }, "to": { "block": "cc", "port": "u" } },
-      { "id": "L1", "from": { "block": "cc", "port": "y" }, "to": { "block": "i1", "port": "dx/dt" } },
-      { "id": "L2", "from": { "block": "i1", "port": "x" }, "to": { "block": "z1", "port": "u" } },
-      { "id": "L3", "from": { "block": "z1", "port": "y" }, "to": { "block": "c1", "port": "u" } },
-      { "id": "L4", "from": { "block": "c1", "port": "y" }, "to": { "block": "d1", "port": "u" } },
-      { "id": "L5", "from": { "block": "d1", "port": "y" }, "to": { "block": "d2", "port": "u" } },
+      { "id": "L0", "from": { "block": "sin_th", "port": "y" }, "to": { "block": "gain_k", "port": "u" }, "signal": "sin_theta" },
+      { "id": "L1", "from": { "block": "gain_k", "port": "y" }, "to": { "block": "i_omega", "port": "dx/dt" } },
+      { "id": "L2", "from": { "block": "i_omega", "port": "x" }, "to": { "block": "i_theta", "port": "dx/dt" } },
       {
-        "id": "L6",
-        "from": { "block": "d2", "port": "y" },
-        "to": { "block": "c1", "port": "u" },
-        "signal": "feedback"
+        "id": "L3",
+        "from": { "block": "i_theta", "port": "x" },
+        "to": { "block": "sin_th", "port": "u" },
+        "signal": "theta"
       }
     ],
     "boundaries": {
       "inputs": [],
       "constants": {},
-      "outputs": [{ "name": "y" }]
+      "outputs": [{ "name": "sin_theta" }]
     },
     "config": {
-      "solver": { "type": "fixed-step-euler", "h": 0.01, "stop": 0.3 },
-      "probes": [{ "id": "p1", "signal": "feedback", "name": "feedback" }]
+      "solver": { "type": "fixed-step-euler", "h": 0.01, "stop": 2 },
+      "probes": [{ "id": "p1", "signal": "theta", "name": "theta" }]
     },
-    "outputs": [{ "name": "y" }]
+    "outputs": [{ "name": "sin_theta" }]
   },
   "view": {
     "nodes": [
-      { "id": "cc", "x": 40, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "cc · mul(-0.5)", "icon": "f(x)" },
-      { "id": "i1", "x": 260, "y": 200, "w": 160, "h": 80, "style": "ode-integrator", "label": "i1 · 1/s", "icon": "1/s" },
-      { "id": "z1", "x": 480, "y": 200, "w": 160, "h": 80, "style": "ode-zoh", "label": "z1 · ZOH", "icon": "ZOH" },
-      { "id": "c1", "x": 700, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "c1 · add(1)", "icon": "f(x)" },
-      { "id": "d1", "x": 920, "y": 200, "w": 160, "h": 80, "style": "ode-delay", "label": "d1 · 1/z", "icon": "1/z" },
-      { "id": "d2", "x": 1140, "y": 200, "w": 160, "h": 80, "style": "ode-delay", "label": "d2 · 1/z", "icon": "1/z" }
+      { "id": "sin_th", "x": 40, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "sin(θ)", "icon": "sin" },
+      { "id": "gain_k", "x": 260, "y": 200, "w": 160, "h": 80, "style": "ode-compute", "label": "−g/L", "icon": "×" },
+      { "id": "i_omega", "x": 480, "y": 200, "w": 160, "h": 80, "style": "ode-integrator", "label": "角速度 ω", "icon": "1/s" },
+      { "id": "i_theta", "x": 700, "y": 200, "w": 160, "h": 80, "style": "ode-integrator", "label": "角度 θ", "icon": "1/s" }
     ],
     "edges": [
       { "id": "L0" },
       { "id": "L1" },
       { "id": "L2" },
-      { "id": "L3" },
-      { "id": "L4" },
-      { "id": "L5" },
-      { "id": "L6" }
+      { "id": "L3" }
     ],
     "annotations": [
-      { "id": "a1", "text": "连续部分 1/s", "x": 260, "y": 100 },
-      { "id": "a2", "text": "离散部分 · 多速率", "x": 700, "y": 100 }
+      { "id": "a1", "text": "θ'' = −(g/L)·sin θ", "x": 40, "y": 100 },
+      { "id": "a2", "text": "L=1, g=9.81, θ(0)=0.2 rad, ω(0)=0", "x": 40, "y": 140 }
     ]
   }
 }

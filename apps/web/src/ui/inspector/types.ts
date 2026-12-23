@@ -36,4 +36,8 @@ export interface InspectorOptions {
   /** 仅用于外观；不得含 JSON Schema 语义键 */
   uiSchema?: UiSchema;
   document?: Document;
+  /** 当前显示名称（来自 view node label，为空表示默认 id） */
+  label?: string;
+  /** 提供时显示“显示名称”输入框；不自行写语义，只回调外部 */
+  onLabelChange?: (label: string) => void;
 }

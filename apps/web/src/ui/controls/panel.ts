@@ -31,6 +31,8 @@ export interface RunControlPanelOptions {
   onError?: (error: Error) => void;
   /** 控制动作 ack 后的通知（装配层据此在作业切换时重置显示层状态） */
   onAction?: (cmd: string, ack: AckResult) => void;
+  /** 发送 compile / run 前先把前端模型同步到后端（保存语义/视图） */
+  beforeAction?: (action: 'compile' | 'run') => Promise<void> | void;
 }
 
 export function createRunControlPanel(
@@ -67,13 +69,10 @@ export function createRunControlPanel(
     button.textContent = label;
     button.setAttribute('data-cmd', cmd);
     button.addEventListener('click', () => {
-      let pending: Promise<AckResult>;
-      let successSuffix = '';
+      // run 的停止时间先在本地校验：非法值立即给出可见诊断，不触发后端同步/命令
       if (action === 'run') {
         const raw = stopInput.value.trim();
-        if (raw === '') {
-          pending = controller.run();
-        } else {
+        if (raw !== '') {
           const parsed = Number(raw);
           if (!Number.isFinite(parsed) || parsed <= 0) {
             status.textContent = 'run 停止时间必须是有限正数';
@@ -82,23 +81,63 @@ export function createRunControlPanel(
             options.onError?.(err);
             return;
           }
-          pending = controller.run(parsed);
-          successSuffix = ` 停止于 t=${String(parsed)}`;
         }
-      } else {
-        pending = Promise.resolve(controller[action]());
       }
-      void pending
-        .then((ack) => {
-          status.textContent = `${cmd} ack.seq=${ack.seq}${ack.ok ? successSuffix : ' 失败'}`;
-          options.onAction?.(cmd, ack);
-          if (ack.diagnostic) options.onDiagnostic?.(ack.diagnostic);
-        })
-        .catch((error: unknown) => {
+      const execute = (): void => {
+        let pending: Promise<AckResult>;
+        let successSuffix = '';
+        if (action === 'run') {
+          const raw = stopInput.value.trim();
+          if (raw === '') {
+            pending = controller.run();
+          } else {
+            const parsed = Number(raw);
+            if (!Number.isFinite(parsed) || parsed <= 0) {
+              status.textContent = 'run 停止时间必须是有限正数';
+              const err = new Error('stop time must be a finite positive number');
+              options.onDiagnostic?.(makeDiagnostic('E_PARAM', err.message, '/stop'));
+              options.onError?.(err);
+              return;
+            }
+            pending = controller.run(parsed);
+            successSuffix = ` 停止于 t=${String(parsed)}`;
+          }
+        } else {
+          pending = Promise.resolve(controller[action]());
+        }
+        void pending
+          .then((ack) => {
+            status.textContent = `${cmd} ack.seq=${ack.seq}${ack.ok ? successSuffix : ' 失败'}`;
+            options.onAction?.(cmd, ack);
+            if (ack.diagnostic) options.onDiagnostic?.(ack.diagnostic);
+          })
+          .catch((error: unknown) => {
+            const err = error instanceof Error ? error : new Error(String(error));
+            status.textContent = `${cmd} 失败：${err.message}`;
+            options.onError?.(err);
+          });
+      };
+      if (action === 'compile' || action === 'run') {
+        let prepared: Promise<void> | void;
+        try {
+          prepared = options.beforeAction?.(action);
+        } catch (error: unknown) {
           const err = error instanceof Error ? error : new Error(String(error));
           status.textContent = `${cmd} 失败：${err.message}`;
           options.onError?.(err);
-        });
+          return;
+        }
+        if (prepared && typeof prepared.then === 'function') {
+          status.textContent = '同步模型中…';
+          void prepared.then(execute, (error: unknown) => {
+            const err = error instanceof Error ? error : new Error(String(error));
+            status.textContent = `${cmd} 失败：${err.message}`;
+            options.onError?.(err);
+          });
+          return;
+        }
+      }
+      execute();
     });
     bar.appendChild(button);
   }

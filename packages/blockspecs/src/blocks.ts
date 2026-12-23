@@ -21,8 +21,8 @@ const TS_PROPERTY: JsonSchema = {
   title: '采样周期',
   description: '显式正周期 T_i 或 "default"（由输入周期 gcd 推断，无离散输入回退 T_min）',
   oneOf: [
-    { type: 'number', exclusiveMinimum: 0 },
-    { enum: ['default'] },
+    { title: '指定周期', type: 'number', exclusiveMinimum: 0 },
+    { title: '使用 default', enum: ['default'] },
   ],
   default: 'default',
 };

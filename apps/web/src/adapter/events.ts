@@ -32,9 +32,15 @@ export interface ConnectionEvent {
 }
 
 export type AdapterEvent =
-  | { type: 'move-node'; nodes: readonly NodeGeometryPatch[] }
+  | {
+      type: 'move-node';
+      nodes: readonly NodeGeometryPatch[];
+      /** 同一次拖拽的合并 token：连续 move-node 在 store 历史中折叠为一步撤销 */
+      coalesce?: string;
+    }
   | { type: 'move-edge'; id: string; points: Array<[number, number]> }
   | { type: 'connect'; connection: ConnectionEvent }
+  | { type: 'reconnect'; id: string; connection: ConnectionEvent }
   | { type: 'disconnect'; ids: readonly string[] }
   | { type: 'add-block'; id: string; blockType: string; params?: Record<string, unknown>; x?: number; y?: number }
   | { type: 'remove-node'; ids: readonly string[] }
@@ -132,7 +138,11 @@ function moveNodesCommand(
       ...(node.h !== undefined ? { h: quantizeToGrid(node.h, grid) } : {}),
     }))
     .filter((node) => Object.keys(node).length > 1);
-  return nodes.length ? [command('move-node', 'view', { nodes })] : [];
+  const coalesce =
+    typeof event.coalesce === 'string' && event.coalesce.length > 0 ? event.coalesce : undefined;
+  return nodes.length
+    ? [command('move-node', 'view', { nodes, ...(coalesce !== undefined ? { coalesce } : {}) })]
+    : [];
 }
 
 /** 单个交互事件折成 0..n 条 Command；target 严格区分 semantic / view / both */
@@ -150,6 +160,24 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
       const connection = event.connection;
       if (context && !isValidConnection(connection, context)) return [];
       const id = connection.id ?? (context ? nextLineId(context.document) : 'line-1');
+      return [
+        command('connect', 'both', {
+          id,
+          line: {
+            id,
+            from: { block: connection.source, port: connection.sourceHandle },
+            to: { block: connection.target, port: connection.targetHandle },
+          },
+          edge: { id },
+        }),
+      ];
+    }
+    case 'reconnect': {
+      // 改接：沿用原连线 id 复用 connect（upsert），非法改接不产生任何 Command
+      const id = event.id;
+      if (typeof id !== 'string' || id.length === 0) return [];
+      const connection = event.connection;
+      if (!context || !isValidConnection(connection, context)) return [];
       return [
         command('connect', 'both', {
           id,

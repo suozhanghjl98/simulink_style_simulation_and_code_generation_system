@@ -1,5 +1,5 @@
 /**
- * T20 检查器组合入口：Schema 驱动参数面板 + 受限函数体编辑器 + 诊断列表。
+ * T20 检查器组合入口：身份/显示名称 + Schema 驱动参数面板 + 受限函数体编辑器 + 诊断列表。
  *
  * 依赖关系全部由注入提供：EditorAdapter（定位 mock）、CommandSink（store mock）、
  * DiagnosticSource（后端权威诊断 mock）；不 import 同批其它卡的任何实现。
@@ -8,7 +8,7 @@ import type { Diagnostic } from '@ode/contracts';
 import { createBodyEditor, type BodyEditor } from './bodyEditor';
 import { createDiagnosticsPanel, type DiagnosticsPanel } from './diagnosticsPanel';
 import { focusDiagnostic, type DiagnosticLocation } from './diagnosticLocator';
-import { createParamPanel, type ParamPanel } from './paramPanel';
+import { createParamPanel, sameParams, type ParamPanel } from './paramPanel';
 import type { InspectorOptions } from './types';
 
 export * from './appearance';
@@ -23,6 +23,10 @@ export interface Inspector {
   readonly paramPanel: ParamPanel;
   readonly diagnosticsPanel: DiagnosticsPanel;
   readonly bodyEditor?: BodyEditor;
+  /** 外部 store 回写参数（含 body）时同步表单与函数体编辑器；同值 no-op，不重建/不失焦 */
+  setParams(params: Record<string, unknown>): void;
+  /** 外部回写显示名称到标签输入框；同值 no-op */
+  setLabel(label: string): void;
   /** 后端权威编译诊断回显入口 */
   showDiagnostics(diagnostics: readonly Diagnostic[]): void;
   /** 诊断列表点击后的统一定位（含 offset 字符区间高亮） */
@@ -37,6 +41,33 @@ export function createInspector(options: InspectorOptions): Inspector {
   const element = doc.createElement('div');
   element.setAttribute('data-testid', 'inspector');
   element.setAttribute('data-block-id', options.blockId);
+
+  // 只读身份信息：块 ID 与类型（来自注入的 spec，不做语义改写）
+  const identity = doc.createElement('div');
+  identity.setAttribute('data-testid', 'block-identity');
+  identity.textContent = `块 ID：${options.blockId} · 类型：${options.spec.id}`;
+  element.appendChild(identity);
+
+  // 显示名称：仅在外部提供 onLabelChange 时显示，输入事件只回调，不自行写语义
+  let labelInput: HTMLInputElement | undefined;
+  if (options.onLabelChange) {
+    const onLabelChange = options.onLabelChange;
+    const labelField = doc.createElement('label');
+    labelField.setAttribute('data-testid', 'block-label');
+    labelField.textContent = '显示名称';
+    const input = doc.createElement('input');
+    input.type = 'text';
+    input.setAttribute('data-testid', 'block-label-input');
+    input.setAttribute('name', 'label');
+    input.placeholder = options.blockId;
+    input.value = options.label ?? '';
+    input.addEventListener('input', () => {
+      onLabelChange(input.value);
+    });
+    labelField.appendChild(input);
+    element.appendChild(labelField);
+    labelInput = input;
+  }
 
   const paramPanel = createParamPanel({
     spec: options.spec,
@@ -75,11 +106,31 @@ export function createInspector(options: InspectorOptions): Inspector {
   });
   element.appendChild(diagnosticsPanel.element);
 
+  // 上次同步成功的参数快照（用于 bodyEditor 同值 no-op）
+  let lastParams: Record<string, unknown> = { ...options.params };
+
   return {
     element,
     paramPanel,
     diagnosticsPanel,
     ...(bodyEditor ? { bodyEditor } : {}),
+    setParams(params) {
+      if (sameParams(lastParams, params)) {
+        // 自身 onChange 引起的 store 同值回写：不重渲染、不触碰焦点
+        return;
+      }
+      lastParams = { ...params };
+      paramPanel.setParams(params);
+      if (bodyEditor) {
+        const body = typeof params.body === 'string' ? params.body : '';
+        if (bodyEditor.getBody() !== body) bodyEditor.setBody(body);
+      }
+    },
+    setLabel(label) {
+      if (!labelInput) return;
+      if (labelInput.value === label) return;
+      labelInput.value = label;
+    },
     showDiagnostics(diagnostics) {
       diagnosticsPanel.setDiagnostics(diagnostics);
     },

@@ -37,12 +37,13 @@ function expectGridAligned(rect: Rect): void {
 }
 
 describe('模块矩形：四角恰好落在网格点', () => {
-  it('defaultGridLayout / normalizedRect / gridAlignedRect 与 demo-model 的 6 个 view 节点全部对齐', () => {
+  it('defaultGridLayout / normalizedRect / gridAlignedRect 与 demo-model 的全部 view 节点对齐', () => {
     const viewNodes = demo.view?.nodes ?? [];
-    expect(viewNodes).toHaveLength(6);
+    const blockCount = demo.semantic.blocks.length;
+    expect(viewNodes).toHaveLength(blockCount);
 
     const defaults = defaultGridLayout(demo.semantic);
-    expect(defaults.size).toBe(demo.semantic.blocks.length);
+    expect(defaults.size).toBe(blockCount);
     for (const rect of defaults.values()) expectGridAligned(rect);
 
     for (const node of viewNodes) {
@@ -57,7 +58,7 @@ describe('模块矩形：四角恰好落在网格点', () => {
 
     // selector 派生的画布几何是最终渲染输入，也必须四角对齐
     const canvas = buildCanvasModel(demo.semantic, demo.view, blockRegistry);
-    expect(canvas.nodes).toHaveLength(6);
+    expect(canvas.nodes).toHaveLength(blockCount);
     for (const node of canvas.nodes) {
       expectGridAligned({ x: node.x, y: node.y, w: node.w ?? 0, h: node.h ?? 0 });
     }
@@ -118,7 +119,7 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
   it('toFlowNodes 的 position/width/height/measured 保持量化，data.ports 来自注册表', () => {
     const canvas = buildCanvasModel(demo.semantic, demo.view, blockRegistry);
     const nodes = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
-    expect(nodes).toHaveLength(6);
+    expect(nodes).toHaveLength(demo.semantic.blocks.length);
     for (const node of nodes) {
       const w = node.width ?? 0;
       const h = node.height ?? 0;
@@ -139,13 +140,25 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
     expect(new Set(edges.map((edge) => edge.sourceHandle))).toEqual(
       new Set(demo.semantic.lines.map((line) => line.from.port)),
     );
-    // 语义线显式 signal 名（如探针绑定的 feedback）透传到画布边，供路由按信号分组
-    expect(canvas.edges.find((edge) => edge.id === 'L6')?.signal).toBe('feedback');
-    expect(canvas.edges.find((edge) => edge.id === 'L0')?.signal).toBeUndefined();
+    // 语义线显式 signal 名（单摆反馈信号 theta）透传到画布边，供路由按信号分组与探针绑定
+    const probeLine = demo.semantic.lines.find((line) => line.signal === 'theta')!;
+    expect(probeLine.signal).toBe('theta');
+    expect(canvas.edges.find((edge) => edge.id === probeLine.id)?.signal).toBe('theta');
+    expect(canvas.edges.find((edge) => edge.id === 'L1')?.signal).toBeUndefined();
     // 自定义边首尾使用与路由同源的精确端口锚点：所有端点/折点落在 20px 网格上
-    const l6 = edges.find((edge) => edge.id === 'L6')!;
-    expect(l6.data!.sourcePoint).toEqual([1300, 240]);
-    expect(l6.data!.targetPoint).toEqual([700, 240]);
+    const probeEdge = edges.find((edge) => edge.id === probeLine.id)!;
+    const sourceNode = canvas.nodes.find((node) => node.id === probeLine.from.block)!;
+    const targetNode = canvas.nodes.find((node) => node.id === probeLine.to.block)!;
+    expect(probeEdge.data!.sourcePoint).toEqual([
+      sourceNode.x + (sourceNode.w ?? 0),
+      sourceNode.y +
+        portAnchors(
+          sourceNode.ports,
+          sourceNode.w ?? DEFAULT_NODE_WIDTH,
+          sourceNode.h ?? DEFAULT_NODE_HEIGHT,
+        )[probeLine.from.port]!.y,
+    ]);
+    expect(probeEdge.data!.targetPoint![0]).toBe(targetNode.x);
     for (const edge of edges) {
       const data = edge.data!;
       for (const point of [data.sourcePoint!, data.targetPoint!, ...data.points]) {
@@ -173,6 +186,21 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toMatch(/\.ode-port-label-in\s*\{\s*left:\s*6px/);
     expect(css).toMatch(/\.ode-port-label-out\s*\{\s*right:\s*6px/);
     expect(css).not.toMatch(/\.react-flow__handle\s*\{[^}]*border-radius:\s*50%/);
+  });
+
+  it('CSS/组件：模块名称在底部、衬线体、小一号字号；选中模块提供缩放控制', () => {
+    expect(css).toMatch(/\.ode-block-type\s*\{[^}]*position:\s*absolute/);
+    expect(css).toMatch(/\.ode-block-type\s*\{[^}]*top:\s*50%/);
+    expect(source).toContain("className: 'ode-block-type'");
+    expect(source).toMatch(/createElement\('span', \{ className: 'ode-block-type' \}, flow\.blockType\)/);
+    expect(css).toMatch(/\.ode-block-label\s*\{[^}]*position:\s*absolute/);
+    expect(css).toMatch(/\.ode-block-label\s*\{[^}]*bottom:\s*2px/);
+    expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-family:[^;}]*serif/);
+    expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-size:\s*11px/);
+    expect(source).toMatch(/NodeResizer/);
+    expect(source).toMatch(/isVisible:\s*selected === true/);
+    expect(source).toMatch(/minWidth:\s*RESIZE_MIN_WIDTH/);
+    expect(source).toMatch(/minHeight:\s*RESIZE_MIN_HEIGHT/);
   });
 
   it('组件：端口类名/data-port-name/文字全由 flow.ports 派生，锚点 inline top/left 不变', () => {

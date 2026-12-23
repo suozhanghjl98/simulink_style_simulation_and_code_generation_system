@@ -188,15 +188,22 @@ export class WsSession {
       }
       config.stop = cmd.stop;
     }
-    let job = this.compileJobs
-      .list()
-      .find((record) => record.request.modelId === this.modelId && record.status === 'succeeded');
+    const currentHash = this.store.currentSemanticHash(this.modelId);
+    const findSucceeded = () =>
+      this.compileJobs
+        .list()
+        .filter(
+          (record) =>
+            record.request.modelId === this.modelId &&
+            record.status === 'succeeded' &&
+            (currentHash === undefined || record.request.semanticHash === currentHash),
+        )
+        .at(-1);
+    let job = findSucceeded();
     if (!job) {
       const effect = await this.applyCompile();
       if (!effect.ok) return effect;
-      job = this.compileJobs
-        .list()
-        .find((record) => record.request.modelId === this.modelId && record.status === 'succeeded');
+      job = findSucceeded();
     }
     if (!job) return { ok: false, diagnostic: makeDiagnostic('E_SCHEMA', 'compile job missing', '/compile') };
     try {

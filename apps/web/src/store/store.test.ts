@@ -272,6 +272,20 @@ describe('选中态 / 运行态 / 波形独立 store', () => {
     expect(store.getView()).toEqual(before.view);
   });
 
+  it('select 命令同时保留节点与连线选中集合，不写 ModelDocument', () => {
+    const selection = createSelectionStore();
+    const store = createAppStore(mockDocument(), { selectionStore: selection });
+    const before = structuredClone(store.getDocument());
+    store.dispatch({ kind: 'select', target: 'view', payload: { ids: [], edgeIds: ['e1', 'e2'] } });
+    expect(selection.getState().selectedIds).toEqual([]);
+    expect(selection.getState().selectedEdgeIds).toEqual(['e1', 'e2']);
+    store.dispatch({ kind: 'select', target: 'view', payload: { ids: ['b1'], edgeIds: [] } });
+    expect(selection.getState().selectedIds).toEqual(['b1']);
+    expect(selection.getState().selectedEdgeIds).toEqual([]);
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getHistory().undo).toHaveLength(0);
+  });
+
   it('运行态与波形数据只存在独立 store', () => {
     const runtime = createRuntimeStore();
     const waveform = createWaveformStore();
@@ -380,5 +394,298 @@ describe('随机几何扰动属性测试：语义哈希稳定', () => {
     expect(calls).toBe(baseline);
     store.dispatch({ kind: 'set-param', target: 'semantic', payload: { id: 'b1', key: 'x0', value: 3 } });
     expect(calls).toBe(baseline + 1);
+  });
+});
+
+describe('拖拽一次撤销：move-node coalesce 历史合并', () => {
+  const moveCmd = (
+    x: number,
+    y: number,
+    coalesce?: string,
+    ids: readonly string[] = ['b1'],
+  ): Command => ({
+    kind: 'move-node',
+    target: 'view',
+    payload: {
+      nodes: ids.map((id) => ({ id, x, y })),
+      ...(coalesce !== undefined ? { coalesce } : {}),
+    },
+  });
+
+  it('同 token 连续 move-node 合并为 1 条历史：undo 回原始、redo 回最新', () => {
+    const store = createAppStore(mockDocument());
+    const original = structuredClone(store.getDocument());
+    const hash0 = store.getSemanticHash();
+    const plan = mockPlan();
+    store.markCompiled(plan);
+
+    store.dispatch(moveCmd(20, 30, 'drag-1'));
+    store.dispatch(moveCmd(40, 50, 'drag-1'));
+    store.dispatch(moveCmd(60, 70, 'drag-1'));
+
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getHistory().undo[0].cmd).toMatchObject({ kind: 'move-node', target: 'view' });
+    expect(store.getHistory().undo[0].cmd.payload).toMatchObject({ coalesce: 'drag-1' });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toMatchObject({ x: 60, y: 70 });
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.needsCompile()).toBe(false);
+    expect(store.getComputePlan()).toBe(plan);
+
+    store.undo();
+    expect(store.getHistory().undo).toHaveLength(0);
+    expect(store.getHistory().redo).toHaveLength(1);
+    expect(store.getDocument()).toEqual(original);
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.needsCompile()).toBe(false);
+    expect(store.getComputePlan()).toBe(plan);
+
+    store.redo();
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getHistory().redo).toHaveLength(0);
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toMatchObject({ x: 60, y: 70 });
+    expect(store.getSemanticHash()).toBe(hash0);
+  });
+
+  it('多节点同拖：patches 顺序回滚/重放每个节点', () => {
+    const store = createAppStore(mockDocument());
+    const original = structuredClone(store.getDocument());
+    store.dispatch(moveCmd(20, 30, 'drag-2', ['b1', 'b2']));
+    store.dispatch(moveCmd(50, 60, 'drag-2', ['b1', 'b2']));
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getView()!.nodes).toMatchObject([
+      { id: 'b1', x: 50, y: 60 },
+      { id: 'b2', x: 50, y: 60 },
+    ]);
+    store.undo();
+    expect(store.getDocument()).toEqual(original);
+    store.redo();
+    expect(store.getView()!.nodes).toMatchObject([
+      { id: 'b1', x: 50, y: 60 },
+      { id: 'b2', x: 50, y: 60 },
+    ]);
+  });
+
+  it('不同 token / 中间插入其它命令 / 节点集合不同 / 无 coalesce 均不合并', () => {
+    // 不同 token
+    const tokenA = createAppStore(mockDocument());
+    tokenA.dispatch(moveCmd(1, 1, 'drag-1'));
+    tokenA.dispatch(moveCmd(2, 2, 'drag-2'));
+    expect(tokenA.getHistory().undo).toHaveLength(2);
+
+    // 中间插入其它命令
+    const interleaved = createAppStore(mockDocument());
+    interleaved.dispatch(moveCmd(1, 1, 'drag-1'));
+    interleaved.dispatch({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { id: 'b1', key: 'x0', value: 5 },
+    });
+    interleaved.dispatch(moveCmd(2, 2, 'drag-1'));
+    expect(interleaved.getHistory().undo).toHaveLength(3);
+    expect(interleaved.getHistory().undo[2].cmd.kind).toBe('move-node');
+
+    // 节点 id 集合不同
+    const ids = createAppStore(mockDocument());
+    ids.dispatch(moveCmd(1, 1, 'drag-1', ['b1']));
+    ids.dispatch(moveCmd(2, 2, 'drag-1', ['b1', 'b2']));
+    expect(ids.getHistory().undo).toHaveLength(2);
+
+    // 无 coalesce：每条 move-node 仍各占一条历史
+    const plain = createAppStore(mockDocument());
+    plain.dispatch(moveCmd(1, 1));
+    plain.dispatch(moveCmd(2, 2));
+    expect(plain.getHistory().undo).toHaveLength(2);
+    plain.undo();
+    expect(plain.getView()!.nodes!.find((n) => n.id === 'b1')).toMatchObject({ x: 1, y: 1 });
+  });
+});
+
+describe('视图命令：set-label 与 connect upsert', () => {
+  it('set-label 改标签/清空回退：只写 view，语义哈希不变，undo/redo 恢复', () => {
+    const store = createAppStore(mockDocument());
+    const hash0 = store.getSemanticHash();
+    const semantic0 = store.getSemantic();
+    const before = structuredClone(store.getDocument());
+    const plan = mockPlan();
+    store.markCompiled(plan);
+
+    store.dispatch({ kind: 'set-label', target: 'view', payload: { id: 'b1', label: '增益块' } });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toEqual({
+      id: 'b1',
+      x: 10,
+      y: 20,
+      label: '增益块',
+    });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b2')).toEqual({ id: 'b2', x: 100, y: 200 });
+    expect(store.getSemantic()).toBe(semantic0);
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.needsCompile()).toBe(false);
+    expect(store.getComputePlan()).toBe(plan);
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getHistory().undo[0].patches.every((p) => p.path[0] === 'view')).toBe(true);
+
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')!.label).toBe('增益块');
+
+    // 空白 / 空字符串 → 删除 label（selector 回退 block.id）
+    store.dispatch({ kind: 'set-label', target: 'view', payload: { id: 'b1', label: '   ' } });
+    const cleared = store.getView()!.nodes!.find((n) => n.id === 'b1')!;
+    expect('label' in cleared).toBe(false);
+    expect(cleared).toEqual({ id: 'b1', x: 10, y: 20 });
+    store.undo();
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')!.label).toBe('增益块');
+    store.dispatch({ kind: 'set-label', target: 'view', payload: { id: 'b1', label: '' } });
+    expect('label' in store.getView()!.nodes!.find((n) => n.id === 'b1')!).toBe(false);
+
+    // 找不到节点 / 对无 label 节点置空白：无 patch，不新增历史
+    const historyLength = store.getHistory().undo.length;
+    store.dispatch({ kind: 'set-label', target: 'view', payload: { id: 'ghost', label: 'x' } });
+    store.dispatch({ kind: 'set-label', target: 'view', payload: { id: 'b1', label: '  ' } });
+    expect(store.getHistory().undo).toHaveLength(historyLength);
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toEqual({ id: 'b1', x: 10, y: 20 });
+
+    // target=both 合法但仍不触碰语义与坐标
+    store.dispatch({ kind: 'set-label', target: 'both', payload: { id: 'b2', label: '计算' } });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b2')).toEqual({
+      id: 'b2',
+      x: 100,
+      y: 200,
+      label: '计算',
+    });
+    expect(store.getSemantic()).toBe(semantic0);
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.needsCompile()).toBe(false);
+  });
+
+  it('set-label 的 target 只能为 view/both：semantic 被拒绝且不提交', () => {
+    const store = createAppStore(mockDocument());
+    const before = structuredClone(store.getDocument());
+    const hash0 = store.getSemanticHash();
+    expect(() =>
+      store.dispatch({ kind: 'set-label', target: 'semantic', payload: { id: 'b1', label: 'x' } }),
+    ).toThrow(/illegally writes/);
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.getHistory().undo).toHaveLength(0);
+  });
+
+  it('connect upsert：改接更新 from/to、保留 line 其它字段、清空视图折点，undo/redo 完整', () => {
+    const doc = mockDocument();
+    doc.semantic.lines[0] = {
+      ...doc.semantic.lines[0],
+      signal: 'fb',
+      type: 'real',
+    };
+    doc.view!.edges = [
+      { id: 'l1', points: [[1, 2], [3, 4]] },
+      { id: 'l-keep', points: [[9, 9]] },
+    ];
+    const store = createAppStore(doc);
+    const before = structuredClone(store.getDocument());
+    const hash0 = store.getSemanticHash();
+
+    store.dispatch({
+      kind: 'connect',
+      target: 'both',
+      payload: {
+        id: 'l1',
+        line: { id: 'l1', from: { block: 'b2', port: 'y' }, to: { block: 'b1', port: 'u' } },
+        edge: { id: 'l1' },
+      },
+    });
+
+    expect(store.getSemantic().lines).toHaveLength(1);
+    expect(store.getSemantic().lines[0]).toEqual({
+      id: 'l1',
+      from: { block: 'b2', port: 'y' },
+      to: { block: 'b1', port: 'u' },
+      signal: 'fb',
+      type: 'real',
+    });
+    // 保持顺序、清空旧手工折点，其它边不受影响
+    expect(store.getView()!.edges).toEqual([{ id: 'l1' }, { id: 'l-keep', points: [[9, 9]] }]);
+    expect('points' in store.getView()!.edges![0]).toBe(false);
+    expect(store.getSemanticHash()).not.toBe(hash0);
+    expect(store.getSemanticHash()).toBe(semanticHash(store.getSemantic()));
+
+    const after = structuredClone(store.getDocument());
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getSemanticHash()).toBe(hash0);
+    store.redo();
+    expect(store.getDocument()).toEqual(after);
+    expect(store.getView()!.edges![0]).toEqual({ id: 'l1' });
+  });
+
+  it('connect upsert：新 id 仍追加；同 id 重复连线不产生第二条语义线', () => {
+    const store = createAppStore(mockDocument());
+    const connect = (id: string): Command => ({
+      kind: 'connect',
+      target: 'both',
+      payload: {
+        id,
+        line: { id, from: { block: 'b2', port: 'y' }, to: { block: 'b2', port: 'u' } },
+        edge: { id },
+      },
+    });
+    store.dispatch(connect('l2'));
+    expect(store.getSemantic().lines.map((l) => l.id)).toEqual(['l1', 'l2']);
+    expect(store.getView()!.edges!.map((e) => e.id)).toEqual(['l1', 'l2']);
+    // 再次 upsert 同 id：条数不变，仅更新端点
+    store.dispatch(connect('l2'));
+    expect(store.getSemantic().lines.map((l) => l.id)).toEqual(['l1', 'l2']);
+    expect(store.getView()!.edges!.map((e) => e.id)).toEqual(['l1', 'l2']);
+    expect(store.getHistory().undo).toHaveLength(2);
+  });
+});
+
+describe('add-block 视图字段复制', () => {
+  it('node 的 w/h/label/style/icon/collapsed 全部写入 view，undo 整条回滚', () => {
+    const store = createAppStore(mockDocument());
+    const before = structuredClone(store.getDocument());
+    const cmd: Command = {
+      kind: 'add-block',
+      target: 'both',
+      payload: {
+        id: 'b9',
+        block: { id: 'b9', type: 'Compute', params: { body: 'y = u', inputs: ['u'], outputs: ['y'] } },
+        node: {
+          x: 300,
+          y: 400,
+          w: 180,
+          h: 100,
+          label: '副本',
+          style: 'accent',
+          icon: '★',
+          collapsed: true,
+        },
+      },
+    };
+    store.dispatch(cmd);
+    const node = store.getView()!.nodes!.find((item) => item.id === 'b9');
+    expect(node).toEqual({
+      id: 'b9',
+      x: 300,
+      y: 400,
+      w: 180,
+      h: 100,
+      label: '副本',
+      style: 'accent',
+      icon: '★',
+      collapsed: true,
+    });
+    expect(store.getSemantic().blocks.find((item) => item.id === 'b9')?.params).toEqual({
+      body: 'y = u',
+      inputs: ['u'],
+      outputs: ['y'],
+    });
+    expect(store.getHistory().undo).toHaveLength(1);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getView()!.nodes!.find((item) => item.id === 'b9')?.collapsed).toBe(true);
+    expect(store.getView()!.nodes!.find((item) => item.id === 'b9')?.icon).toBe('★');
   });
 });

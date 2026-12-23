@@ -29,11 +29,14 @@ import {
   type AdapterEvent,
 } from './index';
 import {
+  createFlowBridge,
   flowEventFromConnection,
   flowEventsFromEdgeChanges,
   flowEventsFromNodeChanges,
+  isValidFlowConnection,
   toFlowEdges,
   toFlowNodes,
+  type FlowBridge,
   type FlowEdge,
   type FlowNode,
 } from './xyflow';
@@ -145,9 +148,19 @@ function applyCommand(document: ModelDocument, cmd: Command): ModelDocument {
       break;
     }
     case 'connect': {
+      // 与 store 的 connect upsert 语义对齐：同 id 更新端点、保留其它字段；视图边清空折点
       const line = p.line as { id: string; from: { block: string; port: string }; to: { block: string; port: string } };
-      doc.semantic.lines.push({ id: line.id, from: { ...line.from }, to: { ...line.to } });
-      edges.push({ id: line.id });
+      const existingLine = doc.semantic.lines.find((item) => item.id === line.id);
+      if (existingLine) {
+        existingLine.from = { ...line.from };
+        existingLine.to = { ...line.to };
+      } else {
+        doc.semantic.lines.push({ id: line.id, from: { ...line.from }, to: { ...line.to } });
+      }
+      const edgeId = (p.edge as { id?: string } | undefined)?.id ?? line.id;
+      const edgeIndex = edges.findIndex((edge) => edge.id === edgeId);
+      if (edgeIndex >= 0) edges[edgeIndex] = { id: edgeId };
+      else edges.push({ id: edgeId });
       break;
     }
     case 'disconnect': {
@@ -458,6 +471,256 @@ describe('T17 闭环：事件 → Command → selector → 画布', () => {
     expect(adapter.getCanvas().nodes.every((n) => n.x % GRID_SIZE === 0)).toBe(true);
     adapter.render(store.getDocument());
     expect(adapter.getCanvas().nodes).toHaveLength(3);
+    adapter.destroy();
+  });
+});
+
+describe('T17 改接 / coalesce 透传 / 聚焦标记 / 桥接', () => {
+  it('foldEvent reconnect：合法折成单条 connect（复用 id），非法返回 []', () => {
+    const context = { document: makeDocument(), registry };
+    const valid: AdapterEvent = {
+      type: 'reconnect',
+      id: 'l1',
+      connection: { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'u' },
+    };
+    const commands = foldEvent(valid, { context });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({ kind: 'connect', target: 'both' });
+    expect(commands[0].payload).toEqual({
+      id: 'l1',
+      line: {
+        id: 'l1',
+        from: { block: 'b2', port: 'y' },
+        to: { block: 'b3', port: 'u' },
+      },
+      edge: { id: 'l1' },
+    });
+    // id 为空 / 端口不存在 / 方向颠倒 / 无上下文校验 → 均不产生 Command
+    const badConnections = [
+      { type: 'reconnect', id: '', connection: valid.connection },
+      { type: 'reconnect', id: 'l1', connection: { source: 'b2', sourceHandle: 'invented', target: 'b3', targetHandle: 'u' } },
+      { type: 'reconnect', id: 'l1', connection: { source: 'b2', sourceHandle: 'u', target: 'b3', targetHandle: 'u' } },
+      { type: 'reconnect', id: 'l1', connection: { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'y' } },
+      { type: 'reconnect', id: 'l1', connection: { source: 'b2', sourceHandle: 'y', target: 'ghost', targetHandle: 'u' } },
+    ] as AdapterEvent[];
+    for (const event of badConnections) expect(foldEvent(event, { context })).toEqual([]);
+    expect(foldEvent(valid)).toEqual([]);
+  });
+
+  it('改接闭环：store 只更新既有线、清空视图折点，非法改接不写模型', () => {
+    const store = createMockStore(makeDocument());
+    const adapter = createEditorAdapter();
+    const seen: Command[] = [];
+    adapter.subscribe((cmd) => seen.push(cmd));
+    adapter.mount({}, store, registry);
+    const beforeLines = store.getDocument().semantic.lines.length;
+    const commands = adapter.handleEvent({
+      type: 'reconnect',
+      id: 'l1',
+      connection: { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'u' },
+    });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({ kind: 'connect', target: 'both' });
+    expect(store.getDocument().semantic.lines).toHaveLength(beforeLines);
+    expect(store.getDocument().semantic.lines[0]).toMatchObject({
+      id: 'l1',
+      from: { block: 'b2', port: 'y' },
+      to: { block: 'b3', port: 'u' },
+    });
+    expect(adapter.getCanvas().edges).toHaveLength(1);
+    expect(adapter.getCanvas().edges[0]).toMatchObject({
+      id: 'l1',
+      source: 'b2',
+      sourceHandle: 'y',
+      target: 'b3',
+      targetHandle: 'u',
+    });
+
+    const seenBefore = seen.length;
+    const documentBefore = structuredClone(store.getDocument());
+    const invalid = adapter.handleEvent({
+      type: 'reconnect',
+      id: 'l1',
+      connection: { source: 'b2', sourceHandle: 'u', target: 'b3', targetHandle: 'u' },
+    });
+    expect(invalid).toEqual([]);
+    expect(seen).toHaveLength(seenBefore);
+    expect(store.getDocument()).toEqual(documentBefore);
+    adapter.destroy();
+  });
+
+  it('move-node coalesce 仅当存在时透传到 payload；flow change 可携带拖拽 token', () => {
+    const context = { document: makeDocument(), registry };
+    const withToken = foldEvent(
+      { type: 'move-node', nodes: [{ id: 'b1', x: 41, y: 58 }], coalesce: 'drag-3' },
+      { context },
+    );
+    expect(withToken[0].payload).toEqual({
+      nodes: [{ id: 'b1', x: 40, y: 60 }],
+      coalesce: 'drag-3',
+    });
+    const withoutToken = foldEvent(
+      { type: 'move-node', nodes: [{ id: 'b1', x: 41, y: 58 }] },
+      { context },
+    );
+    expect(withoutToken[0].payload).toEqual({ nodes: [{ id: 'b1', x: 40, y: 60 }] });
+    expect('coalesce' in withoutToken[0].payload).toBe(false);
+    const blankToken = foldEvent(
+      { type: 'move-node', nodes: [{ id: 'b1', x: 41, y: 58 }], coalesce: '' },
+      { context },
+    );
+    expect('coalesce' in blankToken[0].payload).toBe(false);
+
+    const changes = new NodeChangeset<FlowNode>([
+      { id: 'b1', type: 'position', position: { x: 233, y: 187 }, dragging: true },
+    ]);
+    const withCoalesce = flowEventsFromNodeChanges(changes, 'drag-7');
+    expect(withCoalesce).toHaveLength(1);
+    expect(withCoalesce[0]).toMatchObject({ type: 'move-node', coalesce: 'drag-7' });
+    expect(flowEventsFromNodeChanges(changes)[0]).not.toHaveProperty('coalesce');
+  });
+
+  it('模块缩放：dimensions change 折成 move-node 的 w/h（网格量化、只写 view、语义哈希不变）', () => {
+    const store = createMockStore(makeDocument());
+    const adapter = createEditorAdapter();
+    adapter.mount({}, store, registry);
+    const hashBefore = store.getSemanticHash();
+    const changes = new NodeChangeset<FlowNode>([
+      {
+        id: 'b1',
+        type: 'dimensions',
+        resizing: true,
+        dimensions: { width: 261, height: 141 },
+      },
+    ]);
+    const events = flowEventsFromNodeChanges(changes, 'resize-1');
+    expect(events).toEqual([
+      {
+        type: 'move-node',
+        nodes: [{ id: 'b1', w: 261, h: 141 }],
+        coalesce: 'resize-1',
+      },
+    ]);
+    for (const event of events) adapter.handleEvent(event);
+    expect(nodeById(adapter.getCanvas(), 'b1')).toMatchObject({ w: 260, h: 140 });
+    expect(store.getDocument().view?.nodes?.find((node) => node.id === 'b1')).toMatchObject({
+      w: 260,
+      h: 140,
+    });
+    expect(store.getSemanticHash()).toBe(hashBefore);
+    // 缩放后的端口锚点随新尺寸更新
+    expect(adapter.locate('b1')!.w).toBe(260);
+    adapter.destroy();
+  });
+
+  it('toFlowNodes 第三参输出 focused/focusedPort，缺省不输出', () => {
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    const plain = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    expect(plain.every((node) => node.data.focused === undefined)).toBe(true);
+    expect(plain.every((node) => node.data.focusedPort === undefined)).toBe(true);
+
+    const focused = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] }, { id: 'b2', port: 'y' });
+    const b2 = focused.find((node) => node.id === 'b2')!;
+    expect(b2.data.focused).toBe(true);
+    expect(b2.data.focusedPort).toBe('y');
+    expect(focused.find((node) => node.id === 'b1')!.data.focused).toBeUndefined();
+
+    const nodeOnly = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] }, { id: 'b1' });
+    expect(nodeOnly.find((node) => node.id === 'b1')!.data.focused).toBe(true);
+    expect(nodeOnly.find((node) => node.id === 'b1')!.data.focusedPort).toBeUndefined();
+  });
+
+  it('连接合法性：仅 out → in 且端口存在时为真，无端口数据返回 false', () => {
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    expect(
+      isValidFlowConnection(canvas, { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'u' }),
+    ).toBe(true);
+    expect(
+      isValidFlowConnection(canvas, { source: 'b2', sourceHandle: 'u', target: 'b3', targetHandle: 'u' }),
+    ).toBe(false);
+    expect(
+      isValidFlowConnection(canvas, { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'y' }),
+    ).toBe(false);
+    expect(
+      isValidFlowConnection(canvas, { source: 'b1', sourceHandle: null, target: 'b3', targetHandle: 'u' }),
+    ).toBe(false);
+    expect(
+      isValidFlowConnection(canvas, { source: 'missing', sourceHandle: 'y', target: 'b3', targetHandle: 'u' }),
+    ).toBe(false);
+    // 无端口数据的画布：一律 false
+    const empty: typeof canvas = {
+      nodes: canvas.nodes.map((node) => ({ ...node, ports: [] })),
+      edges: [],
+    };
+    expect(
+      isValidFlowConnection(empty, { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'u' }),
+    ).toBe(false);
+  });
+
+  it('headless FlowBridge：toFlowPosition 安全返回 undefined，聚焦/更新/销毁静默', () => {
+    const events: AdapterEvent[] = [];
+    const notices: string[] = [];
+    const bridge = createFlowBridge(
+      (event) => events.push(event),
+      (message) => notices.push(message),
+    );
+    expect(bridge.isMounted()).toBe(false);
+    expect(bridge.toFlowPosition(120, 80)).toBeUndefined();
+    expect(() => bridge.focusNode('b2')).not.toThrow();
+    expect(() => bridge.mount({})).not.toThrow();
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    expect(() =>
+      bridge.update(canvas, { nodeIds: ['b2'], edgeIds: [] }, { id: 'b2', port: 'y' }),
+    ).not.toThrow();
+    expect(bridge.toFlowPosition(10, 10)).toBeUndefined();
+    expect(events).toEqual([]);
+    expect(notices).toEqual([]);
+    bridge.destroy();
+    expect(bridge.isMounted()).toBe(false);
+  });
+
+  it('focus 保持 locate/focusState/选中语义，并经桥接居中节点与传递聚焦标记', () => {
+    const updates: Array<{ focus: unknown }> = [];
+    const focusedNodes: string[] = [];
+    const bridge: FlowBridge = {
+      mount() {},
+      update(_canvas, _selection, focus) {
+        updates.push({ focus });
+      },
+      toFlowPosition(clientX, clientY) {
+        return { x: clientX + 1, y: clientY + 2 };
+      },
+      focusNode(id) {
+        focusedNodes.push(id);
+      },
+      destroy() {},
+      isMounted() {
+        return true;
+      },
+    };
+    const store = createMockStore(makeDocument());
+    const adapter = createEditorAdapter({ bridge });
+    adapter.mount({}, store, registry);
+    adapter.focus({ blockId: 'b2', port: 'y', offset: { start: 3, end: 7 } } as never);
+    expect(adapter.locate('b2')!.id).toBe('b2');
+    expect(adapter.getFocus()).toMatchObject({
+      id: 'b2',
+      port: 'y',
+      offset: { start: 3, end: 7 },
+      anchor: { x: adapter.locate('b2')!.w, y: 40 },
+    });
+    expect(adapter.getSelection().nodeIds).toEqual(['b2']);
+    expect(focusedNodes).toEqual(['b2']);
+    expect(updates.at(-1)!.focus).toEqual({ id: 'b2', port: 'y' });
+    expect(adapter.toFlowPosition(10, 20)).toEqual({ x: 11, y: 22 });
+    // 未知来源不改变焦点，也不触发居中
+    adapter.focus({ blockId: 'missing' } as never);
+    expect(adapter.getFocus().id).toBe('b2');
+    expect(focusedNodes).toEqual(['b2']);
+    // 提示通道可订阅/退订
+    const off = adapter.subscribeNotice(() => {});
+    expect(typeof off).toBe('function');
+    off();
     adapter.destroy();
   });
 });

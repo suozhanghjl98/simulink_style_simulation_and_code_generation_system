@@ -107,6 +107,24 @@ describe('createBodyEditor', () => {
     editor.dispose();
   });
 
+  it('setBody 同值不触碰选区，不同值保留裁剪后的光标位置', () => {
+    const editor = createBodyEditor({ blockId: 'c1', body: 'abcdef', dispatch: () => {} });
+    editor.textarea.focus();
+    editor.textarea.setSelectionRange(2, 4);
+    editor.setBody('abcdef');
+    expect(editor.textarea.selectionStart).toBe(2);
+    expect(editor.textarea.selectionEnd).toBe(4);
+    editor.setBody('ab');
+    expect(editor.getBody()).toBe('ab');
+    expect(editor.textarea.selectionStart).toBe(2);
+    expect(editor.textarea.selectionEnd).toBe(2);
+    editor.setBody('abcdef');
+    expect(editor.getBody()).toBe('abcdef');
+    expect(editor.textarea.selectionStart).toBe(2);
+    expect(editor.textarea.selectionEnd).toBe(2);
+    editor.dispose();
+  });
+
   it('offset 字符区间高亮：选区、mark 文本与越界裁剪', () => {
     const editor = createBodyEditor({ blockId: 'c1', body: 'y = add(u, 2);\nstate = 3;\n', dispatch: () => {} });
     editor.highlightRange({ start: 17, end: 23 });

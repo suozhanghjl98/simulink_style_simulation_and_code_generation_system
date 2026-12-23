@@ -27,13 +27,13 @@ export function isSelectionCommand(cmd: Command): boolean {
 
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
 export function assertKindTarget(cmd: Command): void {
-  const viewOnly = cmd.kind === 'move-node';
+  const viewOnly = cmd.kind === 'move-node' || cmd.kind === 'set-label';
   const semanticOnly =
     cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
-        'move-node requires target "view" or "both"',
+        `${cmd.kind} requires target "view" or "both"`,
     );
   }
   if (semanticOnly && !writesSemantic(cmd.target)) {
@@ -195,12 +195,17 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(asNumber(node.h) !== undefined ? { h: asNumber(node.h) } : {}),
             ...(asString(node.label) ? { label: asString(node.label) } : {}),
             ...(asString(node.style) ? { style: asString(node.style) } : {}),
+            ...(asString(node.icon) ? { icon: asString(node.icon) } : {}),
+            ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
           });
         }
         break;
       }
       case 'remove-block': {
         const id = stringField(payload, 'id', 'blockId') ?? '';
+        const lineIds = draft.semantic.lines
+          .filter((line) => line.from.block === id || line.to.block === id)
+          .map((line) => line.id);
         if (sem) {
           const index = findBlockIndex(draft, id);
           if (index >= 0) draft.semantic.blocks.splice(index, 1);
@@ -213,7 +218,16 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const v = ensureView(draft);
           const index = findViewNodeIndex(v, id);
           if (index >= 0) v.nodes!.splice(index, 1);
-          removeById(v.edges as unknown[] | undefined, id);
+          // 同步移除该模块的视图连线（view.edges 以语义 line.id 为 id）
+          const edges = v.edges as unknown[] | undefined;
+          if (edges) {
+            const removed = new Set<string>([id, ...lineIds]);
+            v.edges = v.edges!.filter((edge) => {
+              const record = asRecord(edge);
+              const edgeId = record ? stringField(record, 'id') : undefined;
+              return edgeId === undefined || !removed.has(edgeId);
+            });
+          }
         }
         break;
       }
@@ -254,20 +268,48 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         if (sem) {
           const from = recordField(line, 'from') ?? {};
           const to = recordField(line, 'to') ?? {};
-          draft.semantic.lines.push({
-            id,
-            from: { block: asString(from.block) ?? '', port: asString(from.port) ?? '' },
-            to: { block: asString(to.block) ?? '', port: asString(to.port) ?? '' },
-          });
+          const nextFrom = { block: asString(from.block) ?? '', port: asString(from.port) ?? '' };
+          const nextTo = { block: asString(to.block) ?? '', port: asString(to.port) ?? '' };
+          // 按 id 幂等 upsert：改接只更新端点，保留原 line 的 signal/type 等语义字段
+          const existing = draft.semantic.lines.find((item) => item.id === id);
+          if (existing) {
+            existing.from = nextFrom;
+            existing.to = nextTo;
+          } else {
+            draft.semantic.lines.push({ id, from: nextFrom, to: nextTo });
+          }
         }
         if (view) {
           const edge = recordField(payload, 'edge') ?? {};
-          ensureView(draft).edges!.push({
-            id: asString(edge.id) ?? id,
-            ...(Array.isArray(edge.points)
-              ? { points: edge.points as Array<[number, number]> }
-              : {}),
-          });
+          const edgeId = asString(edge.id) ?? id;
+          // 已有同 id 的视图边：替换为最小 `{ id }`（清空旧手工折点，保持数组顺序）
+          const edges = ensureView(draft).edges!;
+          const existingIndex = edges.findIndex((item) => item.id === edgeId);
+          if (existingIndex >= 0) {
+            edges[existingIndex] = { id: edgeId };
+          } else {
+            edges.push({
+              id: edgeId,
+              ...(Array.isArray(edge.points)
+                ? { points: edge.points as Array<[number, number]> }
+                : {}),
+            });
+          }
+        }
+        break;
+      }
+      case 'set-label': {
+        if (!view) break;
+        const id = stringField(payload, 'id', 'nodeId') ?? '';
+        const nodes = draft.view?.nodes;
+        if (!nodes) break;
+        const node = nodes.find((item) => item.id === id);
+        if (!node) break;
+        const label = asString(payload.label) ?? '';
+        if (label.trim().length > 0) {
+          node.label = label;
+        } else {
+          delete node.label;
         }
         break;
       }

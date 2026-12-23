@@ -19,6 +19,7 @@ import {
   BackgroundVariant,
   BaseEdge,
   Handle,
+  NodeResizer,
   Position,
   ReactFlow,
   type Connection,
@@ -26,13 +27,18 @@ import {
   type EdgeChangeset,
   type EdgeProps,
   type EdgeTypes,
+  type FinalConnectionState,
   type Node,
   type NodeChangeset,
   type NodeProps,
   type NodeTypes,
+  type OnConnect,
+  type OnConnectEnd,
   type OnEdgesChange,
   type OnNodesChange,
+  type OnReconnect,
   type OnSelectionChangeFunc,
+  type ReactFlowInstance,
   type ReactFlowProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
@@ -59,6 +65,10 @@ export interface FlowNodeData extends Record<string, unknown> {
   style?: string;
   icon?: string;
   collapsed?: boolean;
+  /** 诊断/定位聚焦：节点根节点输出 data-node-focused="true" */
+  focused?: boolean;
+  /** 聚焦端口名（与 port.name 匹配）：Handle/label 输出聚焦标记 */
+  focusedPort?: string;
 }
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -71,6 +81,10 @@ export interface FlowEdgeData extends Record<string, unknown> {
 export type FlowNode = Node<FlowNodeData, 'ode-block'>;
 export type FlowEdge = Edge<FlowEdgeData>;
 
+/** 模块缩放最小尺寸（均与 20px 网格对齐），保证端口名与底部名称仍可读 */
+const RESIZE_MIN_WIDTH = 100;
+const RESIZE_MIN_HEIGHT = 80;
+
 export interface CanvasSelection {
   nodeIds: readonly string[];
   edgeIds: readonly string[];
@@ -80,9 +94,11 @@ export interface CanvasSelection {
  * 端口名、方向、锚点与端口文字全部来自 `flow.ports`（BlockSpec.ports 的派生），
  * 绝不内置端口名清单。矩形严格由 `.ode-block` 的无圆角边框 + 量化尺寸保证。
  */
-function OdeBlockNode({ data }: NodeProps): ReactElement {
+function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
   const flow = data as unknown as FlowNodeData;
   const ports = flow.ports ?? [];
+  const focused = flow.focused === true;
+  const focusedPort = focused ? flow.focusedPort : undefined;
   // selector 给出的相对锚点为准，缺失时用同一纯函数从端口签名补齐
   const anchors: Record<string, Point> = {
     ...portAnchors(ports, flow.width, flow.height),
@@ -99,16 +115,25 @@ function OdeBlockNode({ data }: NodeProps): ReactElement {
         boxSizing: 'border-box',
       },
       'data-block-type': flow.blockType,
+      ...(focused ? { 'data-node-focused': 'true' } : {}),
     },
-    createElement(
-      'span',
-      { className: 'ode-block-label' },
-      flow.icon ? `${flow.icon} ` : '',
-      flow.label,
-    ),
+    // 选中模块后显示缩放控制点；拖拽产生的尺寸/位置变化经 onNodesChange 写回 view
+    createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
+      isVisible: selected === true,
+      minWidth: RESIZE_MIN_WIDTH,
+      minHeight: RESIZE_MIN_HEIGHT,
+      keepAspectRatio: false,
+      handleClassName: 'ode-resize-handle',
+      lineClassName: 'ode-resize-line',
+    }),
+    // 模块自身的固有标签（类型/功能）居中；用户设置的显示名称在最下方
+    createElement('span', { className: 'ode-block-type' }, flow.blockType),
+    createElement('span', { className: 'ode-block-label' }, flow.label),
     ...ports.flatMap((port) => {
       const isOut = port.direction === 'out';
       const anchor = anchors[port.name] ?? { x: 0, y: 0 };
+      // 聚焦端口按 port.name 匹配（端口清单只来自 BlockSpec.ports）
+      const portFocused = focusedPort !== undefined && focusedPort === port.name;
       return [
         // 内部紧邻端口的端口名文字
         createElement(
@@ -118,6 +143,7 @@ function OdeBlockNode({ data }: NodeProps): ReactElement {
             className: `ode-port-label ode-port-label-${isOut ? 'out' : 'in'}`,
             style: { top: anchor.y, ...(isOut ? { right: 6 } : { left: 6 }) },
             'data-port-name': port.name,
+            ...(portFocused ? { 'data-port-focused': 'true' } : {}),
           },
           port.name,
         ),
@@ -127,8 +153,9 @@ function OdeBlockNode({ data }: NodeProps): ReactElement {
           id: port.name,
           type: isOut ? 'source' : 'target',
           position: isOut ? Position.Right : Position.Left,
-          className: `ode-port ode-port-${isOut ? 'out' : 'in'}`,
+          className: `ode-port ode-port-${isOut ? 'out' : 'in'}${portFocused ? ' ode-port-focused' : ''}`,
           'data-port-name': port.name,
+          ...(portFocused ? { 'data-port-focused': 'true' } : {}),
           style: { top: anchor.y, left: anchor.x },
         }),
       ];
@@ -187,11 +214,24 @@ const GRID_BACKGROUND = createElement(Background, {
   color: '#e6ecf7',
 });
 
+/** 聚焦目标：节点 id + 可选端口名（供 toFlowNodes/update 标记聚焦态） */
+export interface FlowFocus {
+  id?: string;
+  port?: string;
+}
+
 /** CanvasModel → 受控 Node[]；不产生任何库内部状态 */
-export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): FlowNode[] {
+export function toFlowNodes(
+  canvas: CanvasModel,
+  selection: CanvasSelection,
+  focus?: FlowFocus,
+): FlowNode[] {
   const selected = new Set(selection.nodeIds);
+  const focusedId = focus?.id;
+  const focusedPort = focus?.port;
   return canvas.nodes.map((node): FlowNode => {
     const data = (node.data ?? {}) as unknown as Partial<FlowNodeData>;
+    const isFocused = focusedId !== undefined && focusedId === node.id;
     // 最后一道网格约束：position/width/height/measured 全部由量化矩形给出，
     // 保证矩形四角落在网格点上，且与 portAnchors 使用的 w/h 完全一致。
     const rect = gridAlignedRect({
@@ -219,6 +259,10 @@ export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): Fl
         ...(data.style !== undefined ? { style: data.style } : {}),
         ...(data.icon !== undefined ? { icon: data.icon } : {}),
         ...(data.collapsed !== undefined ? { collapsed: data.collapsed } : {}),
+        ...(isFocused ? { focused: true } : {}),
+        ...(isFocused && focusedPort !== undefined && focusedPort.length > 0
+          ? { focusedPort }
+          : {}),
       },
     };
   });
@@ -279,7 +323,10 @@ function finite(value: unknown): value is number {
 }
 
 /** 库的 NodeChangeset → adapter 自有事件；库 API 不外泄到本包之外 */
-export function flowEventsFromNodeChanges(changes: NodeChangeset<FlowNode>): AdapterEvent[] {
+export function flowEventsFromNodeChanges(
+  changes: NodeChangeset<FlowNode>,
+  coalesce?: string,
+): AdapterEvent[] {
   const moves: NodeGeometryPatch[] = [];
   const removed: string[] = [];
   for (const change of changes.toArray()) {
@@ -298,7 +345,13 @@ export function flowEventsFromNodeChanges(changes: NodeChangeset<FlowNode>): Ada
     }
   }
   const events: AdapterEvent[] = [];
-  if (moves.length) events.push({ type: 'move-node', nodes: moves });
+  if (moves.length) {
+    events.push({
+      type: 'move-node',
+      nodes: moves,
+      ...(typeof coalesce === 'string' && coalesce.length > 0 ? { coalesce } : {}),
+    });
+  }
   if (removed.length) events.push({ type: 'remove-node', ids: removed });
   return events;
 }
@@ -325,30 +378,220 @@ export function flowEventFromConnection(connection: Connection): AdapterEvent {
   };
 }
 
+/** 连接结构的最小形状（库 Connection/Edge 均满足） */
+export interface FlowConnectionLike {
+  source: string;
+  sourceHandle?: string | null;
+  target: string;
+  targetHandle?: string | null;
+}
+
+/**
+ * 画布连接合法性：sourceHandle 必须是 source 节点的 out 端口、targetHandle 必须是
+ * target 节点的 in 端口；节点不存在或无端口数据时一律为 false。
+ */
+export function isValidFlowConnection(
+  canvas: CanvasModel,
+  connection: FlowConnectionLike,
+): boolean {
+  const sourceHandle = connection.sourceHandle ?? undefined;
+  const targetHandle = connection.targetHandle ?? undefined;
+  if (!connection.source || !connection.target || !sourceHandle || !targetHandle) return false;
+  const sourceNode = canvas.nodes.find((node) => node.id === connection.source);
+  const targetNode = canvas.nodes.find((node) => node.id === connection.target);
+  if (!sourceNode || !targetNode) return false;
+  const outPort = (sourceNode.ports ?? []).find((port) => port.name === sourceHandle);
+  const inPort = (targetNode.ports ?? []).find((port) => port.name === targetHandle);
+  return outPort?.direction === 'out' && inPort?.direction === 'in';
+}
+
 export interface FlowBridge {
   mount(container: unknown): void;
-  update(canvas: CanvasModel, selection: CanvasSelection): void;
+  update(canvas: CanvasModel, selection: CanvasSelection, focus?: FlowFocus): void;
+  /** 屏幕坐标 → flow 坐标（块库拖入落点）；实例未就绪/headless 时返回 undefined */
+  toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined;
+  /** 居中显示节点；实例未就绪/headless 时静默 no-op */
+  focusNode(id: string): void;
   destroy(): void;
   isMounted(): boolean;
 }
 
+const INVALID_CONNECTION_NOTICE = '只能从输出端口连接到输入端口';
+
 /**
  * 创建库桥接。非 DOM 容器或缺 ResizeObserver 的环境（如 node 环境单测）
  * 自动退化为 headless：事件折叠与 selector 派生照常工作，只是不挂 React 树。
+ *
+ * 交互约束全部在桥内完成：
+ * - 连接有效性：sourceHandle 必须是 source 节点的 out 端口、targetHandle 必须是
+ *   target 节点的 in 端口（端口数据只来自 CanvasNode.ports）；
+ * - 非法连接/非法改接仅经 onNotice 发提示，不产生 AdapterEvent（不写 store）；
+ * - 每次拖拽在 onNodeDragStart 分配新 token，随该次 position change 透传 coalesce；
+ * - 改接（onReconnect）把 oldEdge.id + 新 Connection 折成 reconnect 事件。
  */
-export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBridge {
+export function createFlowBridge(
+  onEvent: (event: AdapterEvent) => void,
+  onNotice?: (message: string) => void,
+): FlowBridge {
   let root: Root | undefined;
+  let instance: ReactFlowInstance<FlowNode, FlowEdge> | undefined;
+  let latestCanvas: CanvasModel = { nodes: [], edges: [] };
+  let latestSelection: CanvasSelection = { nodeIds: [], edgeIds: [] };
+  let latestFocus: FlowFocus | undefined;
+  let dragSeq = 0;
+  let activeDragToken: string | undefined;
+  let reconnecting = false;
+  let resizing = false;
+  let handledConnectionState: unknown;
+
+  const notify = (message: string): void => {
+    if (!onNotice) return;
+    try {
+      onNotice(message);
+    } catch {
+      // 提示通道异常不得影响画布交互
+    }
+  };
+
+  /** 连接合法性只由当前 canvas 的端口方向决定；无端口数据一律拒绝 */
+  const connectionIsValid = (connection: Connection | FlowEdge): boolean =>
+    isValidFlowConnection(latestCanvas, connection);
 
   const handleNodesChange: OnNodesChange<FlowNode> = (changes) => {
-    for (const event of flowEventsFromNodeChanges(changes)) onEvent(event);
+    const list = changes.toArray();
+    const resizeActive = list.some(
+      (change) => change.type === 'dimensions' && change.resizing === true,
+    );
+    const resizeEnded = list.some(
+      (change) => change.type === 'dimensions' && change.resizing === false,
+    );
+    if (resizeActive && !resizing) {
+      resizing = true;
+      dragSeq += 1;
+      activeDragToken = `resize-${dragSeq}`;
+    }
+    for (const event of flowEventsFromNodeChanges(changes, activeDragToken)) onEvent(event);
+    if (resizeEnded && resizing) {
+      resizing = false;
+      activeDragToken = undefined;
+    }
   };
 
   const handleEdgesChange: OnEdgesChange<FlowEdge> = (changes) => {
     for (const event of flowEventsFromEdgeChanges(changes)) onEvent(event);
   };
 
-  const handleConnect = (connection: Connection): void => {
+  const handleConnect: OnConnect = (connection) => {
+    // React Flow 已由 isValidConnection 拦截非法连接；此处再守卫一次避免写入 store
+    if (!connectionIsValid(connection)) {
+      notify(INVALID_CONNECTION_NOTICE);
+      return;
+    }
     onEvent(flowEventFromConnection(connection));
+  };
+
+  const isRejectedHandleDrop = (state: FinalConnectionState): boolean =>
+    state.isValid === false && state.toHandle != null;
+
+  /** 取指针事件的视口坐标（鼠标/触摸事件均可） */
+  const clientPointOf = (event: unknown): { x: number; y: number } | undefined => {
+    if (!event || typeof event !== 'object') return undefined;
+    const e = event as {
+      clientX?: unknown;
+      clientY?: unknown;
+      touches?: ArrayLike<{ clientX?: unknown; clientY?: unknown }>;
+      changedTouches?: ArrayLike<{ clientX?: unknown; clientY?: unknown }>;
+    };
+    if (finite(e.clientX) && finite(e.clientY)) return { x: e.clientX, y: e.clientY };
+    const touch = e.changedTouches?.[0] ?? e.touches?.[0];
+    if (touch && finite(touch.clientX) && finite(touch.clientY)) {
+      return { x: touch.clientX, y: touch.clientY };
+    }
+    return undefined;
+  };
+
+  /**
+   * 松手时落在端子上但连接非法才提示（落在空白画布视为取消）。
+   * 方向不匹配时库可能不填 state.toHandle（例如拖到 src 型 handle），
+   * 因而用 elementFromPoint 兜底判断指针下方是否确为端口 handle。
+   * 改接拖拽期间先由 onConnectEnd 记录，再交给 onReconnectEnd 决定，避免同一次拖放提示两次。
+   */
+  const handleConnectEnd: OnConnectEnd = (event, state) => {
+    if (reconnecting) return;
+    if (state === handledConnectionState) return;
+    handledConnectionState = state;
+    if (isRejectedHandleDrop(state)) {
+      notify(INVALID_CONNECTION_NOTICE);
+      return;
+    }
+    if (state.isValid === false) {
+      const point = clientPointOf(event);
+      const element =
+        point && typeof document !== 'undefined'
+          ? document.elementFromPoint(point.x, point.y)
+          : null;
+      const handle = element?.closest?.('.react-flow__handle');
+      if (handle && handle.closest('.react-flow__node')) notify(INVALID_CONNECTION_NOTICE);
+    }
+  };
+
+  const handleReconnectStart: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onReconnectStart']> =
+    () => {
+      reconnecting = true;
+    };
+
+  const handleReconnect: OnReconnect<FlowEdge> = (oldEdge, connection) => {
+    if (!connectionIsValid(connection)) {
+      notify(INVALID_CONNECTION_NOTICE);
+      return;
+    }
+    onEvent({
+      type: 'reconnect',
+      id: oldEdge.id,
+      connection: {
+        source: connection.source,
+        sourceHandle: connection.sourceHandle,
+        target: connection.target,
+        targetHandle: connection.targetHandle,
+      },
+    });
+  };
+
+  const handleReconnectEnd: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onReconnectEnd']> = (
+    _event,
+    edge,
+    handleType,
+    state,
+  ) => {
+    reconnecting = false;
+    if (state === handledConnectionState) return;
+    handledConnectionState = state;
+    if (!isRejectedHandleDrop(state)) return;
+    const toHandle = state.toHandle;
+    // 拖回原端点（未改变连接）不算非法改接
+    if (toHandle) {
+      const sameEndpoint =
+        handleType === 'target'
+          ? toHandle.nodeId === edge.target && (toHandle.id ?? null) === (edge.targetHandle ?? null)
+          : toHandle.nodeId === edge.source && (toHandle.id ?? null) === (edge.sourceHandle ?? null);
+      if (sameEndpoint) return;
+    }
+    notify(INVALID_CONNECTION_NOTICE);
+  };
+
+  const handleNodeDragStart: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeDragStart']> =
+    () => {
+      dragSeq += 1;
+      activeDragToken = `drag-${dragSeq}`;
+    };
+
+  const handleNodeDragStop: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeDragStop']> =
+    () => {
+      activeDragToken = undefined;
+    };
+
+  const handleInit: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onInit']> = (next) => {
+    instance = next as unknown as ReactFlowInstance<FlowNode, FlowEdge>;
   };
 
   const handleSelectionChange: OnSelectionChangeFunc<FlowNode, FlowEdge> = ({ nodes, edges }) => {
@@ -357,6 +600,67 @@ export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBr
       ids: nodes.map((node) => node.id),
       edgeIds: edges.map((edge) => edge.id),
     });
+  };
+
+  // 受控模式下库通过 onNodesChange/onEdgesChange 发出 select change（本适配层只处理几何/删除），
+  // 不会自行维护内部选中态；因此单击节点/连线/空白画布的选中语义必须由点击回调显式折成 select 事件，
+  // 再经 store 回写受控节点的 selected 属性，保证检查器/工具条/诊断聚焦与画布选中一致。
+  const handleNodeClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeClick']> = (
+    _event,
+    node,
+  ) => {
+    onEvent({ type: 'select', ids: [node.id], edgeIds: [] });
+  };
+
+  const handleEdgeClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onEdgeClick']> = (
+    _event,
+    edge,
+  ) => {
+    onEvent({ type: 'select', ids: [], edgeIds: [edge.id] });
+  };
+
+  const handlePaneClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onPaneClick']> = () => {
+    const current = latestSelection;
+    if (current.nodeIds.length === 0 && current.edgeIds.length === 0) return;
+    onEvent({ type: 'select', ids: [], edgeIds: [] });
+  };
+
+  const handleIsValidConnection: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['isValidConnection']> =
+    (connection) => connectionIsValid(connection);
+
+  const renderFlow = (): void => {
+    if (!root) return;
+    const nodes = toFlowNodes(latestCanvas, latestSelection, latestFocus);
+    const edges = toFlowEdges(latestCanvas, latestSelection);
+    root.render(
+      createElement(Flow, {
+        nodes,
+        edges,
+        defaultEdges: edges,
+        nodeTypes: NODE_TYPES,
+        edgeTypes: EDGE_TYPES,
+        onNodesChange: handleNodesChange,
+        onEdgesChange: handleEdgesChange,
+        onConnect: handleConnect,
+        onConnectEnd: handleConnectEnd,
+        onReconnect: handleReconnect,
+        onReconnectStart: handleReconnectStart,
+        onReconnectEnd: handleReconnectEnd,
+        onInit: handleInit,
+        onNodeDragStart: handleNodeDragStart,
+        onNodeDragStop: handleNodeDragStop,
+        onNodeClick: handleNodeClick,
+        onEdgeClick: handleEdgeClick,
+        onPaneClick: handlePaneClick,
+        isValidConnection: handleIsValidConnection,
+        edgesReconnectable: true,
+        onSelectionChange: handleSelectionChange,
+        snapToGrid: true,
+        snapGrid: [GRID_SIZE, GRID_SIZE],
+        fitView: true,
+        fitViewOptions: { padding: 0.12, maxZoom: 1 },
+      }, GRID_BACKGROUND),
+    );
   };
 
   return {
@@ -369,33 +673,49 @@ export function createFlowBridge(onEvent: (event: AdapterEvent) => void): FlowBr
         root = undefined;
       }
     },
-    update(canvas: CanvasModel, selection: CanvasSelection): void {
-      if (!root) return;
-      const nodes = toFlowNodes(canvas, selection);
-      const edges = toFlowEdges(canvas, selection);
-      root.render(
-        createElement(Flow, {
-          nodes,
-          edges,
-          defaultEdges: edges,
-          nodeTypes: NODE_TYPES,
-          edgeTypes: EDGE_TYPES,
-          onNodesChange: handleNodesChange,
-          onEdgesChange: handleEdgesChange,
-          onConnect: handleConnect,
-          onSelectionChange: handleSelectionChange,
-          snapToGrid: true,
-          snapGrid: [GRID_SIZE, GRID_SIZE],
-          fitView: true,
-          fitViewOptions: { padding: 0.12, maxZoom: 1 },
-        }, GRID_BACKGROUND),
-      );
+    update(canvas: CanvasModel, selection: CanvasSelection, focus?: FlowFocus): void {
+      latestCanvas = canvas;
+      latestSelection = selection;
+      latestFocus = focus;
+      renderFlow();
+    },
+    toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined {
+      if (!instance || !finite(clientX) || !finite(clientY)) return undefined;
+      try {
+        const position = instance.screenToFlowPosition({ x: clientX, y: clientY });
+        if (!finite(position.x) || !finite(position.y)) return undefined;
+        return { x: position.x, y: position.y };
+      } catch {
+        return undefined;
+      }
+    },
+    focusNode(id: string): void {
+      if (!instance || typeof id !== 'string' || id.length === 0) return;
+      const node = latestCanvas.nodes.find((item) => item.id === id);
+      if (!node) return;
+      const width = node.w ?? DEFAULT_NODE_WIDTH;
+      const height = node.h ?? DEFAULT_NODE_HEIGHT;
+      try {
+        const current = instance.getZoom();
+        const zoom = finite(current) ? Math.max(current, 0.75) : 1;
+        instance.setCenter(node.x + width / 2, node.y + height / 2, { zoom, duration: 0 });
+      } catch {
+        // 实例未就绪（headless/jsdom）时静默 no-op
+      }
     },
     destroy(): void {
       if (root) {
         root.unmount();
         root = undefined;
       }
+      instance = undefined;
+      latestCanvas = { nodes: [], edges: [] };
+      latestSelection = { nodeIds: [], edgeIds: [] };
+      latestFocus = undefined;
+      activeDragToken = undefined;
+      resizing = false;
+      reconnecting = false;
+      handledConnectionState = undefined;
     },
     isMounted(): boolean {
       return root !== undefined;

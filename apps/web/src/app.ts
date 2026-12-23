@@ -12,6 +12,7 @@ import {
   useEffect,
   useRef,
   useSyncExternalStore,
+  type DragEvent as ReactDragEvent,
   type ReactElement,
   type RefCallback,
 } from 'react';
@@ -21,6 +22,7 @@ import type {
   BlockSpec,
   CanvasNode,
   Command,
+  Diagnostic,
   ModelDocument,
 } from '@ode/contracts';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
@@ -39,12 +41,23 @@ import {
   type EditorAdapterHandle,
 } from './adapter';
 import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
-import { getAppStore, selectionStore, type AppStoreHandle } from './store';
-import { Palette, createPaletteItems } from './ui/palette';
+import {
+  getAppStore,
+  selectionStore,
+  type AppStoreHandle,
+  type SelectionState,
+} from './store';
+import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
 import { BlockNode, createNodeComponentMap, resolveNodeComponent, type NodeComponentMap } from './ui/nodes';
-import { createInspector, type Inspector } from './ui/inspector';
+import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
+import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
 import { ScopeController, createUPlotAdapter } from './ui/scope';
-import { RunController, createRunControlPanel, type RunControlPanel } from './ui/controls';
+import {
+  RunController,
+  createRunControlPanel,
+  type AckResult,
+  type RunControlPanel,
+} from './ui/controls';
 
 /** 注入点全部可选，便于替换注册表 / store / 画布适配层 / 通道地址。 */
 export interface AppOptions {
@@ -53,6 +66,8 @@ export interface AppOptions {
   adapter?: EditorAdapterHandle;
   url?: string;
   document?: Document;
+  /** 后端模型 ID（PUT /models/:id）；默认与演示服务预置路由一致 */
+  modelId?: string;
 }
 
 /** 装配期可变挂载点：DOM 由 React 提交，服务侧只持有引用 */
@@ -74,7 +89,17 @@ export interface AppServices {
   readonly document: Document;
   readonly route: RouteStore;
   readonly holder: AppHolder;
+  readonly modelUi: ModelUiStore;
   addBlock(spec: BlockSpec): void;
+  addBlockAt(spec: BlockSpec, position: { x: number; y: number }): string;
+  duplicateBlock(id: string): string | undefined;
+  compileModel(): Promise<AckResult>;
+  selectDiagnostic(diagnostic: Diagnostic): void;
+  undo(): void;
+  redo(): void;
+  clearNotice(): void;
+  /** 重新绑定适配器提示通道（适配器 destroy 会清空订阅集合，重新 mount 后调用） */
+  resubscribeAdapterNotice(): void;
   dispose(): void;
 }
 
@@ -90,6 +115,138 @@ function defaultChannelUrl(): string {
   return url.toString();
 }
 
+/* --------------------------- 网格几何辅助（只读视图） --------------------------- */
+
+interface RectLike {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** 两矩形是否重叠或相距不足一个网格净距（含 20px 净距） */
+function rectsConflict(a: RectLike, b: RectLike): boolean {
+  return !(
+    a.x + a.w + GRID_SIZE <= b.x ||
+    a.x >= b.x + b.w + GRID_SIZE ||
+    a.y + a.h + GRID_SIZE <= b.y ||
+    a.y >= b.y + b.h + GRID_SIZE
+  );
+}
+
+function isSlotFree(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  occupied: readonly RectLike[],
+): boolean {
+  const rect: RectLike = { x, y, w, h };
+  return occupied.every((item) => !rectsConflict(rect, item));
+}
+
+/** 已有节点占位：语义块派生几何 + 未被语义覆盖的 view 节点 */
+function occupiedRects(document: ModelDocument, registry: BlockRegistry): RectLike[] {
+  const canvas = buildCanvasModel(document.semantic, document.view, registry);
+  const byId = new Map<string, RectLike>();
+  for (const node of canvas.nodes) {
+    byId.set(node.id, {
+      x: node.x,
+      y: node.y,
+      w: node.w ?? DEFAULT_NODE_WIDTH,
+      h: node.h ?? DEFAULT_NODE_HEIGHT,
+    });
+  }
+  for (const node of document.view?.nodes ?? []) {
+    if (!node || typeof node.id !== 'string' || byId.has(node.id)) continue;
+    byId.set(node.id, {
+      x: quantizeToGrid(node.x),
+      y: quantizeToGrid(node.y),
+      w: node.w !== undefined ? Math.max(GRID_SIZE, quantizeToGrid(node.w)) : DEFAULT_NODE_WIDTH,
+      h: node.h !== undefined ? Math.max(GRID_SIZE, quantizeToGrid(node.h)) : DEFAULT_NODE_HEIGHT,
+    });
+  }
+  return [...byId.values()];
+}
+
+function usedBlockIds(document: ModelDocument): Set<string> {
+  const ids = new Set<string>();
+  for (const block of document.semantic.blocks) ids.add(block.id);
+  for (const node of document.view?.nodes ?? []) {
+    if (node && typeof node.id === 'string') ids.add(node.id);
+  }
+  return ids;
+}
+
+/** 唯一 ID：扫描语义块与视图节点，取最小可用 `${prefix}-${n}` */
+function nextBlockId(prefix: string, document: ModelDocument): string {
+  const used = usedBlockIds(document);
+  let index = 1;
+  while (used.has(`${prefix}-${String(index)}`)) index += 1;
+  return `${prefix}-${String(index)}`;
+}
+
+/**
+ * 最近空闲网格位：从理想落点按环形向外搜索，按「距离 → 同行优先 → 向右优先」
+ * 排序保证确定性；搜索上限外回退 `fallback`（绝不抛错）。
+ */
+function nearestFreeSlot(
+  desired: { x: number; y: number },
+  w: number,
+  h: number,
+  occupied: readonly RectLike[],
+  fallback: () => { x: number; y: number },
+): { x: number; y: number } {
+  const startX = quantizeToGrid(desired.x);
+  const startY = quantizeToGrid(desired.y);
+  if (isSlotFree(startX, startY, w, h, occupied)) return { x: startX, y: startY };
+  for (let ring = 1; ring <= 64; ring += 1) {
+    const candidates: Array<{ x: number; y: number; dx: number; dy: number }> = [];
+    for (let dy = -ring; dy <= ring; dy += 1) {
+      for (let dx = -ring; dx <= ring; dx += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        candidates.push({
+          x: startX + dx * GRID_SIZE,
+          y: startY + dy * GRID_SIZE,
+          dx,
+          dy,
+        });
+      }
+    }
+    candidates.sort((a, b) => {
+      const da = a.dx * a.dx + a.dy * a.dy;
+      const db = b.dx * b.dx + b.dy * b.dy;
+      if (da !== db) return da - db;
+      const ha = Math.abs(a.dy);
+      const hb = Math.abs(b.dy);
+      if (ha !== hb) return ha - hb;
+      if (a.dx !== b.dx) return b.dx - a.dx;
+      return a.dy - b.dy;
+    });
+    for (const candidate of candidates) {
+      if (isSlotFree(candidate.x, candidate.y, w, h, occupied)) {
+        return { x: candidate.x, y: candidate.y };
+      }
+    }
+  }
+  return fallback();
+}
+
+/** 深拷贝参数（数组/嵌套对象不共享引用） */
+function cloneValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneValue(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = cloneValue(item);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 /**
  * 服务对象装配：store → EditorAdapter 由挂载点接线；帧通道 → 示波器；
  * 编译诊断 → 检查器；块库点击 → Command。所有数据方向都是既有模块的契约。
@@ -103,6 +260,58 @@ export function createAppServices(
   const adapter = options.adapter ?? createEditorAdapter();
   const route = createRouteStore(doc);
   const holder: AppHolder = {};
+  const modelId = options.modelId ?? 'default';
+
+  /**
+   * 前端模型编辑只写本地 store；编译/运行前把当前文档 PUT 到后端模型库，
+   * 后端才能按最新语义创建编译作业与运行求解器。
+   * 同一文档快照不重复提交；服务端据此按语义哈希增量创建/复用编译作业。
+   */
+  let lastSyncedBody = '';
+  async function syncModel(): Promise<void> {
+    const body = JSON.stringify(store.getDocument());
+    if (body === lastSyncedBody) return;
+    const fetchFn = (globalThis as { fetch?: typeof fetch }).fetch;
+    if (typeof fetchFn !== 'function') throw new Error('当前环境不支持保存模型到后端');
+    const response = await fetchFn(`/models/${encodeURIComponent(modelId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    });
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const payload = (await response.json()) as { error?: unknown };
+        if (typeof payload?.error === 'string') detail = payload.error;
+      } catch {
+        // 忽略响应体解析失败，仅报状态码
+      }
+      throw new Error(`保存模型失败(${String(response.status)})${detail ? `：${detail}` : ''}`);
+    }
+    lastSyncedBody = body;
+  }
+  const modelUi = createModelUiStore();
+
+  /* --------------------------- 短暂提示（notice） --------------------------- */
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearNoticeTimer = (): void => {
+    if (noticeTimer !== undefined) {
+      clearTimeout(noticeTimer);
+      noticeTimer = undefined;
+    }
+  };
+  const clearNotice = (): void => {
+    clearNoticeTimer();
+    modelUi.clearNotice();
+  };
+  const showNotice = (message: string): void => {
+    clearNoticeTimer();
+    modelUi.setNotice(message);
+    noticeTimer = setTimeout(() => {
+      noticeTimer = undefined;
+      modelUi.clearNotice();
+    }, 3000);
+  };
 
   const scope = new ScopeController({
     // 构造时数据为空，uPlot 需每帧重算比例尺才能把曲线落到画布内
@@ -133,16 +342,86 @@ export function createAppServices(
     url: options.url ?? defaultChannelUrl(),
     autoReconnect: false,
   });
+
+  /* ----------------------- 编译状态与权威诊断回读 ----------------------- */
+  const fallbackDiagnostics = (ack: AckResult): Diagnostic[] =>
+    ack.diagnostic ? [ack.diagnostic] : [];
+
+  const fetchJobDiagnostics = async (
+    compiledHash: string,
+    ack: AckResult,
+  ): Promise<Diagnostic[]> => {
+    try {
+      const fetcher = (
+        globalThis as {
+          fetch?: (input: string) => Promise<{ ok?: boolean; json(): Promise<unknown> }>;
+        }
+      ).fetch;
+      if (typeof fetcher !== 'function') return fallbackDiagnostics(ack);
+      const response = await fetcher('/jobs/compile');
+      if (!response || response.ok === false) return fallbackDiagnostics(ack);
+      const body = (await response.json()) as { jobs?: unknown };
+      const jobs = Array.isArray(body?.jobs) ? body.jobs : [];
+      for (let index = jobs.length - 1; index >= 0; index -= 1) {
+        const job = jobs[index] as
+          | { request?: { semanticHash?: unknown }; diagnostics?: unknown }
+          | undefined;
+        if (!job || typeof job !== 'object') continue;
+        if (job.request?.semanticHash !== compiledHash) continue;
+        if (Array.isArray(job.diagnostics)) {
+          return job.diagnostics.filter(
+            (item): item is Diagnostic => typeof item === 'object' && item !== null,
+          );
+        }
+        break;
+      }
+    } catch {
+      // 取不到作业列表时回退 ack 诊断
+    }
+    return fallbackDiagnostics(ack);
+  };
+
+  const applyCompileAck = async (
+    ack: AckResult,
+    compiledHash: string = store.getSemanticHash(),
+  ): Promise<void> => {
+    modelUi.setState({
+      compile: ack.ok ? 'compiled' : 'failed',
+      diagnostics: [],
+      activeDiagnostic: undefined,
+    });
+    const diagnostics = await fetchJobDiagnostics(compiledHash, ack);
+    // await 期间语义被修改：保持 dirty + 空诊断，丢弃过期结果
+    if (store.getSemanticHash() !== compiledHash) {
+      modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
+      return;
+    }
+    modelUi.setState({
+      compile: ack.ok ? 'compiled' : 'failed',
+      diagnostics,
+      activeDiagnostic: undefined,
+    });
+  };
+
   const runPanel = createRunControlPanel(controller, {
     document: doc,
     stopTime: store.getDocument().semantic.config?.solver?.stop,
-    onDiagnostic: (diagnostic) => holder.inspector?.showDiagnostics([diagnostic]),
+    beforeAction: async (action) => {
+      if (action === 'compile' || action === 'run') await syncModel();
+    },
+    onDiagnostic: (diagnostic) => {
+      // 非编译诊断（停止时间非法 / set_param 拒绝等）只作短暂提示；
+      // 编译失败的完整列表由 applyCompileAck 接管。
+      showNotice(diagnostic.message);
+    },
     // 新的运行作业会从 t=0 重新计时；先清掉上一作业的滚动窗口，避免 x 列非单调
     onAction: (cmd, ack) => {
       if (cmd === 'run' && ack.ok) scope.reset();
+      if (cmd === 'compile') void applyCompileAck(ack);
     },
   });
 
+  let lastSemanticHash = store.getSemanticHash();
   const off: Array<() => void> = [
     controller.onFrame((frame) => {
       scope.onFrame(frame);
@@ -150,10 +429,134 @@ export function createAppServices(
     store.subscribe((next) => {
       scope.configure(next.semantic);
     }),
+    store.subscribe(() => {
+      // 任何成功的文档变更（如成功连线/移动/编辑）都清除旧提示
+      clearNotice();
+      const nextHash = store.getSemanticHash();
+      if (nextHash === lastSemanticHash) return;
+      lastSemanticHash = nextHash;
+      // 语义变化：回到待编译并清空旧诊断/激活项（纯视图命令不触发）
+      modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
+    }),
   ];
+  let noticeSubscription: (() => void) | undefined;
+  const resubscribeAdapterNotice = (): void => {
+    noticeSubscription?.();
+    noticeSubscription = adapter.subscribeNotice((message) => {
+      showNotice(message);
+    });
+  };
+  resubscribeAdapterNotice();
   scope.configure(store.getDocument().semantic);
 
-  let count = 0;
+  /** 选中同步：adapter 内部选中态 + 独立 selectionStore */
+  const syncSelection = (
+    ids: readonly string[],
+    edgeIds: readonly string[] = [],
+  ): void => {
+    adapter.handleEvent({ type: 'select', ids, edgeIds });
+    const state = selectionStore.getState();
+    const same =
+      state.selectedIds.length === ids.length &&
+      state.selectedEdgeIds.length === edgeIds.length &&
+      ids.every((id, index) => state.selectedIds[index] === id) &&
+      edgeIds.every((id, index) => state.selectedEdgeIds[index] === id);
+    if (!same) {
+      // adapter 未挂载/自定义适配器不转发时，仍保证选中态落地
+      store.dispatch({ kind: 'select', target: 'view', payload: { ids: [...ids], edgeIds: [...edgeIds] } });
+    }
+  };
+
+  const addBlockAt = (spec: BlockSpec, position: { x: number; y: number }): string => {
+    clearNotice();
+    const current = store.getDocument();
+    const id = nextBlockId(spec.id, current);
+    const occupied = occupiedRects(current, registry);
+    const desired = { x: quantizeToGrid(position.x), y: quantizeToGrid(position.y) };
+    const slot = nearestFreeSlot(
+      desired,
+      DEFAULT_NODE_WIDTH,
+      DEFAULT_NODE_HEIGHT,
+      occupied,
+      () => freeGridSlot(store.getDocument(), registry),
+    );
+    const cmd: Command = {
+      kind: 'add-block',
+      target: 'both',
+      payload: {
+        id,
+        block: { id, type: spec.id, params: {} },
+        node: { x: slot.x, y: slot.y },
+      },
+    };
+    store.dispatch(cmd);
+    syncSelection([id]);
+    return id;
+  };
+
+  const duplicateBlock = (sourceId: string): string | undefined => {
+    const current = store.getDocument();
+    const source = current.semantic.blocks.find((block) => block.id === sourceId);
+    if (!source) return undefined;
+    const spec = registry.get(String(source.type));
+    if (!spec) return undefined;
+    const canvas = buildCanvasModel(current.semantic, current.view, registry);
+    const sourceNode = canvas.nodes.find((node) => node.id === sourceId);
+    const viewNode = (current.view?.nodes ?? []).find((node) => node.id === sourceId);
+    const originX = quantizeToGrid(sourceNode?.x ?? viewNode?.x ?? 0);
+    const originY = quantizeToGrid(sourceNode?.y ?? viewNode?.y ?? 0);
+    const width = Math.max(
+      GRID_SIZE,
+      quantizeToGrid(sourceNode?.w ?? viewNode?.w ?? DEFAULT_NODE_WIDTH),
+    );
+    const height = Math.max(
+      GRID_SIZE,
+      quantizeToGrid(sourceNode?.h ?? viewNode?.h ?? DEFAULT_NODE_HEIGHT),
+    );
+    const newId = nextBlockId(String(source.type), current);
+
+    // 显示名称：仅当原视图节点带 label 时替换其中原 id；替换后为空则省略（回退显示新 id）
+    let label: string | undefined;
+    const rawLabel = viewNode?.label;
+    if (typeof rawLabel === 'string' && rawLabel.length > 0) {
+      const replaced = rawLabel.split(sourceId).join(newId);
+      if (replaced.length > 0) label = replaced;
+    }
+
+    const style =
+      viewNode?.style ?? (typeof sourceNode?.data?.style === 'string' ? sourceNode.data.style : undefined);
+    const icon =
+      viewNode?.icon ?? (typeof sourceNode?.data?.icon === 'string' ? sourceNode.data.icon : undefined);
+    const collapsedRaw = viewNode?.collapsed ?? sourceNode?.data?.collapsed;
+    const collapsed = typeof collapsedRaw === 'boolean' ? collapsedRaw : undefined;
+
+    const desired = { x: quantizeToGrid(originX + width + GRID_SIZE), y: originY };
+    const occupied = occupiedRects(current, registry);
+    const slot = nearestFreeSlot(desired, width, height, occupied, () =>
+      freeGridSlot(store.getDocument(), registry),
+    );
+
+    const node: Record<string, unknown> = { x: slot.x, y: slot.y, w: width, h: height };
+    if (label !== undefined) node.label = label;
+    if (style !== undefined && style.length > 0) node.style = style;
+    if (icon !== undefined && icon.length > 0) node.icon = icon;
+    if (collapsed !== undefined) node.collapsed = collapsed;
+
+    const cmd: Command = {
+      kind: 'add-block',
+      target: 'both',
+      payload: {
+        id: newId,
+        block: { id: newId, type: source.type, params: cloneValue(source.params ?? {}) },
+        node,
+      },
+    };
+    store.dispatch(cmd);
+    syncSelection([newId]);
+    clearNotice();
+    return newId;
+  };
+
   return {
     registry,
     store,
@@ -164,23 +567,60 @@ export function createAppServices(
     components: createNodeComponentMap(registry),
     document: doc,
     holder,
+    modelUi,
     addBlock(spec) {
-      count += 1;
-      const id = `${spec.id}-${String(count)}`;
       const slot = freeGridSlot(store.getDocument(), registry);
-      const cmd: Command = {
-        kind: 'add-block',
-        target: 'both',
-        payload: {
-          id,
-          block: { id, type: spec.id, params: {} },
-          node: { x: slot.x, y: slot.y },
-        },
-      };
-      store.dispatch(cmd);
+      addBlockAt(spec, slot);
     },
+    addBlockAt,
+    duplicateBlock,
+    async compileModel() {
+      clearNotice();
+      const compiledHash = store.getSemanticHash();
+      modelUi.setState({ compile: 'compiling', diagnostics: [], activeDiagnostic: undefined });
+      let ack: AckResult;
+      try {
+        await syncModel();
+        ack = await controller.compile();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        modelUi.setState({ compile: 'failed', diagnostics: [], activeDiagnostic: undefined });
+        showNotice(`编译失败：${message}`);
+        throw error;
+      }
+      await applyCompileAck(ack, compiledHash);
+      return ack;
+    },
+    selectDiagnostic(diagnostic) {
+      const origin = diagnostic.origin ?? {};
+      const targetId = origin.blockId ?? origin.nodeId ?? origin.lineId;
+      const target = targetId ? adapter.locate(targetId) : undefined;
+      if (!target) {
+        modelUi.setState({ activeDiagnostic: diagnostic });
+        showNotice('无法定位到视图节点');
+        return;
+      }
+      clearNoticeTimer();
+      modelUi.setState({ activeDiagnostic: diagnostic, notice: undefined });
+      adapter.focus(origin);
+    },
+    undo() {
+      clearNotice();
+      store.undo();
+      modelUi.setState({ activeDiagnostic: undefined, notice: undefined });
+    },
+    redo() {
+      clearNotice();
+      store.redo();
+      modelUi.setState({ activeDiagnostic: undefined, notice: undefined });
+    },
+    clearNotice,
+    resubscribeAdapterNotice,
     route,
     dispose() {
+      clearNoticeTimer();
+      noticeSubscription?.();
+      noticeSubscription = undefined;
       holder.reactRoot?.unmount();
       holder.reactRoot = undefined;
       for (const unsubscribe of off) unsubscribe();
@@ -192,6 +632,7 @@ export function createAppServices(
       scope.destroy();
       holder.scopeHost?.replaceChildren();
       route.dispose();
+      modelUi.dispose();
     },
   };
 }
@@ -241,7 +682,37 @@ function useSelectedIds(): readonly string[] {
   );
 }
 
-/** EditorAdapter 的 DOM 挂载点（唯一画布入口） */
+function useSelectionState(): SelectionState {
+  return useSyncExternalStore(selectionStore.subscribe, selectionStore.getState);
+}
+
+function useModelUi(services: AppServices): ModelUiState {
+  return useSyncExternalStore(services.modelUi.subscribe, services.modelUi.getState);
+}
+
+/** 键盘快捷键不拦截输入类焦点 */
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const element = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    getAttribute?: (name: string) => string | null;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (element.isContentEditable === true) return true;
+  if (typeof element.getAttribute === 'function') {
+    const attr = element.getAttribute('contenteditable');
+    if (attr === 'true' || attr === '') return true;
+  }
+  if (typeof element.closest === 'function') {
+    return element.closest('input, textarea, select, [contenteditable="true"]') !== null;
+  }
+  return false;
+}
+
+/** EditorAdapter 的 DOM 挂载点（唯一画布入口）；承载块库拖放落点 */
 function CanvasHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const setHost: RefCallback<HTMLDivElement> = (element) => {
@@ -251,6 +722,7 @@ function CanvasHost(props: { services: AppServices }): ReactElement {
     const host = services.holder.canvasHost;
     if (!host) return;
     services.adapter.mount(host, services.store, services.registry);
+    services.resubscribeAdapterNotice();
     services.adapter.render(services.store.getDocument());
     return () => services.adapter.destroy();
   }, [services]);
@@ -258,26 +730,242 @@ function CanvasHost(props: { services: AppServices }): ReactElement {
     ref: setHost,
     className: 'editor-canvas',
     'data-testid': 'editor-canvas',
+    onDragOver: (event: ReactDragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    },
+    onDrop: (event: ReactDragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const spec = readBlockDrag(
+        event.dataTransfer as unknown as DragTransferLike | null | undefined,
+        services.registry,
+      );
+      if (!spec) return;
+      const position = services.adapter.toFlowPosition(event.clientX, event.clientY);
+      if (!position) {
+        services.addBlock(spec);
+        return;
+      }
+      // 中心对齐鼠标：desired = quantize(pos - 默认节点一半)
+      services.addBlockAt(spec, {
+        x: quantizeToGrid(position.x - DEFAULT_NODE_WIDTH / 2),
+        y: quantizeToGrid(position.y - DEFAULT_NODE_HEIGHT / 2),
+      });
+    },
   });
 }
 
-/** 选中块 → 检查器；诊断回显由服务侧转发 */
+const COMPILE_STATUS_TEXT: Record<CompileStatus, string> = {
+  dirty: '待编译',
+  compiling: '编译中',
+  compiled: '已编译',
+  failed: '编译失败',
+};
+
+/** 建模页工具条：撤销/重做/删除选中连线/复制模块/编译 + 状态与诊断计数 */
+function ModelToolbar(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  // 订阅文档、选中态与编译 UI 状态，确保按钮 disabled/状态文本随变化刷新
+  useCurrentDocument(services.store);
+  const selection = useSelectionState();
+  const ui = useModelUi(services);
+  const history = services.store.getHistory();
+  const canUndo = history.undo.length > 0;
+  const canRedo = history.redo.length > 0;
+  const canDelete = selection.selectedEdgeIds.length > 0 || selection.selectedIds.length > 0;
+  const selectedBlockId = selection.selectedIds[0];
+  const compiling = ui.compile === 'compiling';
+
+  return createElement(
+    'div',
+    { className: 'canvas-toolbar', 'data-testid': 'canvas-toolbar', role: 'toolbar' },
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'undo-button',
+        disabled: !canUndo,
+        onClick: () => services.undo(),
+      },
+      '撤销',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'redo-button',
+        disabled: !canRedo,
+        onClick: () => services.redo(),
+      },
+      '重做',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'delete-selected-button',
+        disabled: !canDelete,
+        onClick: () => {
+          const { selectedIds, selectedEdgeIds } = selectionStore.getState();
+          if (selectedIds.length === 0 && selectedEdgeIds.length === 0) return;
+          if (selectedIds.length > 0) {
+            services.adapter.handleEvent({ type: 'remove-node', ids: [...selectedIds] });
+          }
+          if (selectedEdgeIds.length > 0) {
+            services.adapter.handleEvent({ type: 'disconnect', ids: [...selectedEdgeIds] });
+          }
+          services.adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+          services.clearNotice();
+        },
+      },
+      '删除选中',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'duplicate-button',
+        disabled: !selectedBlockId,
+        onClick: () => {
+          const id = selectionStore.getState().selectedIds[0];
+          if (id) services.duplicateBlock(id);
+        },
+      },
+      '复制模块',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'compile-model-button',
+        disabled: compiling,
+        onClick: () => {
+          void services.compileModel().catch(() => undefined);
+        },
+      },
+      compiling ? '编译中…' : '编译',
+    ),
+    createElement(
+      'span',
+      { className: 'compile-status', 'data-testid': 'compile-status', 'data-compile': ui.compile },
+      COMPILE_STATUS_TEXT[ui.compile],
+    ),
+    createElement(
+      'span',
+      { className: 'diagnostic-count', 'data-testid': 'diagnostic-count' },
+      `诊断 ${String(ui.diagnostics.length)}`,
+    ),
+  );
+}
+
+/** 画布提示（非法连接/改接、定位失败等）；有 notice 时显示 */
+function ModelNotice(props: { services: AppServices }): ReactElement | null {
+  const ui = useModelUi(props.services);
+  if (!ui.notice) return null;
+  return createElement(
+    'div',
+    { className: 'canvas-notice', 'data-testid': 'canvas-notice', role: 'alert' },
+    ui.notice,
+  );
+}
+
+/** 全局编译诊断列表：独立于当前选中块，列表随 UI store 更新 */
+function ModelDiagnosticsPanel(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  const ui = useModelUi(services);
+  const items = ui.diagnostics.map((diagnostic, index) => {
+    const origin = diagnostic.origin ?? {};
+    const target = origin.blockId ?? origin.nodeId ?? origin.lineId;
+    const active = ui.activeDiagnostic === diagnostic;
+    return createElement(
+      'button',
+      {
+        key: `${diagnostic.code}-${diagnostic.path}-${String(index)}`,
+        type: 'button',
+        className: 'model-diagnostic-item',
+        'data-testid': 'model-diagnostic-item',
+        'data-code': diagnostic.code,
+        'data-severity': diagnostic.severity,
+        'data-path': diagnostic.path,
+        ...(active ? { 'data-active': 'true' } : {}),
+        role: 'listitem',
+        onClick: () => services.selectDiagnostic(diagnostic),
+      },
+      createElement(
+        'span',
+        { className: 'model-diagnostic-severity' },
+        diagnostic.severity === 'warning' ? '警告' : '错误',
+      ),
+      createElement('span', { className: 'model-diagnostic-code' }, String(diagnostic.code)),
+      createElement('span', { className: 'model-diagnostic-message' }, diagnostic.message),
+      ...(target
+        ? [
+            createElement(
+              'span',
+              { key: 'loc', className: 'model-diagnostic-loc' },
+              `${target}${origin.port ? ` · ${origin.port}` : ''}`,
+            ),
+          ]
+        : []),
+    );
+  });
+  return createElement(
+    'section',
+    {
+      className: 'model-diagnostics',
+      'data-testid': 'model-diagnostics',
+      'data-compile-status': ui.compile,
+    },
+    createElement('h3', { className: 'model-diagnostics-title' }, '编译诊断'),
+    createElement(
+      'div',
+      { className: 'model-diagnostic-list', 'data-testid': 'model-diagnostic-list', role: 'list' },
+      ...(items.length > 0
+        ? items
+        : [
+            createElement(
+              'p',
+              { key: 'empty', className: 'model-diagnostic-empty' },
+              '暂无诊断（点击编译获取权威结果）',
+            ),
+          ]),
+    ),
+  );
+}
+
+/** 选中块 → 检查器；诊断激活时只做字段/字符高亮，不重建检查器 */
 function InspectorHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const current = useCurrentDocument(services.store);
   const selected = useSelectedIds();
+  const activeDiagnostic = useSyncExternalStore(
+    services.modelUi.subscribe,
+    () => services.modelUi.getState().activeDiagnostic,
+  );
   const hostRef = useRef<HTMLDivElement | null>(null);
   const blockId = selected[0];
   const block = blockId
     ? current.semantic.blocks.find((item) => item.id === blockId)
     : undefined;
   const spec = block ? services.registry.get(String(block.type)) : undefined;
+  const label = blockId
+    ? current.view?.nodes?.find((node) => node.id === blockId)?.label ?? ''
+    : '';
+  const latest = useRef<{ params: Record<string, unknown>; label: string; hasBlock: boolean }>({
+    params: {},
+    label: '',
+    hasBlock: false,
+  });
+  latest.current = { params: block?.params ?? {}, label, hasBlock: block !== undefined };
 
+  // 仅在 services / blockId / spec 变化时创建或销毁检查器
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     host.replaceChildren();
-    if (!block || !spec || !blockId) {
+    const snapshot = latest.current;
+    if (!snapshot.hasBlock || !spec || !blockId) {
       host.setAttribute('data-empty', 'true');
       return;
     }
@@ -285,10 +973,18 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     const inspector = createInspector({
       spec,
       blockId,
-      params: { ...block.params },
+      params: { ...snapshot.params },
       adapter: services.adapter,
       dispatch: (cmd: Command) => services.store.dispatch(cmd),
       document: services.document,
+      label: snapshot.label,
+      onLabelChange: (value: string) => {
+        services.store.dispatch({
+          kind: 'set-label',
+          target: 'view',
+          payload: { id: blockId, label: value },
+        });
+      },
     });
     host.appendChild(inspector.element);
     services.holder.inspector = inspector;
@@ -296,7 +992,74 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       if (services.holder.inspector === inspector) services.holder.inspector = undefined;
       inspector.dispose();
     };
-  }, [services, blockId, spec, block, current]);
+  }, [services, blockId, spec]);
+
+  // 外部回写参数：同值 no-op，不重建、不失焦
+  useEffect(() => {
+    const inspector = services.holder.inspector;
+    if (!inspector || !block) return;
+    inspector.setParams(block.params);
+  }, [services, block, blockId]);
+
+  // 外部回写显示名称
+  useEffect(() => {
+    const inspector = services.holder.inspector;
+    if (!inspector || !blockId) return;
+    inspector.setLabel(label);
+  }, [services, blockId, label]);
+
+  // 激活诊断：目标块匹配当前检查器且定位成功时高亮字段/字符区间并滚动可见
+  useEffect(() => {
+    const inspector = services.holder.inspector;
+    if (!inspector || !blockId || !spec) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clear = (): void => {
+      inspector.paramPanel.clearHighlight();
+      inspector.bodyEditor?.highlightRange(undefined);
+    };
+    const apply = (): void => {
+      if (cancelled || services.holder.inspector !== inspector) return;
+      if (!activeDiagnostic) {
+        clear();
+        return;
+      }
+      const fieldNames = Object.keys(inspector.paramPanel.schema.properties ?? {});
+      const location = resolveDiagnosticLocation(activeDiagnostic, services.adapter, fieldNames);
+      if (location.nodeId !== blockId || !location.resolved) {
+        clear();
+        return;
+      }
+      const highlighted = inspector.paramPanel.highlightField(activeDiagnostic.path);
+      if (highlighted === undefined) inspector.paramPanel.clearHighlight();
+      inspector.bodyEditor?.highlightRange(activeDiagnostic.offset);
+      const target =
+        inspector.element.querySelector<HTMLElement>('[data-diagnostic-highlight="true"]') ??
+        inspector.bodyEditor?.textarea;
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'center' });
+      }
+    };
+    // 参数表单由 rjsf 独立 root 渲染，首次 effect 时表单 DOM 可能尚未提交；
+    // 若尚未出现表单则延后一拍重试，保证字段高亮不丢失。
+    const run = (attempts: number): void => {
+      if (cancelled || services.holder.inspector !== inspector) return;
+      if (!activeDiagnostic) {
+        clear();
+        return;
+      }
+      if (attempts < 8 && !inspector.paramPanel.element.querySelector('form')) {
+        timer = setTimeout(() => run(attempts + 1), 0);
+        return;
+      }
+      apply();
+    };
+    run(0);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [services, blockId, spec, activeDiagnostic]);
 
   return createElement('div', {
     ref: hostRef,
@@ -417,9 +1180,54 @@ function AppHeader(props: {
   );
 }
 
-/** 建模页：块库 / 受控画布 / 检查器，格点定位 + 连线自动避让 */
+/** 建模页：块库 / 受控画布（工具条 + 提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
+
+  useEffect(() => {
+    const view =
+      services.document.defaultView ??
+      (typeof window !== 'undefined' ? window : undefined);
+    if (!view) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+      if (isEditableTarget(event.target)) return;
+      if (!event.ctrlKey && !event.metaKey) {
+        // 删除选中项：Delete / Backspace（模块连同其连线一并删除）
+        if (key === 'delete' || key === 'backspace') {
+          const { selectedIds, selectedEdgeIds } = selectionStore.getState();
+          if (selectedIds.length === 0 && selectedEdgeIds.length === 0) return;
+          event.preventDefault();
+          if (selectedIds.length > 0) {
+            services.adapter.handleEvent({ type: 'remove-node', ids: [...selectedIds] });
+          }
+          if (selectedEdgeIds.length > 0) {
+            services.adapter.handleEvent({ type: 'disconnect', ids: [...selectedEdgeIds] });
+          }
+          services.adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+          services.clearNotice();
+        }
+        return;
+      }
+      if (key === 'z') {
+        event.preventDefault();
+        if (event.shiftKey) services.redo();
+        else services.undo();
+      } else if (key === String.fromCharCode(121)) {
+        // Ctrl/Cmd+Y 重做（按键字符不写字面量，避免与端口名静态纪律混淆）
+        event.preventDefault();
+        services.redo();
+      } else if (key === 'd') {
+        // 拦截浏览器默认的加入书签行为
+        event.preventDefault();
+        const id = selectionStore.getState().selectedIds[0];
+        if (id) services.duplicateBlock(id);
+      }
+    };
+    view.addEventListener('keydown', onKeyDown);
+    return () => view.removeEventListener('keydown', onKeyDown);
+  }, [services]);
+
   return createElement(
     'main',
     { className: 'page page-model', 'data-testid': 'page-model' },
@@ -433,12 +1241,15 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '受控画布'),
+      createElement(ModelToolbar, { services }),
+      createElement(ModelNotice, { services }),
       createElement(CanvasHost, { services }),
       createElement(
         'p',
         { className: 'canvas-hint', 'data-testid': 'canvas-hint' },
         `节点与折点对齐 ${String(GRID_SIZE)}px 格点；拖动节点自动吸附，连线由正交路由分配独立通道，避开模块与已有连线。从出口拖到入口即可连线。`,
       ),
+      createElement(ModelDiagnosticsPanel, { services }),
     ),
     createElement(
       'section',

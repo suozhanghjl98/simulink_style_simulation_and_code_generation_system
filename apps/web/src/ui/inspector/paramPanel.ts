@@ -4,6 +4,7 @@
  * - schema 不做任何改写；uiSchema 仅用于外观（见 appearance.ts）。
  * - 每次表单变化只发一条纯语义 Command（target: "semantic"），payload 不含 view/几何。
  * - 参数合法性、函数体语法与类型诊断全部由后端权威结果提供，前端不推导。
+ * - liveValidate 仅做字段级 Schema 回显；非法输入不提交 Command，也不回写 props 覆盖用户输入。
  */
 import type { BlockSpec, Command } from '@ode/contracts';
 import Form from '@rjsf/core';
@@ -29,7 +30,7 @@ export interface ParamPanel {
   /** 与 BlockSpec.params 同一对象（未改写） */
   readonly schema: RJSFSchema;
   readonly uiSchema: UiSchema;
-  /** 外部 store 回写时同步表单，不产生 Command */
+  /** 外部 store 回写时同步表单，不产生 Command；同值 no-op（不重渲染） */
   setParams(params: Record<string, unknown>): void;
   /** 诊断 JSON Pointer → 表单字段高亮 */
   highlightField(path: string): string | undefined;
@@ -56,6 +57,33 @@ export function fieldFromDiagnosticPath(
   return undefined;
 }
 
+/** 稳定序列化：对象键排序、忽略 undefined；用于参数同值判定（JSON 语义） */
+function stableStringify(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'number' ? String(value) : JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',')}}`;
+}
+
+/** 参数是否同值（深度、与键顺序无关） */
+export function sameParams(a: unknown, b: unknown): boolean {
+  return stableStringify(a) === stableStringify(b);
+}
+
+function cloneParams(params: Record<string, unknown>): Record<string, unknown> {
+  return { ...params };
+}
+
 export function createParamPanel(options: ParamPanelOptions): ParamPanel {
   const doc = options.document ?? globalThis.document;
   if (!doc) throw new Error('createParamPanel requires a DOM document');
@@ -69,13 +97,33 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
   element.setAttribute('data-testid', 'param-panel');
   element.setAttribute('data-block-id', options.blockId);
   const root: Root = createRoot(element);
-  let current: Record<string, unknown> = { ...options.params };
-  let version = 0;
+  /** 最后一次被接受（合法）并同步到表单/外部的参数值 */
+  let current: Record<string, unknown> = cloneParams(options.params);
   let disposed = false;
+  /** 当前诊断高亮字段（供外部同步重渲染后保持，不破坏已有高亮） */
+  let highlightedField: string | undefined;
+  const marked: HTMLElement[] = [];
+  /**
+   * rjsf 在首次挂载/外部回写缺省字段时可能自动补默认值并触发 onChange；
+   * 那不是用户编辑，绝不能落成 set-param Command（否则新加块多出一条历史并改动语义）。
+   * 只有真实 input/change 事件（捕获阶段先于 React/rjsf 回调）之后才接受 onChange。
+   */
+  let userInteracted = false;
+  const markUserInteraction = (): void => {
+    userInteracted = true;
+  };
+  element.addEventListener('input', markUserInteraction, true);
+  element.addEventListener('change', markUserInteraction, true);
 
   const onChange = (event: IChangeEvent): void => {
+    if (!userInteracted) return;
     const next = (event.formData ?? {}) as Record<string, unknown>;
-    current = next;
+    const errors = event.errors ?? [];
+    if (errors.length > 0) {
+      // 非法输入：不 dispatch、不更新已提交 current；rjsf 自身保留用户输入并显示字段错误
+      return;
+    }
+    current = cloneParams(next);
     // 纯语义 Command：不触碰 view，payload 只带 blockId 与 params
     const cmd: Command = {
       kind: 'set-param',
@@ -83,62 +131,88 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
       payload: { blockId: options.blockId, params: { ...next } },
     };
     options.dispatch(cmd);
+    // 把本次表单值答复给 rjsf（受控回显）：使其记录的最新 props.formData 跟随用户输入，
+    // 否则后续外部把参数改回旧值（如撤销）时，rjsf 会误以为 props 未变化而忽略回写。
+    render();
   };
 
-  const render = (): void => {
+  function render(): void {
     if (disposed) return;
     root.render(
       createElement(Form, {
-        key: version,
         schema,
         uiSchema,
         validator,
         formData: current,
         onChange,
+        liveValidate: true,
         noHtml5Validate: true,
         showErrorList: false,
       }),
     );
-  };
+  }
   render();
 
   const fieldNames = Object.keys(options.spec.params.properties ?? {});
-  const marked: HTMLElement[] = [];
+
+  const removeMarks = (): void => {
+    for (const node of marked) node.removeAttribute('data-diagnostic-highlight');
+    marked.length = 0;
+  };
+
+  const applyHighlight = (field: string): boolean => {
+    removeMarks();
+    const controls = Array.from(element.querySelectorAll<HTMLElement>('[id], [name]'));
+    const matched = controls.filter(
+      (node) =>
+        node.id === `root_${field}` ||
+        node.getAttribute('name') === field ||
+        node.id === `root_${field}_input`,
+    );
+    if (matched.length === 0) return false;
+    for (const node of matched) {
+      node.setAttribute('data-diagnostic-highlight', 'true');
+      marked.push(node);
+    }
+    element.setAttribute('data-highlight-field', field);
+    return true;
+  };
+
+  const clearHighlight = (): void => {
+    highlightedField = undefined;
+    removeMarks();
+    element.removeAttribute('data-highlight-field');
+  };
 
   return {
     element,
     schema,
     uiSchema,
     setParams(params) {
-      current = { ...params };
-      version += 1;
+      if (disposed) return;
+      if (sameParams(current, params)) return;
+      current = cloneParams(params);
+      // 不更换 key：表单 DOM 不重挂载，保留输入焦点；liveValidate 会重新计算字段错误
       render();
+      if (highlightedField !== undefined && !applyHighlight(highlightedField)) {
+        highlightedField = undefined;
+        element.removeAttribute('data-highlight-field');
+      }
     },
     highlightField(path) {
       const field = fieldFromDiagnosticPath(path, fieldNames);
-      this.clearHighlight();
+      clearHighlight();
       if (field === undefined) return undefined;
-      const controls = Array.from(element.querySelectorAll<HTMLElement>('[id], [name]'));
-      const matched = controls.filter(
-        (node) =>
-          node.id === `root_${field}` ||
-          node.getAttribute('name') === field ||
-          node.id === `root_${field}_input`,
-      );
-      for (const node of matched) {
-        node.setAttribute('data-diagnostic-highlight', 'true');
-        marked.push(node);
-      }
-      element.setAttribute('data-highlight-field', field);
+      if (!applyHighlight(field)) return undefined;
+      highlightedField = field;
       return field;
     },
-    clearHighlight() {
-      for (const node of marked) node.removeAttribute('data-diagnostic-highlight');
-      marked.length = 0;
-      element.removeAttribute('data-highlight-field');
-    },
+    clearHighlight,
     dispose() {
       disposed = true;
+      element.removeEventListener('input', markUserInteraction, true);
+      element.removeEventListener('change', markUserInteraction, true);
+      clearHighlight();
       root.unmount();
     },
   };

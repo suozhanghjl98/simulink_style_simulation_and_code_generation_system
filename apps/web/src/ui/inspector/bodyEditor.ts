@@ -85,7 +85,17 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
     highlight,
     getBody: () => textarea.value,
     setBody(body) {
+      if (textarea.value === body) return;
+      const start = textarea.selectionStart ?? body.length;
+      const end = textarea.selectionEnd ?? start;
       textarea.value = body;
+      const nextStart = clamp(start, 0, body.length);
+      const nextEnd = clamp(end, nextStart, body.length);
+      try {
+        textarea.setSelectionRange(nextStart, nextEnd);
+      } catch {
+        // 某些环境不支持 selection API；值已同步即可
+      }
     },
     highlightRange(range) {
       highlight.replaceChildren();
