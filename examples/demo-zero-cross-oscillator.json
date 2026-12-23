@@ -1,0 +1,288 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_zero_cross_oscillator",
+  "name": "过零检测验证工程（简谐振荡器 + sign 开关）",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "i_x1",
+        "type": "Integrator",
+        "params": {
+          "x0": 1
+        }
+      },
+      {
+        "id": "i_x2",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      },
+      {
+        "id": "neg_x1",
+        "type": "Compute",
+        "params": {
+          "body": "def f(x1, relay):\n    return neg(mul(relay, abs(x1)))"
+        }
+      },
+      {
+        "id": "relay",
+        "type": "Compute",
+        "params": {
+          "body": "def f(x1):\n    return sign(x1)"
+        }
+      },
+      {
+        "id": "obs_x1",
+        "type": "Observer",
+        "params": {
+          "name": "位置 x1 = cos(t)",
+          "group": "状态"
+        }
+      },
+      {
+        "id": "obs_x2",
+        "type": "Observer",
+        "params": {
+          "name": "速度 x2 = -sin(t)",
+          "group": "状态"
+        }
+      },
+      {
+        "id": "obs_relay",
+        "type": "Observer",
+        "params": {
+          "name": "relay = sign(x1)",
+          "group": "非连续量"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "L0",
+        "from": {
+          "block": "i_x2",
+          "port": "x"
+        },
+        "to": {
+          "block": "i_x1",
+          "port": "dx/dt"
+        },
+        "signal": "x2"
+      },
+      {
+        "id": "L1",
+        "from": {
+          "block": "neg_x1",
+          "port": "y"
+        },
+        "to": {
+          "block": "i_x2",
+          "port": "dx/dt"
+        },
+        "signal": "dx2"
+      },
+      {
+        "id": "L2",
+        "from": {
+          "block": "i_x1",
+          "port": "x"
+        },
+        "to": {
+          "block": "neg_x1",
+          "port": "x1"
+        },
+        "signal": "x1"
+      },
+      {
+        "id": "L3",
+        "from": {
+          "block": "i_x1",
+          "port": "x"
+        },
+        "to": {
+          "block": "relay",
+          "port": "x1"
+        },
+        "signal": "x1_switch"
+      },
+      {
+        "id": "L4",
+        "from": {
+          "block": "i_x1",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_x1",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L5",
+        "from": {
+          "block": "i_x2",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_x2",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L6",
+        "from": {
+          "block": "relay",
+          "port": "y"
+        },
+        "to": {
+          "block": "neg_x1",
+          "port": "relay"
+        },
+        "signal": "relay_out"
+      },
+      {
+        "id": "L7",
+        "from": {
+          "block": "relay",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_relay",
+          "port": "u"
+        }
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {},
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "config": {
+      "solver": {
+        "type": "ode45",
+        "stop": 10,
+        "absTol": 1e-08,
+        "relTol": 1e-06,
+        "minStep": 1e-09,
+        "maxStep": 0.002
+      }
+    },
+    "outputs": [
+      {
+        "name": "y"
+      }
+    ]
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "neg_x1",
+        "x": 40,
+        "y": 200,
+        "w": 160,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "−x₁",
+        "icon": "×"
+      },
+      {
+        "id": "i_x2",
+        "x": 300,
+        "y": 200,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "速度 x₂",
+        "icon": "1/s"
+      },
+      {
+        "id": "i_x1",
+        "x": 560,
+        "y": 200,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "位置 x₁",
+        "icon": "1/s"
+      },
+      {
+        "id": "relay",
+        "x": 300,
+        "y": 340,
+        "w": 160,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "sign(x₁)",
+        "icon": "sgn"
+      },
+      {
+        "id": "obs_x1",
+        "x": 560,
+        "y": 340,
+        "w": 160,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 x₁"
+      },
+      {
+        "id": "obs_x2",
+        "x": 300,
+        "y": 460,
+        "w": 160,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 x₂"
+      },
+      {
+        "id": "obs_relay",
+        "x": 40,
+        "y": 340,
+        "w": 160,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 relay"
+      }
+    ],
+    "edges": [
+      {
+        "id": "L0"
+      },
+      {
+        "id": "L1"
+      },
+      {
+        "id": "L2"
+      },
+      {
+        "id": "L3"
+      },
+      {
+        "id": "L6"
+      }
+    ],
+    "annotations": [
+      {
+        "id": "a1",
+        "text": "简谐振荡器 x₁' = x₂, x₂' = −x₁（解析解 x₁=cos t, x₂=−sin t）",
+        "x": 40,
+        "y": 100
+      },
+      {
+        "id": "a2",
+        "text": "x₁ 理论过零：π/2, 3π/2, 5π/2；x₂ 理论过零：π, 2π, 3π；sign(x₁) 在 x₁ 过零处跳变",
+        "x": 40,
+        "y": 140
+      },
+      {
+        "id": "a3",
+        "text": "ode45 absTol=1e-8 relTol=1e-6 maxStep=0.002 stop=10；探针时间非等间隔",
+        "x": 40,
+        "y": 920
+      }
+    ]
+  }
+}

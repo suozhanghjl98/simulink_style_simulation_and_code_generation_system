@@ -1,0 +1,266 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_zero_cross_dry_friction",
+  "name": "过零检测回退验证工程（高切换频率干摩擦振子）",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "i_x1",
+        "type": "Integrator",
+        "params": {
+          "x0": 1
+        }
+      },
+      {
+        "id": "i_x2",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      },
+      {
+        "id": "fric",
+        "type": "Compute",
+        "params": {
+          "body": "def f(x1, sgn):\n    return neg(add(mul(16, x1), mul(0.2, sgn)))"
+        }
+      },
+      {
+        "id": "sgn_v",
+        "type": "Compute",
+        "params": {
+          "body": "def f(x2):\n    return sign(x2)"
+        }
+      },
+      {
+        "id": "obs_x1",
+        "type": "Observer",
+        "params": {
+          "name": "位置 x1",
+          "group": "状态"
+        }
+      },
+      {
+        "id": "obs_x2",
+        "type": "Observer",
+        "params": {
+          "name": "速度 x2",
+          "group": "状态"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "L0",
+        "from": {
+          "block": "i_x2",
+          "port": "x"
+        },
+        "to": {
+          "block": "i_x1",
+          "port": "dx/dt"
+        },
+        "signal": "x2"
+      },
+      {
+        "id": "L1",
+        "from": {
+          "block": "fric",
+          "port": "y"
+        },
+        "to": {
+          "block": "i_x2",
+          "port": "dx/dt"
+        },
+        "signal": "dx2"
+      },
+      {
+        "id": "L2",
+        "from": {
+          "block": "i_x1",
+          "port": "x"
+        },
+        "to": {
+          "block": "fric",
+          "port": "x1"
+        },
+        "signal": "x1"
+      },
+      {
+        "id": "L3",
+        "from": {
+          "block": "sgn_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "fric",
+          "port": "sgn"
+        },
+        "signal": "sign_x2"
+      },
+      {
+        "id": "L4",
+        "from": {
+          "block": "i_x2",
+          "port": "x"
+        },
+        "to": {
+          "block": "sgn_v",
+          "port": "x2"
+        },
+        "signal": "x2_sign"
+      },
+      {
+        "id": "L5",
+        "from": {
+          "block": "i_x1",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_x1",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L6",
+        "from": {
+          "block": "i_x2",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_x2",
+          "port": "u"
+        }
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {},
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "config": {
+      "solver": {
+        "type": "ode45",
+        "stop": 30,
+        "absTol": 1e-08,
+        "relTol": 1e-06,
+        "minStep": 1e-08,
+        "maxStep": 0.005
+      }
+    },
+    "outputs": [
+      {
+        "name": "y"
+      }
+    ]
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "fric",
+        "x": 40,
+        "y": 200,
+        "w": 180,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "−16x₁−0.2·sign(x₂)",
+        "icon": "sgn"
+      },
+      {
+        "id": "i_x2",
+        "x": 320,
+        "y": 200,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "速度 x₂",
+        "icon": "1/s"
+      },
+      {
+        "id": "i_x1",
+        "x": 580,
+        "y": 200,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "位置 x₁",
+        "icon": "1/s"
+      },
+      {
+        "id": "sgn_v",
+        "x": 40,
+        "y": 360,
+        "w": 180,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "sign(x₂)",
+        "icon": "sgn"
+      },
+      {
+        "id": "obs_x1",
+        "x": 580,
+        "y": 380,
+        "w": 160,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 x₁"
+      },
+      {
+        "id": "obs_x2",
+        "x": 320,
+        "y": 380,
+        "w": 160,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 x₂"
+      }
+    ],
+    "edges": [
+      {
+        "id": "L0"
+      },
+      {
+        "id": "L1"
+      },
+      {
+        "id": "L2"
+      },
+      {
+        "id": "L3"
+      },
+      {
+        "id": "L4"
+      },
+      {
+        "id": "L5"
+      },
+      {
+        "id": "L6"
+      }
+    ],
+    "annotations": [
+      {
+        "id": "a1",
+        "text": "高切换频率干摩擦（库仑摩擦）振子：x₁' = x₂, x₂' = −16x₁ − 0.2·sign(x₂)，x₁(0)=1, x₂(0)=0",
+        "x": 40,
+        "y": 100
+      },
+      {
+        "id": "a2",
+        "text": "分段解析解：每半周期幅值衰减 2μ/ω²=0.025；速度 x₂ 在 t=k·π/4 (k=1..38) 换向；x₁ 每半周期过零一次",
+        "x": 40,
+        "y": 140
+      },
+      {
+        "id": "a3",
+        "text": "ode45 absTol=1e-8 relTol=1e-6 minStep=1e-8 maxStep=0.005 stop=30；38 次 sign 切换点检验自适应回退与过零检测",
+        "x": 40,
+        "y": 940
+      }
+    ]
+  }
+}
