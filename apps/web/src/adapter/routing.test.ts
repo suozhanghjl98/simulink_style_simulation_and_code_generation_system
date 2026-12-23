@@ -325,7 +325,7 @@ describe('routeOrthogonalEdges', () => {
       edge('e1', 'a1', 'b1', { signal: 'shared' }),
       edge('e2', 'a2', 'b2', { signal: 'shared' }),
     ];
-    const shared = routeOrthogonalEdges(nodes, edgesNamed);
+    const shared = routeOrthogonalEdges(nodes, edgesNamed, { clearance: GRID_SIZE });
     expect(shared.map((item) => item.id)).toEqual(['e1', 'e2']);
     for (const routed of shared) {
       assertOrthogonal(routed.points);
@@ -340,7 +340,11 @@ describe('routeOrthogonalEdges', () => {
     });
     expect(overlaps).toBe(true);
     // 对照：去掉信号名后成为两个不同信号，必须错开通道、不共线重叠
-    const separate = routeOrthogonalEdges(nodes, edgesNamed.map((item) => ({ ...item, signal: undefined })));
+    const separate = routeOrthogonalEdges(
+      nodes,
+      edgesNamed.map((item) => ({ ...item, signal: undefined })),
+      { clearance: GRID_SIZE },
+    );
     assertNoOverlap(separate[0], separate[1]);
   });
 
@@ -612,6 +616,29 @@ describe('routeOrthogonalEdges', () => {
     assertOrthogonal(degraded[0].points);
     assertGridInterior(degraded[0].points);
     assertLeadExtensions(degraded[0].points);
+  });
+
+  it('sin_th 右移一格仍可严格路由：模块间留出两格即可容纳输出引线与净距', () => {
+    const obs = node('obs_sin', 40, 320, {
+      ports: [{ name: 'u', direction: 'in', type: 'real' }],
+    });
+    const baseNodes = [node('sin_th', 40, 200), node('gain_k', 260, 200), obs];
+    const edges: CanvasEdge[] = [
+      edge('L0', 'sin_th', 'gain_k'),
+      edge('L6', 'sin_th', 'obs_sin'),
+    ];
+    const canvas = { nodes: baseNodes, edges };
+    // x=40 -> 60：sin_th 与 gain_k 间距 60 -> 40（两侧各留一格 margin）
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'sin_th', x: 60 }])).toBe(true);
+    const moved = baseNodes.map((item) => item.id === 'sin_th' ? { ...item, x: 60 } : item);
+    expect(isRoutingFeasible(moved, edges)).toBe(true);
+    const l6 = routeOrthogonalEdges(moved, edges).find((item) => item.id === 'L6')!;
+    assertOrthogonal(l6.points);
+    assertGridInterior(l6.points);
+    assertLeadExtensions(l6.points);
+    assertMarginClear(l6.points, moved, GRID_SIZE, 'sin_th', 'obs_sin');
+    // 再右移一格到 x=80：与 gain_k 仅剩一格间隙，非端点净距带挤占输出引线 → 不可行
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'sin_th', x: 80 }])).toBe(false);
   });
 
   it('桩线竖直段也遵守模块 margin：观测器输入线不贴无输出观测器的右边缘', () => {

@@ -28,7 +28,11 @@ export interface RoutedEdge {
 export interface RoutingOptions {
   /** 网格步长，默认 GRID_SIZE */
   grid?: number;
-  /** 非起终节点的既有净距：桩线障碍按它膨胀，网格段障碍再叠加 margin，默认 grid */
+  /**
+   * 非起终节点在模块 margin 之上额外叠加的净距（桩线与网格段均适用）。
+   * 默认 0：路由只保留模块四周一格 margin 净距带，避免相邻模块间因额外 clearance
+   * 把本可容纳引线/通道的间隙判为不可行；需要历史 clearance 语义时显式传入。
+   */
   clearance?: number;
   /**
    * 模块四周的可见净距带宽度，默认 grid（一个网格）。
@@ -892,7 +896,7 @@ export function evaluateOrthogonalRouting(
   options: RoutingOptions = {},
 ): RoutingResult {
   const grid = finiteOrDefault(options.grid, GRID_SIZE, 1);
-  const clearance = finiteOrDefault(options.clearance, grid, 0);
+  const clearance = finiteOrDefault(options.clearance, 0, 0);
   const margin = finiteOrDefault(options.margin, grid, 0);
   const byId = new Map<string, CanvasNode>();
   for (const node of nodes) byId.set(node.id, node);
