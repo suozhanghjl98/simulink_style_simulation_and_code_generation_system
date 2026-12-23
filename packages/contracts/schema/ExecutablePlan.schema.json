@@ -76,11 +76,11 @@
     },
     "TickTable": {
       "type": "object",
-      "required": ["h", "T_min", "k_min", "rateGroups"],
+      "required": ["rateGroups"],
       "properties": {
-        "h": { "type": "number", "exclusiveMinimum": 0 },
-        "T_min": { "type": "number", "exclusiveMinimum": 0 },
-        "k_min": { "type": "integer", "minimum": 1, "description": "T_min = k_min*h" },
+        "h": { "type": "number", "exclusiveMinimum": 0, "description": "离散步长；纯连续且未显式设置时缺省" },
+        "T_min": { "type": "number", "exclusiveMinimum": 0, "description": "最小离散采样周期；离散步长缺省时缺省" },
+        "k_min": { "type": "integer", "minimum": 1, "description": "T_min = k_min*h；离散步长缺省时缺省" },
         "rateGroups": {
           "type": "array",
           "items": {
@@ -111,7 +111,9 @@
         "signal": { "type": "string" },
         "slot": { "type": "integer", "minimum": 0 },
         "source": { "type": "string" },
-        "kind": { "type": "string" }
+        "kind": { "type": "string" },
+        "blockId": { "type": "string" },
+        "group": { "type": "string" }
       }
     }
   }

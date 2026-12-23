@@ -52,8 +52,10 @@ export function loopBodySlotDemand(statements: readonly IRStatement[], depth = 0
         total += 1 + exprTempCount(s.expr);
         break;
       case 'expr':
-      case 'return':
         total += exprTempCount(s.expr);
+        break;
+      case 'return':
+        total += s.values.reduce((sum, value) => sum + exprTempCount(value), 0);
         break;
       case 'if_else':
         total += exprTempCount(s.condition)
@@ -242,8 +244,9 @@ function cloneStatement(s: IRStatement): IRStatement {
     case 'local_assign':
       return { kind: 'local_assign', name: s.name, expr: s.expr, ...(s.id ? { id: s.id } : {}) };
     case 'return':
+      return { kind: 'return', values: s.values.slice() };
     case 'expr':
-      return { kind: s.kind, expr: s.expr };
+      return { kind: 'expr', expr: s.expr };
     case 'if_else':
       return { ...s, then: s.then.map(cloneStatement), else: s.else.map(cloneStatement) };
     case 'for_loop':

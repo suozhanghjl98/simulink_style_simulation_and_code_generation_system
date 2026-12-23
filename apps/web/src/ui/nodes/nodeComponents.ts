@@ -24,12 +24,14 @@ export const IntegratorNode = makeBlockNodeComponent('state-continuous');
 export const ZOHNode = makeBlockNodeComponent('state-latch');
 export const UnitDelayNode = makeBlockNodeComponent('state-discrete');
 export const ComputeNode = makeBlockNodeComponent('stateless');
+export const ObserverNode = makeBlockNodeComponent('observer');
 
 export const BLOCK_NODE_COMPONENTS: NodeComponentMap = Object.freeze({
   Integrator: IntegratorNode,
   ZOH: ZOHNode,
   UnitDelay: UnitDelayNode,
   Compute: ComputeNode,
+  Observer: ObserverNode,
 });
 
 /**

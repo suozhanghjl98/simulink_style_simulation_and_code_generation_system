@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useState,
   useSyncExternalStore,
   type DragEvent as ReactDragEvent,
   type ReactElement,
@@ -24,6 +25,7 @@ import type {
   Command,
   Diagnostic,
   ModelDocument,
+  SolverConfig,
 } from '@ode/contracts';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import {
@@ -51,7 +53,7 @@ import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } fro
 import { BlockNode, createNodeComponentMap, resolveNodeComponent, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
-import { ScopeController, createUPlotAdapter } from './ui/scope';
+import { ScopeController, createUPlotAdapter, probeSeriesId } from './ui/scope';
 import {
   RunController,
   createRunControlPanel,
@@ -403,9 +405,41 @@ export function createAppServices(
     });
   };
 
+  /** 求解器配置变更：写入语义并通知后端运行时配置；后端拒绝（如 h 触发 E_RATE）仅提示 */
+  const updateSolverConfig = (next: SolverConfig): void => {
+    store.dispatch({
+      kind: 'set-solver-config',
+      target: 'semantic',
+      payload: { config: next },
+    });
+    const fetcher = (globalThis as { fetch?: typeof fetch }).fetch;
+    if (typeof fetcher !== 'function') return;
+    void fetcher(`/models/${encodeURIComponent(modelId)}/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    })
+      .then(async (response) => {
+        if (response.ok) return;
+        let detail = `配置下发失败(${String(response.status)})`;
+        try {
+          const payload = (await response.json()) as { error?: unknown };
+          if (typeof payload?.error === 'string') detail = payload.error;
+        } catch {
+          // 忽略响应体解析失败
+        }
+        showNotice(detail);
+      })
+      .catch(() => {
+        // 离线环境：配置仅保存在本地语义，运行前同步模型
+      });
+  };
+
   const runPanel = createRunControlPanel(controller, {
     document: doc,
     stopTime: store.getDocument().semantic.config?.solver?.stop,
+    initialSolver: store.getDocument().semantic.config?.solver,
+    onSolverConfigChange: updateSolverConfig,
     beforeAction: async (action) => {
       if (action === 'compile' || action === 'run') await syncModel();
     },
@@ -1265,13 +1299,23 @@ function ModelSummary(props: { current: ModelDocument }): ReactElement {
   const { current } = props;
   const config = current.semantic.config;
   const probes = config?.probes ?? [];
+  const hasDiscreteSystem = current.semantic.blocks.some(
+    (block) => block.type === 'ZOH' || block.type === 'UnitDelay',
+  );
+  const stepSummary = config?.solver?.h !== undefined
+    ? String(config.solver.h)
+    : hasDiscreteSystem
+      ? '自动（取离散模块最小采样周期）'
+      : '无（纯连续系统）';
   const rows: ReadonlyArray<readonly [string, string]> = [
     ['模型名称', current.name || '(未命名)'],
     ['块 / 连线', `${String(current.semantic.blocks.length)} / ${String(current.semantic.lines.length)}`],
     ['求解器', String(config?.solver?.type ?? '-')],
-    ['步长 h', String(config?.solver?.h ?? '-')],
+    ['离散步长 h', stepSummary],
+    ['容差 AbsTol / RelTol', `${String(config?.solver?.absTol ?? config?.solver?.tolerance ?? '-')} / ${String(config?.solver?.relTol ?? '-')}`],
+    ['最小 / 最大步长', `${String(config?.solver?.minStep ?? '-')} / ${String(config?.solver?.maxStep ?? '-')}`],
     ['停止时间', String(config?.solver?.stop ?? '-')],
-    ['探针', probes.length ? probes.map((probe) => probe.name || probe.signal).join('、') : '(无)'],
+    ['观测器', probes.length ? probes.map((probe) => `${probe.name || probe.signal}${probe.group ? `[${probe.group}]` : ''}`).join('、') : '(无)'],
     ['输入边界', (current.semantic.boundaries?.inputs ?? []).length ? (current.semantic.boundaries?.inputs ?? []).join('、') : '(无)'],
   ];
   return createElement(
@@ -1318,6 +1362,70 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
   );
 }
 
+/** 观测器信号分组选择：按 group 一键显示/隐藏，也可逐条勾选 */
+function ScopeSignalGroups(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  const [, forceRender] = useState(0);
+  const catalog = services.scope.getCatalog();
+  const probes = catalog.probes;
+  if (probes.length === 0) {
+    return createElement(
+      'div',
+      { className: 'scope-groups', 'data-testid': 'scope-groups' },
+      createElement('span', { className: 'scope-groups-empty' }, '（无已连接的观测器信号）'),
+    );
+  }
+  const groups: string[] = [];
+  for (const probe of probes) {
+    const group = probe.group ?? '默认';
+    if (!groups.includes(group)) groups.push(group);
+  }
+  const refresh = (): void => forceRender((value) => value + 1);
+  return createElement(
+    'div',
+    { className: 'scope-groups', 'data-testid': 'scope-groups' },
+    ...groups.map((group) => {
+      const inGroup = probes.filter((probe) => (probe.group ?? '默认') === group);
+      const seriesIds = inGroup.map((probe) => probeSeriesId(probe));
+      const allSelected = seriesIds.every((id) => services.scope.isSelected(id));
+      return createElement(
+        'div',
+        { key: group, className: 'scope-group', 'data-group': group },
+        createElement(
+          'label',
+          { className: 'scope-group-label' },
+          createElement('input', {
+            type: 'checkbox',
+            'data-testid': `scope-group-toggle-${group}`,
+            checked: allSelected,
+            onChange: (event: { target: { checked: boolean } }) => {
+              services.scope.setGroupEnabled(group, event.target.checked);
+              refresh();
+            },
+          }),
+          `分组：${group}`,
+        ),
+        ...inGroup.map((probe) =>
+          createElement(
+            'label',
+            { key: probe.id, className: 'scope-signal-label' },
+            createElement('input', {
+              type: 'checkbox',
+              'data-testid': `scope-signal-toggle-${probe.id}`,
+              checked: services.scope.isSelected(probeSeriesId(probe)),
+              onChange: (event: { target: { checked: boolean } }) => {
+                services.scope.setProbeEnabled(probe.id, event.target.checked);
+                refresh();
+              },
+            }),
+            `${probe.label}${probe.lineId ? ` ← ${probe.lineId}` : ''}`,
+          ),
+        ),
+      );
+    }),
+  );
+}
+
 /** 结果展示页：示波器 / 节点组件预览 */
 function ResultsPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
@@ -1328,6 +1436,7 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '示波器'),
+      createElement(ScopeSignalGroups, { services }),
       createElement(ScopeHost, { services }),
       createElement(
         'p',

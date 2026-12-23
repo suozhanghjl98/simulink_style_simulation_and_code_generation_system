@@ -174,7 +174,7 @@ export function checkBlockRegistry(registry: BlockRegistry): RegistryIntegrityRe
         });
       }
     }
-    if (!spec.ports.some((p) => p.direction === 'in') || !spec.ports.some((p) => p.direction === 'out')) {
+    if (!['compute', 'observer'].includes(spec.kind) && (!spec.ports.some((p) => p.direction === 'in') || !spec.ports.some((p) => p.direction === 'out'))) {
       issues.push({
         kind: 'invalid-port',
         id: spec.id,

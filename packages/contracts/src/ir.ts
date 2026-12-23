@@ -50,6 +50,21 @@ export interface FlattenedNode {
   period?: Period;
 }
 
+/** 观测器块（Observer）：仅采样连到输入端的信号，不进入执行计划 */
+export interface FlattenedObserver {
+  blockId: string;
+  /** 连到 Observer.u 的原始连线 ID */
+  lineId: string;
+  /** 连线信号名（若声明） */
+  signal?: string;
+  /** 观测名称（缺省取 blockId） */
+  name: string;
+  /** 结果展示分组（缺省 '默认'） */
+  group: string;
+  /** 该连线源端点 */
+  from?: { block: string; port?: string };
+}
+
 /** Goto/From 展平后的直接边模型；等价的两种输入逐字段相同 */
 export interface FlattenedModel {
   nodes: FlattenedNode[];
@@ -60,6 +75,8 @@ export interface FlattenedModel {
   outputs: OutputDecl[];
   /** tag → Goto 输入源端点 ID（编译期消除，不进入执行计划） */
   gotoTags: Record<string, string>;
+  /** 观测器块声明（不进入执行计划；连线保留在 edges 以便解析生产者） */
+  observers?: FlattenedObserver[];
   blockOrder: string[];
   lineOrder: string[];
 }
@@ -92,7 +109,7 @@ export type IRStatement =
       staticallyBounded: boolean;
       boundValue?: number;
     }
-  | { kind: 'return'; expr: IRExpr }
+  | { kind: 'return'; values: IRExpr[] }
   | { kind: 'expr'; expr: IRExpr };
 
 /** 局部临时变量每次求值重建，IR 中无状态节点 */
@@ -151,11 +168,11 @@ export interface PeriodAssignment {
   source: 'explicit' | 'default' | 'gcd' | 'continuous' | 'constant';
 }
 
-/** 采样周期推断结果：T_min = k_min*h，T_i = m_i*T_min */
+/** 采样周期推断结果：T_min = k_min*h，T_i = m_i*T_min；纯连续且无离散步长时 h/T_min/k_min 缺省 */
 export interface RateInfo {
-  h: number;
-  T_min: number;
-  k_min: number;
+  h?: number;
+  T_min?: number;
+  k_min?: number;
   rateGroups: RateGroup[];
   assignments: PeriodAssignment[];
   signalPeriods: Record<string, Period>;

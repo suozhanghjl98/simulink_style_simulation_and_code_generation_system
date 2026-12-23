@@ -120,7 +120,7 @@ describe('state.ts 紧凑状态布局', () => {
     plan.tick.n = 7;
     const state = createSolverState(plan);
     expect(state.n).toBe(7);
-    expect(state.time).toBe(7 * plan.tick.h);
+    expect(state.time).toBe(7 * (plan.tick.h ?? 0));
   });
 
   it('快照是防御性副本、克隆独立、逐位比对可区分 -0', () => {

@@ -178,10 +178,12 @@ describe('四份 JSON Schema：缺字段反例给出明确路径', () => {
     expect(paths).toContain('/semantic/boundaries/constants');
   });
 
-  it('ModelDocument 缺 /semantic/config/solver/h', () => {
+  it('ModelDocument 允许缺 /semantic/config/solver/h（由离散模块自动推导步长）', () => {
     const doc = structuredClone(modelDocument) as Record<string, any>;
     delete doc.semantic.config.solver.h;
-    expect(validateModelDocument(doc).errors.map((e) => e.path)).toContain('/semantic/config/solver/h');
+    expect(validateModelDocument(doc).valid).toBe(true);
+    delete doc.semantic.config.solver.type;
+    expect(validateModelDocument(doc).errors.map((e) => e.path)).toContain('/semantic/config/solver/type');
   });
 
   it('ComputePlan 缺 /slots 与 /nodes/0/op', () => {

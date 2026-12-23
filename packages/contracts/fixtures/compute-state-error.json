@@ -11,13 +11,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return kp_tune;",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    return kp_tune"
           }
         },
         {
@@ -147,7 +141,7 @@
   ],
   "goldenApplicable": false,
   "golden": {
-    "semanticHash": "b9c79f0352f210ef31fe020980672d0d215b0acfc27cae2338e4f7ff47c61716",
+    "semanticHash": "36b859954562a0d32efdb3dfa7afade4526dec0fb3aa4bc1af955b328bc2aa8d",
     "computePlanHash": "<pending>",
     "executablePlanHash": "<pending>",
     "compilerVersion": "1.0.0-stage1",

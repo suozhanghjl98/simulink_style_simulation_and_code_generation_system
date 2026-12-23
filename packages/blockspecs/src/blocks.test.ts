@@ -5,6 +5,7 @@ import {
   BLOCK_SPEC_LIST,
   BLOCK_SPECS,
   COMPUTE_SPEC,
+  OBSERVER_SPEC,
   GEOMETRY_COLOR_KEYS,
   INTEGRATOR_SPEC,
   SAMPLE_PERIOD_CONSTRAINT,
@@ -27,26 +28,28 @@ const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
     { name: 'u', direction: 'in', type: 'real' },
     { name: 'y', direction: 'out', type: 'real' },
   ],
-  Compute: [
+  Compute: [],
+  Observer: [
     { name: 'u', direction: 'in', type: 'real' },
-    { name: 'y', direction: 'out', type: 'real' },
   ],
 };
 
 describe('BlockSpec 注册表数据', () => {
-  it('恰好覆盖四类块且 ID 唯一', () => {
-    expect(BLOCK_SPEC_LIST).toHaveLength(4);
-    expect(BLOCK_SPEC_IDS).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute']);
-    expect(new Set(BLOCK_SPEC_IDS).size).toBe(4);
+  it('恰好覆盖五类块且 ID 唯一', () => {
+    expect(BLOCK_SPEC_LIST).toHaveLength(5);
+    expect(BLOCK_SPEC_IDS).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Observer']);
+    expect(new Set(BLOCK_SPEC_IDS).size).toBe(5);
     expect(Object.keys(BLOCK_SPECS)).toEqual([...BLOCK_SPEC_IDS]);
     for (const id of BLOCK_SPEC_IDS) expect(BLOCK_SPECS[id]).toBe(BLOCK_SPEC_LIST.find((s) => s.id === id));
   });
 
   it.each([...BLOCK_SPEC_LIST])('$id 的端口签名与类别正确', (spec) => {
     expect(spec.ports).toEqual(EXPECTED_PORTS[spec.id]);
-    expect(spec.kind).toBe(spec.id === 'Compute' ? 'compute' : 'state');
-    expect(spec.isStateElement).toBe(spec.id !== 'Compute');
-    expect(spec.stateCount).toBe(spec.id === 'Compute' ? 0 : 1);
+    expect(spec.kind).toBe(
+      spec.id === 'Compute' ? 'compute' : spec.id === 'Observer' ? 'observer' : 'state',
+    );
+    expect(spec.isStateElement).toBe(spec.id === 'Integrator' || spec.id === 'ZOH' || spec.id === 'UnitDelay');
+    expect(spec.stateCount).toBe(spec.isStateElement ? 1 : 0);
     expect(typeof spec.computeKernel).toBe('string');
     expect(spec.computeKernel?.length).toBeGreaterThan(0);
   });
@@ -75,7 +78,7 @@ describe('BlockSpec 注册表数据', () => {
       expect(spec.params.properties?.ts).toBeDefined();
       expect(spec.params.properties?.ts?.oneOf).toHaveLength(2);
     }
-    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC]) {
+    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC, OBSERVER_SPEC]) {
       expect(spec.samplePeriod?.defaultAllowed).toBe(false);
       expect(spec.params.properties?.ts).toBeUndefined();
     }
@@ -141,16 +144,24 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(UNIT_DELAY_SPEC, { ts: 'default', x0: 2 }).valid).toBe(true);
   });
 
-  it('Compute 的 body 必填、端口名表可自定义但不可含几何字段', () => {
-    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;' }).valid).toBe(true);
+  it('Compute 的 body 必填，端口名数组已移除且不可含几何字段', () => {
+    expect(validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u' }).valid).toBe(true);
     expect(
-      validateBlockParams(COMPUTE_SPEC, { body: 'return u;', inputs: ['a', 'b'], outputs: ['y'] }).valid,
-    ).toBe(true);
+      validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u', inputs: ['u'], outputs: ['y'] }).valid,
+    ).toBe(false);
     const missing = validateBlockParams(COMPUTE_SPEC, {});
     expect(missing.valid).toBe(false);
     expect(missing.errors.some((e) => e.path === '/body' && e.keyword === 'required')).toBe(true);
     expect(validateBlockParams(COMPUTE_SPEC, { body: '' }).valid).toBe(false);
-    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;', inputs: [''] }).valid).toBe(false);
-    expect(validateBlockParams(COMPUTE_SPEC, { body: 'return u;', x: 10 }).valid).toBe(false);
+    expect(validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u', x: 10 }).valid).toBe(false);
+    expect(COMPUTE_SPEC.ports).toEqual([]);
+    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body']);
+  });
+
+  it('默认模块 displayName：func / ∫ / ZOH / 1/z（不改内部 id）', () => {
+    expect(BLOCK_SPECS.Integrator.displayName).toBe('∫');
+    expect(BLOCK_SPECS.Compute.displayName).toBe('func');
+    expect(BLOCK_SPECS.ZOH.displayName).toBe('ZOH');
+    expect(BLOCK_SPECS.UnitDelay.displayName).toBe('1/z');
   });
 });

@@ -11,13 +11,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "let acc = 0; if (const.N > 0) { let a = add(u, const.kp); acc = a; } else { let b = mul(u, 2); acc = b; } for (let i = 0; i < const.N; i++) { let s = add(u, 1); } return acc;",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    y = 0\n    if const.N > 0:\n        a = add(u, const.kp)\n        y = a\n    else:\n        b = mul(u, 2)\n        y = b\n    for i in range(const.N):\n        s = add(u, 1)\n    return y"
           }
         },
         {
@@ -148,7 +142,7 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "b9157c2d49648e8986df57c52a240f7d85f5be5bd1e9a909aa505da295d410dd",
+    "semanticHash": "ca238b6d68631c17779bf07a459ca1d85515b31a045b1dda2855e59c8165d6cb",
     "computePlanHash": "37b027ebc14dcac7c6342b8616551eb611a3d14c547a323b0e1842d9b79ed3a5",
     "executablePlanHash": "3aba6b1917b149696488ec50eb414b78ad5af1ece9c5603fbf79df4f185053bf",
     "compilerVersion": "1.0.0-stage1",

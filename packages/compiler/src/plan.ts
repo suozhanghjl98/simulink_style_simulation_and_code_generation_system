@@ -21,6 +21,7 @@ import type {
   Edge,
   Elaborated,
   ExecutablePlan,
+  FlattenedObserver,
   GraphEndpoint,
   InputDecl,
   InputSourceDef,
@@ -58,6 +59,7 @@ export interface PlanGraphExtras {
   outputs?: ReadonlyArray<OutputDecl | string> | Readonly<Record<string, string>>;
   inputs?: ReadonlyArray<InputDecl | string>;
   probes?: readonly Probe[];
+  observers?: readonly FlattenedObserver[];
   initialValues?: Record<string, number>;
   solverConfig?: SolverConfig;
   config?: { solver?: SolverConfig; probes?: readonly Probe[] };
@@ -847,6 +849,10 @@ function outputSpecs(graph: Elaborated, ctx: GraphContext, pc: PartitionContext)
 function rateGroupsOf(graph: Elaborated, rateInfo?: RateInfo, tick?: TickTable): RateGroup[] {
   const fromInfo = rateInfo?.rateGroups ?? graph.rateInfo?.rateGroups ?? tick?.rateGroups;
   if (fromInfo && fromInfo.length > 0) return fromInfo.map((r) => ({ ...r }));
+  // 纯连续且无离散步长：不存在离散速率组
+  const hasStep = tick?.h !== undefined || tick?.k_min !== undefined ||
+    rateInfo?.h !== undefined || graph.rateInfo?.h !== undefined;
+  if (!hasStep) return [];
   const k = tick?.k_min ?? 1;
   return [{ period: 'T_min', k, m: 1 }];
 }
@@ -1051,6 +1057,61 @@ function probePartition(
   return 'discrete';
 }
 
+function resolveProbeEdge(
+  ctx: GraphContext,
+  edgeById: Map<string, Edge>,
+  token: string,
+  from?: { block: string; port?: string },
+  toBlock?: string,
+): Edge | undefined {
+  let edge = edgeById.get(token);
+  if (edge === undefined && toBlock !== undefined) {
+    edge = ctx.edges.find((e) => e.to.id === toBlock && e.to.port === 'u');
+  }
+  if (edge === undefined && from !== undefined) {
+    edge = ctx.edges.find(
+      (e) => e.from.id === from.block && (from.port === undefined || e.from.port === from.port),
+    );
+  }
+  if (edge === undefined) {
+    const ordinal = /(\d+)$/.exec(token);
+    if (ordinal) edge = edgeById.get(`e${Number(ordinal[1])}`);
+  }
+  return edge;
+}
+
+function bindProbe(
+  graph: Elaborated,
+  ctx: GraphContext,
+  parts: readonly PartitionContext[],
+  slotOf: (t: Operand) => number,
+  input: Probe,
+): PlanProbeBinding {
+  const edgeById = new Map(ctx.edges.map((e) => [e.id, e]));
+  // GAP-04：edge.id → 生产者。T03 展平把线 id 规范化为 e<序号>，而探针
+  // 声明用的是原始线 id（如 a2/l1）；两者按规范化线序一一对应，做兼容别名。
+  const edge = resolveProbeEdge(ctx, edgeById, input.signal);
+  const ref = (edge !== undefined ? ctx.edgeProducers.get(edge.id) : undefined) ??
+    refOfToken(ctx, input.signal) ?? ctx.edgeProducers.get(input.signal);
+  const tokens = [input.signal, ...(edge !== undefined ? [edge.id] : [])];
+  const partition = probePartition(ctx, parts, tokens, ref);
+  const binding: PlanProbeBinding = {
+    id: input.id ?? input.name,
+    name: input.name,
+    signal: input.signal,
+    kind: partition,
+    partition,
+    ...(input.group !== undefined ? { group: input.group } : {}),
+  };
+  if (ref) {
+    if (ref.kind === 'source') binding.slot = ref.slot;
+    else if (ref.kind === 'node') binding.slot = slotOf(ref.id);
+    else if (ref.kind === 'constant') binding.source = `const.${ref.name}`;
+    else if (ref.kind === 'literal') binding.source = `lit:${ref.value}`;
+  }
+  return binding;
+}
+
 function buildProbes(
   graph: Elaborated,
   ctx: GraphContext,
@@ -1058,26 +1119,31 @@ function buildProbes(
   slotOf: (t: Operand) => number,
 ): PlanProbeBinding[] {
   const g = readExtras(graph);
-  const probes = g.probes ?? g.config?.probes ?? [];
+  const legacy = g.probes ?? g.config?.probes ?? [];
+  const bindings: PlanProbeBinding[] = [];
+
+  // 观测器优先：仅连到 Observer.u 的线才成为观测曲线；signal 取 lineId（展平后
+  // 按规范化边序对应 e<序号>），同时保留 from 端点用于兜底解析。
   const edgeById = new Map(ctx.edges.map((e) => [e.id, e]));
-  return probes.map((p) => {
-    // GAP-04：edge.id → 生产者。T03 展平把线 id 规范化为 e<序号>，而探针
-    // 声明用的是原始线 id（如 a2/l1）；两者按规范化线序一一对应，做兼容别名。
-    let edge = edgeById.get(p.signal);
-    if (edge === undefined) {
-      const ordinal = /(\d+)$/.exec(p.signal);
-      if (ordinal) edge = edgeById.get(`e${Number(ordinal[1])}`);
-    }
+  for (const observer of g.observers ?? []) {
+    const signal = observer.signal ?? observer.lineId;
+    const edge = resolveProbeEdge(ctx, edgeById, observer.lineId, observer.from, observer.blockId);
     const ref = (edge !== undefined ? ctx.edgeProducers.get(edge.id) : undefined) ??
-      refOfToken(ctx, p.signal) ?? ctx.edgeProducers.get(p.signal);
-    const tokens = [p.signal, ...(edge !== undefined ? [edge.id] : [])];
+      refOfToken(ctx, observer.lineId) ??
+      refOfToken(ctx, signal) ??
+      (observer.from !== undefined
+        ? refOfToken(ctx, observer.from.port !== undefined ? `${observer.from.block}:${observer.from.port}` : observer.from.block)
+        : undefined);
+    const tokens = [observer.lineId, signal, ...(edge !== undefined ? [edge.id] : [])];
     const partition = probePartition(ctx, parts, tokens, ref);
     const binding: PlanProbeBinding = {
-      id: p.id ?? p.name,
-      name: p.name,
-      signal: p.signal,
+      id: observer.blockId,
+      name: observer.name,
+      signal,
       kind: partition,
       partition,
+      blockId: observer.blockId,
+      group: observer.group,
     };
     if (ref) {
       if (ref.kind === 'source') binding.slot = ref.slot;
@@ -1085,20 +1151,33 @@ function buildProbes(
       else if (ref.kind === 'constant') binding.source = `const.${ref.name}`;
       else if (ref.kind === 'literal') binding.source = `lit:${ref.value}`;
     }
-    return binding;
-  });
+    bindings.push(binding);
+  }
+  const seen = new Set(bindings.map((b) => b.id));
+  for (const probe of legacy) {
+    const binding = bindProbe(graph, ctx, parts, slotOf, probe);
+    if (seen.has(binding.id)) continue;
+    seen.add(binding.id);
+    bindings.push(binding);
+  }
+  return bindings;
 }
 
 function buildTick(graph: Elaborated, rateInfo?: RateInfo, solver?: SolverConfig): TickTable {
   const info = rateInfo ?? graph.rateInfo;
-  const h = info?.h ?? solver?.h ?? 0.01;
+  const h = info?.h ?? solver?.h;
+  const rateGroups = rateGroupsOf(graph, info);
+  if (h === undefined) {
+    // 无离散系统：不设置离散步长，仅保留空的速率组表
+    return { rateGroups, n: 0 };
+  }
   const T_min = info?.T_min ?? h;
   const k_min = info?.k_min ?? Math.max(1, Math.round(T_min / h));
   return {
     h,
     T_min,
     k_min,
-    rateGroups: rateGroupsOf(graph, info),
+    rateGroups,
     n: 0,
   };
 }
@@ -1113,7 +1192,7 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
     ...(graph.diagnostics ?? []),
     ...(graph.partitions ?? []).flatMap((p) => p.diagnostics ?? []),
   ];
-  const solverConfig: SolverConfig = g.solverConfig ?? g.config?.solver ?? { type: 'fixed-step-euler', h: 0.01 };
+  const solverConfig: SolverConfig = g.solverConfig ?? g.config?.solver ?? { type: 'fixed-step-euler' };
   const tick = buildTick(graph, rateInfo, solverConfig);
   const parts = partitionContexts(graph, ctx);
 
@@ -1154,7 +1233,7 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
     continuousPlan: continuous,
     inputSources: buildInputSources(graph, ctx),
     probes: buildProbes(graph, ctx, parts, slotOfProbe),
-    solverConfig,
+    solverConfig: tick.h !== undefined ? { ...solverConfig, h: tick.h } : { ...solverConfig },
     ...(g.boundaries ? { boundaries: {
       inputs: [...(g.boundaries.inputs ?? [])],
       constants: { ...(g.boundaries.constants ?? {}) },

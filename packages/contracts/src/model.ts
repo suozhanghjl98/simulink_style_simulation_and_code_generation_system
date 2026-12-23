@@ -113,14 +113,28 @@ export interface SemanticConfig {
 }
 
 export interface SolverConfig {
-  /** Stage 1 唯一实现 fixed-step-euler；其余取值为 Stage 2 预留 */
+  /** 求解器类型：fixed-step-euler / odeN / ode45 / ode23 / ode113 / ode15s / ode23s / ode23t / ode23tb */
   type: SolverType;
-  /** 仿真步长 */
-  h: number;
+  /**
+   * 仿真宏步（离散步长）。缺省时由离散状态块的最小采样周期自动推导；
+   * 连续-only 模型缺省回退 0.01。显式给出时保持兼容覆盖。
+   */
+  h?: number;
   /** h 的兼容别名 */
   step?: number;
   stop?: number;
+  /** 兼容旧字段：未给出 absTol/relTol 时的绝对容差回退 */
   tolerance?: number;
+  /** 绝对容差 */
+  absTol?: number;
+  /** 相对容差 */
+  relTol?: number;
+  /** 自适应求解器步内最小步长 */
+  minStep?: number;
+  /** 自适应求解器步内最大步长 */
+  maxStep?: number;
+  /** odeN 阶数（1..4，缺省 4） */
+  order?: number;
   precisionMode?: 'strict' | 'fast';
 }
 
@@ -129,6 +143,8 @@ export interface Probe {
   signal: string;
   name: string;
   enabled?: boolean;
+  /** 结果展示分组（观测器可选） */
+  group?: string;
 }
 
 /** 纯显示契约，不参与语义哈希与编译 */

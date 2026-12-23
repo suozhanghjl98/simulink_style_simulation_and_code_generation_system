@@ -52,7 +52,7 @@
         "id": { "type": "string", "minLength": 1 },
         "type": {
           "type": "string",
-          "enum": ["Integrator", "ZOH", "UnitDelay", "Compute", "Goto", "From"]
+          "enum": ["Integrator", "ZOH", "UnitDelay", "Compute", "Goto", "From", "Observer"]
         },
         "params": {
           "type": "object",
@@ -139,16 +139,21 @@
     },
     "SolverConfig": {
       "type": "object",
-      "required": ["type", "h"],
+      "required": ["type"],
       "properties": {
         "type": {
           "type": "string",
-          "description": "Stage 1 唯一实现为 fixed-step-euler；预留 rk4 / variable-step 扩展"
+          "description": "求解器：fixed-step-euler（兼容默认）/ odeN / ode45 / ode23 / ode113 / ode15s / ode23s / ode23t / ode23tb"
         },
-        "h": { "type": "number", "exclusiveMinimum": 0, "description": "仿真步长" },
+        "h": { "type": "number", "exclusiveMinimum": 0, "description": "仿真步长；缺省由离散模块最小采样周期自动推导" },
         "step": { "type": "number", "exclusiveMinimum": 0, "description": "h 的兼容别名" },
         "stop": { "type": "number", "exclusiveMinimum": 0, "description": "停止时间" },
         "tolerance": { "type": "number", "minimum": 0 },
+        "absTol": { "type": "number", "exclusiveMinimum": 0, "description": "绝对容差" },
+        "relTol": { "type": "number", "exclusiveMinimum": 0, "description": "相对容差" },
+        "minStep": { "type": "number", "exclusiveMinimum": 0, "description": "自适应最小步长" },
+        "maxStep": { "type": "number", "exclusiveMinimum": 0, "description": "自适应最大步长" },
+        "order": { "type": "integer", "minimum": 1, "maximum": 4, "description": "odeN 阶数" },
         "precisionMode": { "type": "string", "enum": ["strict", "fast"] }
       }
     },
@@ -159,7 +164,8 @@
         "id": { "type": "string" },
         "signal": { "type": "string", "minLength": 1, "description": "连线 ID 或信号名" },
         "name": { "type": "string", "minLength": 1 },
-        "enabled": { "type": "boolean" }
+        "enabled": { "type": "boolean" },
+        "group": { "type": "string", "description": "结果展示分组" }
       }
     },
     "View": {

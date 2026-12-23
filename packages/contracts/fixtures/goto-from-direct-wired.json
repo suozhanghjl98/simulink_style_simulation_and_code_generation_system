@@ -11,13 +11,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return add(u, 1);",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    return add(u, 1)"
           }
         },
         {
@@ -79,7 +73,7 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "0a577c964c57c4eab9eea3868e2bf7dad8ce3ef5d44e63c4d79374a0582837ba",
+    "semanticHash": "5452a5ee26f36087a1aac6a9057ce0ca5df06f4e9d1298e2ccdc431fb7a27a14",
     "computePlanHash": "029b77c972852b525b295d0d5283dd9c2206f2eaeee096573ba35566aea22cd2",
     "executablePlanHash": "ad40308a2fa9ab1143402d95332678a8840a596867fc2cc9dc605351f13560a7",
     "compilerVersion": "1.0.0-stage1",

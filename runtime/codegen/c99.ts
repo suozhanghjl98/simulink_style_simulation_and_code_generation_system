@@ -637,7 +637,7 @@ function emitStep(ctx: CodegenContext, builder: CodeBuilder): void {
   builder.line('  s->n = n + 1u;');
   builder.line('}');
   const tick = executable.tick ?? executable.tickTable;
-  if (tick && Number.isFinite(tick.h) && Number.isFinite(tick.T_min)) {
+  if (tick && tick.h !== undefined && tick.T_min !== undefined && Number.isFinite(tick.h) && Number.isFinite(tick.T_min)) {
     builder.line(`/* tick: h=${formatReal(tick.h)}, T_min=${formatReal(tick.T_min)}, k_min=${tick.k_min} */`);
     builder.line('');
   }

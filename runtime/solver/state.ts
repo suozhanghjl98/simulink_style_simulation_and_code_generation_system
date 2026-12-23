@@ -120,7 +120,7 @@ export function createSolverState(
     continuous: make('continuous'),
     discrete: make('discrete'),
     zoh: make('zoh'),
-    time: n * h,
+    time: n * (h ?? 0),
     n,
   };
 }

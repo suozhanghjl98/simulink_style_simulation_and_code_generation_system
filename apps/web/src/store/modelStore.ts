@@ -21,7 +21,7 @@ export function emptyModelDocument(): ModelDocument {
       blocks: [],
       lines: [],
       boundaries: { inputs: [], constants: {} },
-      config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+      config: { solver: { type: 'fixed-step-euler' } },
     },
   };
 }

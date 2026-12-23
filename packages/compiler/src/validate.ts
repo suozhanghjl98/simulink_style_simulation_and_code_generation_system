@@ -38,6 +38,7 @@ import {
 } from '../../contracts/src/constants';
 import { createValidator, type SchemaViolation } from '../../contracts/src/schema';
 import { hasErrors, makeDiagnostic } from '../../contracts/src/diagnostics';
+import { computePortsFromBody } from '../../blockspecs/src/computePorts';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -313,12 +314,23 @@ function portDiagnostics(semantic: Semantic, registry: BlockRegistry): Diagnosti
       if (!spec) continue; // 类型错误已由 E_BLOCK_TYPE 报告，避免重复噪声
       const direction = side === 'from' ? 'out' : 'in';
       const declared = new Set<string>();
-      for (const port of spec.ports) {
-        if (port.direction === direction) declared.add(port.name);
-      }
-      // Compute 函数体导出的端口声明作为补充
-      for (const port of asArray<PortRef>((target as unknown as UnknownRecord).ports)) {
-        if (isRecord(port) && typeof port.port === 'string') declared.add(port.port);
+      if (spec.kind === 'compute') {
+        // Compute 端口由 Python 函数定义（def 参数 / return 值）派生；
+        // 无定义时回退 BlockSpec.ports（真实 Compute 为空，测试注册表可给静态端口）
+        const params = isRecord(target.params) ? target.params : {};
+        const body = typeof params.body === 'string' ? params.body : '';
+        const derived = computePortsFromBody(body);
+        if (derived) {
+          for (const name of direction === 'in' ? derived.inputs : derived.outputs) declared.add(name);
+        } else {
+          for (const port of spec.ports) {
+            if (port.direction === direction) declared.add(port.name);
+          }
+        }
+      } else {
+        for (const port of spec.ports) {
+          if (port.direction === direction) declared.add(port.name);
+        }
       }
       if (declared.size > 0 && !declared.has(ref.port)) {
         out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_DANGLING_PORT, `${append(ep, 'port')} 块 ${ref.block} 无 ${direction} 端口 ${ref.port}`, append(ep, 'port'), origin));

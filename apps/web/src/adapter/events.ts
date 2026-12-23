@@ -14,6 +14,7 @@ import type {
   ModelDocument,
 } from '@ode/contracts';
 import { quantizePoints, quantizeToGrid } from './geometry';
+import { portsForBlock } from '../../../../packages/blockspecs/src/computePorts';
 
 export interface NodeGeometryPatch {
   id: string;
@@ -114,11 +115,15 @@ export function isValidConnection(
   const sourceSpec = registry.get(types.get(connection.source) ?? '');
   const targetSpec = registry.get(types.get(connection.target) ?? '');
   if (!sourceSpec || !targetSpec) return false;
+  const paramsOf = (id: string): Record<string, unknown> =>
+    document.semantic.blocks.find((block) => block.id === id)?.params ?? {};
+  const sourcePorts = portsForBlock(sourceSpec, paramsOf(connection.source));
+  const targetPorts = portsForBlock(targetSpec, paramsOf(connection.target));
   return (
-    sourceSpec.ports.some(
+    sourcePorts.some(
       (port) => port.name === connection.sourceHandle && port.direction === 'out',
     ) &&
-    targetSpec.ports.some(
+    targetPorts.some(
       (port) => port.name === connection.targetHandle && port.direction === 'in',
     )
   );

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** T22 运行控制 UI：按钮/表单折成 cmd，诊断回显，无绘图与语义计算。 */
 import { WebSocket as WsWebSocket } from 'ws';
-import type { Diagnostic } from '@ode/contracts';
+import type { Diagnostic, SolverConfig } from '@ode/contracts';
 import { MockRuntimeServer } from './mockRuntimeServer';
 import { createRunControlPanel } from './panel';
 import { RunController } from './runController';
@@ -167,5 +167,85 @@ describe('createRunControlPanel', () => {
     expect(diagnostics.length).toBe(1);
     expect(diagnostics[0].code).toBe('E_PARAM');
     expect(controller.seq).toBe(1);
+  });
+
+  it('求解器设置：类型/容差/最小最大步长回调；非法步长区间本地拒绝', () => {
+    const changes: SolverConfig[] = [];
+    const diagnostics: Diagnostic[] = [];
+    const panel = createRunControlPanel(controller, {
+      initialSolver: { type: 'ode45', absTol: 1e-5, relTol: 1e-4, minStep: 1e-5, maxStep: 0.02 },
+      onSolverConfigChange: (config) => changes.push(config),
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    document.body.appendChild(panel.element);
+    const q = (id: string): HTMLInputElement | HTMLSelectElement =>
+      panel.element.querySelector(`[data-testid="${id}"]`) as HTMLInputElement | HTMLSelectElement;
+    expect(q('solver-type').value).toBe('ode45');
+    expect(panel.element.querySelector('[data-testid="solver-h"]')).toBeNull();
+    expect(panel.element.querySelector('[data-testid="solver-step-auto"]')?.textContent).toContain('自动');
+    expect(q('solver-abs-tol').value).toBe('0.00001');
+    expect(q('solver-rel-tol').value).toBe('0.0001');
+    expect(Array.from((q('solver-type') as HTMLSelectElement).options).map((o) => o.value)).toEqual([
+      'ode45', 'ode23', 'ode113', 'ode15s', 'ode23s', 'ode23t', 'ode23tb', 'odeN',
+    ]);
+    // 自适应求解器：容差/步长边界可用，odeN 阶数禁用
+    expect((q('solver-abs-tol') as HTMLInputElement).disabled).toBe(false);
+    expect((q('solver-rel-tol') as HTMLInputElement).disabled).toBe(false);
+    expect((q('solver-min-step') as HTMLInputElement).disabled).toBe(false);
+    expect((q('solver-max-step') as HTMLInputElement).disabled).toBe(false);
+    expect((q('solver-order') as HTMLInputElement).disabled).toBe(true);
+
+    q('solver-type').value = 'ode23';
+    q('solver-type').dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({
+      type: 'ode23', absTol: 1e-5, relTol: 1e-4, minStep: 1e-5, maxStep: 0.02,
+    });
+    expect(changes.at(-1)?.h).toBeUndefined();
+
+    // 最小步长大于最大步长：本地拒绝并回显诊断，不回调
+    q('solver-min-step').value = '0.05';
+    q('solver-min-step').dispatchEvent(new Event('change'));
+    expect(changes).toHaveLength(1);
+    expect(diagnostics.at(-1)?.code).toBe('E_PARAM');
+    expect(panel.status.textContent).toContain('最小步长');
+
+    q('solver-type').value = 'odeN';
+    q('solver-type').dispatchEvent(new Event('change'));
+    // odeN 非自适应：仅步长与阶数可用，容差/步长边界禁用
+    expect((q('solver-abs-tol') as HTMLInputElement).disabled).toBe(true);
+    expect((q('solver-rel-tol') as HTMLInputElement).disabled).toBe(true);
+    expect((q('solver-min-step') as HTMLInputElement).disabled).toBe(true);
+    expect((q('solver-max-step') as HTMLInputElement).disabled).toBe(true);
+    expect((q('solver-order') as HTMLInputElement).disabled).toBe(false);
+    q('solver-order').value = '3';
+    q('solver-order').dispatchEvent(new Event('change'));
+    const last = changes.at(-1);
+    expect(last).toMatchObject({ type: 'odeN', order: 3 });
+    expect(last?.h).toBeUndefined();
+    expect(last?.absTol).toBeUndefined();
+    expect(last?.relTol).toBeUndefined();
+    expect(last?.minStep).toBeUndefined();
+    expect(last?.maxStep).toBeUndefined();
+    panel.dispose();
+  });
+
+  it('fixed-step-euler：容差/步长边界/阶数全部禁用，界面不提供步长输入', () => {
+    const changes: SolverConfig[] = [];
+    const panel = createRunControlPanel(controller, {
+      initialSolver: { type: 'fixed-step-euler' },
+      onSolverConfigChange: (config) => changes.push(config),
+    });
+    document.body.appendChild(panel.element);
+    const q = (id: string): HTMLInputElement | HTMLSelectElement =>
+      panel.element.querySelector(`[data-testid="${id}"]`) as HTMLInputElement | HTMLSelectElement;
+    expect(panel.element.querySelector('[data-testid="solver-h"]')).toBeNull();
+    for (const id of ['solver-abs-tol', 'solver-rel-tol', 'solver-min-step', 'solver-max-step', 'solver-order']) {
+      expect((q(id) as HTMLInputElement).disabled, id).toBe(true);
+    }
+    q('solver-type').value = 'ode45';
+    q('solver-type').dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode45', absTol: 1e-6, relTol: 1e-3 });
+    expect(changes.at(-1)?.h).toBeUndefined();
+    panel.dispose();
   });
 });

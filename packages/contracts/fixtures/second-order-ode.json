@@ -25,25 +25,8 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return add(mul(const.a, x1), mul(const.b, x0));",
-            "inputs": [
-              "x1",
-              "x0"
-            ],
-            "outputs": [
-              "y"
-            ]
-          },
-          "ports": [
-            {
-              "block": "c1",
-              "port": "x1"
-            },
-            {
-              "block": "c1",
-              "port": "x0"
-            }
-          ]
+            "body": "def f(x1, x0):\n    return add(mul(const.a, x1), mul(const.b, x0))"
+          }
         }
       ],
       "lines": [
@@ -194,7 +177,7 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "fcf069961c0e876fc35d4a5e8d20137a25ed07294d76525ac908649f7e927e66",
+    "semanticHash": "52bb26d1f4f74619070bfcf5b583e8f0fa60392350a9c20802e6d0e34de101a6",
     "computePlanHash": "d1ff626406e89b250a00d55c8faabd62c5d1dec62f900251b5b06c5e204cfcc7",
     "executablePlanHash": "146fca7efe7531264465413a1d280fb27e9b5195096f87b21e11c0a879bc6abb",
     "compilerVersion": "1.0.0-stage1",

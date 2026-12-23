@@ -53,7 +53,7 @@ describe('T24-A08 流程静态展开与 W_DYNAMIC_FLOW（口径 8）', () => {
     }
 
     const f = fixture('static-flow-expand');
-    for (const body of ['return f(u);', 'while (u > 0) { let a = u; }', 'return kp_tune;']) {
+    for (const body of ['def f(u):\n    return f(u)', 'def f(u):\n    while u > 0:\n        a = u\n    return 0', 'def f(u):\n    return kp_tune']) {
       const r = compileSemantic(withBody(f.document.semantic as Semantic, body), f);
       expect(r.ok, body).toBe(false);
       const error = r.diagnostics.find((d) => d.code === 'E_COMPUTE_STATE');

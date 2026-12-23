@@ -36,7 +36,7 @@ function baseSemantic(): Semantic {
       {
         id: 'c1',
         type: 'Compute',
-        params: { body: 'let t = add(u, const.k); let y = mul(t, 2); return y;', inputs: ['u'], outputs: ['y'] },
+        params: { body: 'def f(u):\n    t = add(u, const.k)\n    y = mul(t, 2)\n    return y' },
       },
       { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 0.5 } },
     ],
@@ -72,8 +72,8 @@ function document(view?: ModelDocument['view']): ModelDocument {
 function combinationalLoop(): Semantic {
   return {
     blocks: [
-      { id: 'a1', type: 'Compute', params: { body: 'return add(u, 1);', inputs: ['u'], outputs: ['y'] } },
-      { id: 'a2', type: 'Compute', params: { body: 'return mul(u, 2);', inputs: ['u'], outputs: ['y'] } },
+      { id: 'a1', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
+      { id: 'a2', type: 'Compute', params: { body: 'def f(u):\n    return mul(u, 2)' } },
     ],
     lines: [
       { id: 'x0', from: { block: 'a1', port: 'y' }, to: { block: 'a2', port: 'u' } },
@@ -97,9 +97,7 @@ function dynamicFlow(): Semantic {
   const s = baseSemantic();
   const c = s.blocks.find((b) => b.id === 'c1')!;
   c.params = {
-    body: 'for (let i = 0; i < u; i++) { let t = add(u, 1); let s = mul(t, 2); } return 0;',
-    inputs: ['u'],
-    outputs: ['y'],
+    body: 'def f(u):\n    for i in range(u):\n        t = add(u, 1)\n        s = mul(t, 2)\n    return 0',
   };
   return s;
 }
@@ -132,7 +130,7 @@ describe('T09 compile：十步串联与 golden ComputePlan', () => {
       executablePlanHash,
       compilerVersion: COMPILER_VERSION,
     }).toEqual({
-      semanticHash: 'ed1a71929a5313d213b3864b71f8c4b9f7acc8f23e32e003ad268cb63ba015be',
+      semanticHash: '308de295122c1762115100464467333234ec2b522a2a988322c5bf6474ca4d01',
       computePlanHash: '686aea401b5d304a62c38a6db67f150e4151227c9b3c1dff571fd4dc885157c3',
       executablePlanHash: '9d0be11e27a0988c7e9eece234736868bac0cd1f2af0867ba1c8aed321364568',
       compilerVersion: '1.0.0-stage1',

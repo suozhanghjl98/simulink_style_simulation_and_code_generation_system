@@ -29,12 +29,19 @@ const forOf = (statements: readonly IRStatement[]): Extract<IRStatement, { kind:
 
 describe('可静态展开流程：无告警且展开长度确定', () => {
   it('常量条件分支内联为直线语句，常量上界循环为定界 for', () => {
-    const p = parse(
-      'let acc = 0; '
-      + 'if (const.N > 0) { let a = add(u, const.kp); acc = a; } else { let b = mul(u, 2); acc = b; } '
-      + 'for (let i = 0; i < const.N; i++) { acc = add(acc, 1); } '
-      + 'return acc;',
-    );
+    const p = parse([
+      'def f(u):',
+      '    y = 0',
+      '    if const.N > 0:',
+      '        a = add(u, const.kp)',
+      '        y = a',
+      '    else:',
+      '        b = mul(u, 2)',
+      '        y = b',
+      '    for i in range(const.N):',
+      '        y = add(y, 1)',
+      '    return y',
+    ].join('\n'));
     expect(p.violations).toEqual([]);
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(true);
@@ -56,7 +63,7 @@ describe('可静态展开流程：无告警且展开长度确定', () => {
   });
 
   it('嵌套定界循环展开长度按上界乘积确定', () => {
-    const p = parse('for (let i = 0; i < 3; i++) { for (let j = 0; j < 2; j++) { let a = add(u, 1); } } return 0;');
+    const p = parse('def f(u):\n    for i in range(3):\n        for j in range(2):\n            a = add(u, 1)\n    return 0');
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(true);
     expect(flow.expandedLength).toBe(3 * 2 * 1 + 1);
@@ -66,7 +73,7 @@ describe('可静态展开流程：无告警且展开长度确定', () => {
 
 describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编译', () => {
   it('上界为输入端口时告警并标记最坏情况槽位需求', () => {
-    const p = parse('for (let i = 0; i < u; i++) { let t = add(u, 1); let s = mul(t, 2); } return 0;');
+    const p = parse('def f(u):\n    for i in range(u):\n        t = add(u, 1)\n        s = mul(t, 2)\n    return 0');
     expect(p.violations).toEqual([]);
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(false);
@@ -85,7 +92,7 @@ describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编�
   });
 
   it('条件含输入端口时生成通用分支并告警', () => {
-    const p = parse('if (u > 0) { let a = u; } else { let b = 1; } return 0;');
+    const p = parse('def f(u):\n    if u > 0:\n        a = u\n    else://n        b = 1\n    return 0');
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(false);
     expect(flow.warningSeeds).toHaveLength(1);
@@ -94,17 +101,13 @@ describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编�
     expect(flow.maxLoopBodySlots).toBeGreaterThan(0);
   });
 
-  it('非标准 for 头即使上界为常量也视为动态', () => {
-    const p = parse('for (i = 1; i < const.N; i++) { let a = u; } return 0;');
-    expect(p.nonStandardFor).toHaveLength(1);
-    const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
-    expect(flow.unrolled).toBe(false);
-    expect(forOf(flow.statements).staticallyBounded).toBe(false);
-    expect(flow.warningSeeds).toHaveLength(1);
+  it('非 range(...) 的 for 写法报语法错误', () => {
+    const p = parse('def f(u):\n    for i in 0, 1:\n        a = u\n    return 0');
+    expect(p.violations.some((v) => v.code === 'E_BODY_SYNTAX')).toBe(true);
   });
 
   it('超出静态展开上界的常量循环退回动态，避免病态展开', () => {
-    const p = parse(`for (let i = 0; i < ${MAX_STATIC_UNROLL + 1}; i++) { let a = u; } return 0;`);
+    const p = parse(`def f(u):\n    for i in range(${MAX_STATIC_UNROLL + 1}):\n        a = u\n    return 0`);
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(false);
     expect(flow.warningSeeds).toHaveLength(1);
@@ -112,7 +115,7 @@ describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编�
   });
 
   it('循环体槽位需求按分支取两条路径的最大值', () => {
-    const p = parse('for (let i = 0; i < u; i++) { if (u > 0) { let a = add(u, 1); let b = mul(a, 2); } else { let c = u; } }');
+    const p = parse('def f(u):\n    for i in range(u):\n        if u > 0:\n            a = add(u, 1)\n            b = mul(a, 2)\n        else://n            c = u');
     const loop = forOf(p.statements);
     expect(loopBodySlotDemand(loop.body)).toBe(5); // 条件 1 + max(4, 1)
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);

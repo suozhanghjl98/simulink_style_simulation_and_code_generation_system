@@ -92,6 +92,7 @@ export const BLOCK_TYPES = [
   'Compute',
   'Goto',
   'From',
+  'Observer',
 ] as const;
 export type BlockType = (typeof BLOCK_TYPES)[number];
 
@@ -117,9 +118,38 @@ export type SourceKind = (typeof SOURCE_KINDS)[number];
 export const FRAME_STATES = ['running', 'paused', 'stopped', 'idle', 'finished'] as const;
 export type FrameState = (typeof FRAME_STATES)[number];
 
-/** Stage 1 唯一求解器；其余取值为 Stage 2 预留 */
-export const SOLVER_TYPES = ['fixed-step-euler'] as const;
+/**
+ * 求解器类型：
+ * - fixed-step-euler 为历史默认（等价 odeN order=1）；
+ * - odeN 非自适应定步长 RK（order=1..4）；
+ * - ode45 / ode23 嵌入式显式 RK；
+ * - ode113 Adams 预测-校正；
+ * - ode15s / ode23s / ode23t / ode23tb 隐式刚性求解器。
+ */
+export const SOLVER_TYPES = [
+  'fixed-step-euler',
+  'odeN',
+  'ode45',
+  'ode23',
+  'ode113',
+  'ode15s',
+  'ode23s',
+  'ode23t',
+  'ode23tb',
+] as const;
 export type SolverType = (typeof SOLVER_TYPES)[number] | (string & {});
+
+/** UI 求解器下拉选项（不含兼容别名 fixed-step-euler） */
+export const SELECTABLE_SOLVER_TYPES = [
+  'ode45',
+  'ode23',
+  'ode113',
+  'ode15s',
+  'ode23s',
+  'ode23t',
+  'ode23tb',
+  'odeN',
+] as const;
 
 export const VALUE_TYPES = ['real', 'vector', 'boolean'] as const;
 export type ValueType = (typeof VALUE_TYPES)[number];

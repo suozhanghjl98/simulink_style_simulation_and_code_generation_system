@@ -126,6 +126,20 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     return result;
   };
 
+  /** 保存模型时同步语义中的 solver 配置（求解器类型/容差/步长随文档走） */
+  const syncModelSolverConfig = (modelId: string, body: ModelDocument): void => {
+    const solver = body.semantic?.config?.solver;
+    if (!solver || typeof solver !== 'object' || typeof solver.type !== 'string') return;
+    if (solver.h !== undefined && !(solver.h > 0)) return;
+    const next: SolverConfig = { ...getConfig(modelId), ...solver };
+    // 模型未携带 h 时清除旧的手工步长，由编译器按离散模块采样周期自动推导
+    if (solver.h === undefined) {
+      delete next.h;
+      delete next.step;
+    }
+    configStore.set(modelId, next);
+  };
+
   app.get('/health', async () => ({ ok: true }));
 
   app.put<{ Params: { id: string }; Body: ModelDocument }>('/models/:id', async (request, reply) => {
@@ -133,7 +147,9 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     if (!body || !body.semantic || !Array.isArray(body.semantic.blocks)) {
       return reply.code(400).send({ error: 'ModelDocument.semantic is required' });
     }
-    return maybeCompile(store.save(request.params.id, body));
+    const saved = maybeCompile(store.save(request.params.id, body));
+    syncModelSolverConfig(request.params.id, body);
+    return saved;
   });
 
   app.post<{ Params: { id: string }; Body: ModelDocument }>('/models/:id', async (request, reply) => {
@@ -141,7 +157,9 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     if (!body || !body.semantic || !Array.isArray(body.semantic.blocks)) {
       return reply.code(400).send({ error: 'ModelDocument.semantic is required' });
     }
-    return maybeCompile(store.save(request.params.id, body));
+    const saved = maybeCompile(store.save(request.params.id, body));
+    syncModelSolverConfig(request.params.id, body);
+    return saved;
   });
 
   /** 纯视图拖动：只写 view 段，不创建编译作业 */
@@ -206,8 +224,35 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
   /** SolverConfig（type / h / 容差）下发；改 h 经 set_param 在帧边界生效并保留 E_RATE 拒绝 */
   app.put<{ Params: { id: string }; Body: SolverConfig }>('/models/:id/config', async (request, reply) => {
     const config = request.body;
-    if (!config || typeof config.type !== 'string' || !(config.h > 0)) {
-      return reply.code(400).send({ error: 'SolverConfig requires type and positive h' });
+    const supportedTypes = [
+      'fixed-step-euler', 'odeN', 'ode45', 'ode23', 'ode113', 'ode15s', 'ode23s', 'ode23t', 'ode23tb',
+    ];
+    if (
+      !config || typeof config.type !== 'string' || !supportedTypes.includes(config.type) ||
+      (config.h !== undefined && !(config.h > 0))
+    ) {
+      return reply.code(400).send({ error: 'SolverConfig requires supported type (positive h if provided)' });
+    }
+    for (const key of ['absTol', 'relTol', 'minStep', 'maxStep'] as const) {
+      const value = config[key];
+      if (value !== undefined && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+        return reply.code(400).send({
+          error: 'E_PARAM',
+          diagnostic: makeDiagnostic('E_PARAM', `SolverConfig.${key} must be a positive number`, `/${key}`),
+        });
+      }
+    }
+    if (config.minStep !== undefined && config.maxStep !== undefined && config.minStep > config.maxStep) {
+      return reply.code(400).send({
+        error: 'E_PARAM',
+        diagnostic: makeDiagnostic('E_PARAM', 'minStep must not exceed maxStep', '/minStep'),
+      });
+    }
+    if (config.order !== undefined && (!Number.isInteger(config.order) || config.order < 1 || config.order > 4)) {
+      return reply.code(400).send({
+        error: 'E_PARAM',
+        diagnostic: makeDiagnostic('E_PARAM', 'order must be an integer 1..4', '/order'),
+      });
     }
     if (config.stop !== undefined && (!Number.isFinite(config.stop) || config.stop <= 0)) {
       return reply.code(400).send({
@@ -217,7 +262,7 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     }
     const previous = getConfig(request.params.id);
     const id = runJobs.currentId;
-    if (id && previous.h !== config.h) {
+    if (id && config.h !== undefined && previous.h !== config.h) {
       const result = await runJobs.setParam(id, 'h', config.h);
       if (!result.ok) {
         return reply.code(400).send({ error: 'E_RATE', diagnostic: result.diagnostic });

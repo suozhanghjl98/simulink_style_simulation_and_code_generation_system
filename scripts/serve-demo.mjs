@@ -107,7 +107,7 @@ const server = await createApiServer({
   autoLoop: true,
   frameIntervalMs: 60,
   batchSteps: 8,
-  frameWindow: { maxSignals: 8 },
+  frameWindow: { maxSignals: 64 },
   // Fastify 启动后不可再添加路由，所有静态与观测接口必须在 listen 前注册
   beforeListen: (app, context) => {
     app.get('/api/demo-model', async () => demoDocument);
@@ -165,7 +165,7 @@ console.log(`  WebSocket: ws://${HOST}:${PORT}/ws`);
 console.log(`  模型:      ${demoDocument.name}`);
 console.log(`  语义哈希:  ${savedBody.semanticHash}`);
 console.log(`  编译作业:  ${savedBody.compileJobId ?? 'n/a'} (${server.compileJobs.get(savedBody.compileJobId)?.status ?? 'n/a'})`);
-console.log(`  探针:      ${(demoDocument.semantic.config?.probes ?? []).map((p) => p.id).join(', ') || '无'}`);
+console.log(`  观测器:    ${(demoDocument.semantic.blocks ?? []).filter((b) => b.type === 'Observer').map((b) => b.id).join(', ') || '无'}`);
 console.log('');
 console.log('  在页面上依次点击「连接运行时」和「运行」，示波器将显示单摆角度 θ 波形。');
 console.log('');

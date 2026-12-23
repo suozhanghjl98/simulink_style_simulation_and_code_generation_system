@@ -61,7 +61,7 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
       expect(key === 'ui:order' || key === 'ui:submitButtonOptions' || !key.includes(':')).toBe(true);
     }
     expect(appearanceUiSchema(ZOH_SPEC)['ui:order']).toEqual(['ts']);
-    expect(appearanceUiSchema(COMPUTE_SPEC)['ui:order']).toEqual(['body', 'inputs', 'outputs']);
+    expect(appearanceUiSchema(COMPUTE_SPEC)['ui:order']).toEqual(['body']);
     expect((appearanceUiSchema(COMPUTE_SPEC).body as Record<string, unknown>)['ui:widget']).toBe('hidden');
     dispose();
   });

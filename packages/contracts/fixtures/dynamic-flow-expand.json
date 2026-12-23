@@ -11,13 +11,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "for (let i = 0; i < u; i++) { let t = add(u, 1); let s = mul(t, 2); } return 0;",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    for i in range(u):\n        t = add(u, 1)\n        s = mul(t, 2)\n    return 0"
           }
         },
         {
@@ -148,7 +142,7 @@
   ],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "d7e759bf8a42e0dc0f49df68f876638ab3ea7a4c69399163354df7ad8d22baf8",
+    "semanticHash": "eea46e6a030cfe1092e954479306f0cdd00cad8587729ba0907d5f0b792dbf73",
     "computePlanHash": "147ef3308484921d872d2f70eca7dbffc703f601cd15d24688b88e4ef4b66402",
     "executablePlanHash": "3286aa56123dd2ddb69c25057bd5c19b62b948b1f5fd3d15ffb68498cd5072f6",
     "compilerVersion": "1.0.0-stage1",

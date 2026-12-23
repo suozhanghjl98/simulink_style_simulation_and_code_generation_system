@@ -420,6 +420,7 @@ function externalOutputRefs(graph: Elaborated): Set<string> {
     outputs?: ReadonlyArray<{ name: string; slot?: number } | string> | Readonly<Record<string, string>>;
     boundaries?: { outputs?: ReadonlyArray<{ name: string; slot?: number } | string> };
     probes?: ReadonlyArray<{ signal?: string; name?: string }>;
+    observers?: ReadonlyArray<{ signal?: string; lineId?: string; name?: string }>;
     config?: { probes?: ReadonlyArray<{ signal?: string; name?: string }> };
   };
   const addName = (name: string): void => { refs.add(`s:${name}`); };
@@ -445,6 +446,11 @@ function externalOutputRefs(graph: Elaborated): Set<string> {
   for (const probe of [...(extended.probes ?? []), ...(extended.config?.probes ?? [])]) {
     if (probe.signal !== undefined) addName(probe.signal);
     if (probe.name !== undefined) addName(probe.name);
+  }
+  for (const observer of extended.observers ?? []) {
+    if (observer.signal !== undefined) addName(observer.signal);
+    if (observer.lineId !== undefined) addName(observer.lineId);
+    if (observer.name !== undefined) addName(observer.name);
   }
   for (const state of graph.S ?? []) {
     addEndpoint(state.id, state.port);

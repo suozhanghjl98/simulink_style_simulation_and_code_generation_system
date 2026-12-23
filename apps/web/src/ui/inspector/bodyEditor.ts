@@ -41,7 +41,7 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   element.setAttribute('data-block-id', options.blockId);
 
   const label = doc.createElement('label');
-  label.textContent = '受限函数体 (params.body)';
+  label.textContent = 'Python 函数定义 (params.body)';
   const textarea = doc.createElement('textarea');
   textarea.value = options.body;
   textarea.setAttribute('data-testid', 'body-input');

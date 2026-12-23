@@ -20,6 +20,7 @@ import type {
   Edge,
   FlattenedModel,
   FlattenedNode,
+  FlattenedObserver,
   FlattenResult,
   GraphEndpoint,
   Line,
@@ -493,8 +494,34 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     if (line?.to?.port !== undefined) addPort(inputPorts, line.to.block, line.to.port);
     if (line?.from?.port !== undefined) addPort(outputPorts, line.from.block, line.from.port);
   }
+  // 观测器：只收集连到 Observer.u 的线，不进入节点表与计算图；
+  // 其连线仍保留在 edges 中，以便探针解析生产者。
+  const observers: FlattenedObserver[] = [];
+  const observerBlocks = blocks
+    .filter((block) => block && block.type === 'Observer')
+    .slice()
+    .sort((a, b) => blockKey(a).localeCompare(blockKey(b)));
+  for (const block of observerBlocks) {
+    const incoming = flatLines
+      .filter((line) => line?.to?.block === block.id && line?.to?.port === 'u')
+      .sort((a, b) => compareText(String(a.id ?? ''), String(b.id ?? '')));
+    const line = incoming[0];
+    if (!line) continue;
+    const params = (block.params ?? {}) as Record<string, unknown>;
+    const rawName = typeof params.name === 'string' ? params.name.trim() : '';
+    const rawGroup = typeof params.group === 'string' ? params.group.trim() : '';
+    observers.push({
+      blockId: block.id,
+      lineId: String(line.id ?? ''),
+      ...(line.signal !== undefined ? { signal: line.signal } : {}),
+      name: rawName !== '' ? rawName : block.id,
+      group: rawGroup !== '' ? rawGroup : '默认',
+      from: { block: line.from.block, ...(line.from.port !== undefined ? { port: line.from.port } : {}) },
+    });
+  }
+
   const kept = blocks
-    .filter((block) => block && block.type !== 'Goto' && block.type !== 'From')
+    .filter((block) => block && block.type !== 'Goto' && block.type !== 'From' && block.type !== 'Observer')
     .slice()
     .sort((a, b) => blockKey(a).localeCompare(blockKey(b)));
   const nodes: FlattenedNode[] = kept.map((block) => {
@@ -519,6 +546,7 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     outputs,
     // 展平后无残留 Goto tag；该元数据不进入执行计划，且保证两种等价输入逐字段相同
     gotoTags: {},
+    ...(observers.length > 0 ? { observers } : {}),
     blockOrder: nodes.map((node) => node.id),
     lineOrder: edges.map((edge) => edge.id),
   };

@@ -162,8 +162,8 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
   for (const node of computeNodes(flattened)) {
     const blockId = node.id;
     const params = node.params ?? {};
-    const inputs = portNames(flattened, node, 'in');
-    const outputs = portNames(flattened, node, 'out');
+    const legacyInputs = portNames(flattened, node, 'in');
+    const legacyOutputs = portNames(flattened, node, 'out');
     const source = findBodySource(params);
     const path = `/semantic/blocks/${(flattened.nodes ?? []).indexOf(node)}/params/${source?.key ?? 'body'}`;
 
@@ -178,13 +178,27 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
         constantsUsed: [],
         inputsUsed: [],
         nonStandardFor: [],
+        inputs: [],
+        outputs: [],
       };
+    } else if (source.structured !== undefined) {
+      // 结构化 IR 输入沿用节点/边表推导的端口
+      const ctx = {
+        blockId,
+        constants,
+        inputs: legacyInputs,
+        outputs: legacyOutputs,
+        tunableNames,
+        registry,
+      };
+      parsed = normalizeStatements(source.structured, ctx);
     } else {
-      const ctx = { blockId, constants, inputs, tunableNames, registry };
-      parsed = source.structured !== undefined
-        ? normalizeStatements(source.structured, ctx)
-        : parseBody(source.text ?? '', ctx);
+      // 文本函数定义：输入/输出端口由 def 参数与 return 值派生
+      const ctx = { blockId, constants, inputs: [], tunableNames, registry };
+      parsed = parseBody(source.text ?? '', ctx);
     }
+    const inputs = parsed.inputs;
+    const outputs = parsed.outputs;
 
     const errors = violationsToDiagnostics(parsed, path, blockId);
     diagnostics.push(...errors);

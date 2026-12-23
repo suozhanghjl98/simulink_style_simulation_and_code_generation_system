@@ -7,7 +7,7 @@
 import { createElement } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import type { PortSpec } from '@ode/contracts';
-import { portHandleId, portsByDirection } from '../palette/ports';
+import { portHandleId } from '../palette/ports';
 import { defaultIconFor } from '../palette/paletteItems';
 import type { BlockNodeProps } from './types';
 
@@ -31,7 +31,9 @@ function portHandle(port: PortSpec): ReactNode {
 /** 四类块共用的节点渲染器：图标 + 类型名 + 输入/输出端口行 */
 export function BlockNode(props: BlockNodeProps): ReactElement {
   const { spec, node } = props;
-  const { inputs, outputs } = portsByDirection(spec);
+  const ports = node.ports ?? spec.ports;
+  const inputs = ports.filter((port) => port.direction === 'in');
+  const outputs = ports.filter((port) => port.direction === 'out');
   const variant = props.variant ?? spec.kind;
   return createElement(
     'div',
@@ -51,7 +53,7 @@ export function BlockNode(props: BlockNodeProps): ReactElement {
         { className: 'block-node-icon', 'aria-hidden': true },
         props.icon ?? defaultIconFor(spec),
       ),
-      createElement('span', { className: 'block-node-label' }, spec.id),
+      createElement('span', { className: 'block-node-label' }, spec.displayName ?? spec.id),
       createElement('span', { className: 'block-node-role' }, spec.codegen.role ?? ''),
     ),
     createElement(

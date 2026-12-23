@@ -58,6 +58,47 @@ export const PERIOD_PARAM_KEYS = [
 const STATE_TYPES: ReadonlySet<string> = new Set(['ZOH', 'UnitDelay']);
 const ALIAS_TYPES: ReadonlySet<string> = new Set(['Goto', 'From']);
 export const CONTINUOUS_PERIOD: Period = 'continuous';
+/** 无法从离散模块推导步长时的默认宏步（连续-only 或全部 default） */
+export const DEFAULT_SOLVER_H = 0.01;
+
+/** 两个正采样周期的最大公约步长（浮点容差，0.02/0.03 → 0.01） */
+export function gcdSampleTimes(a: number, b: number): number {
+  let x = Math.max(a, b);
+  let y = Math.min(a, b);
+  if (!(x > 0) || !(y > 0)) return 0;
+  for (let i = 0; i < 100; i += 1) {
+    const q = Math.round(x / y);
+    const r = Math.abs(x - q * y);
+    if (r <= 1e-9 * Math.max(1, x)) return y;
+    x = y;
+    y = r;
+    if (!(y > 0)) return x;
+  }
+  return y;
+}
+
+/**
+ * 由离散系统自身的采样周期推导基本步长：
+ * ZOH/UnitDelay 的显式数值 ts 取“最大公约步长”（多周期情形即最小公步长）；
+ * 没有显式数值周期（连续-only / 全 default）时回退 DEFAULT_SOLVER_H。
+ */
+export function deriveDiscreteStep(nodes: readonly FlattenedNode[]): number | undefined {
+  const periods: number[] = [];
+  for (const node of nodes) {
+    if (!STATE_TYPES.has(node.type)) continue;
+    const spec = readPeriodSpec(node);
+    if (spec.kind === 'numeric' && Number.isFinite(spec.value) && spec.value > 0) {
+      periods.push(spec.value);
+    }
+  }
+  if (periods.length === 0) return undefined;
+  let step = periods[0];
+  for (let i = 1; i < periods.length; i += 1) {
+    step = gcdSampleTimes(step, periods[i]);
+    if (!(step > 0)) return undefined;
+  }
+  return step;
+}
 
 type PeriodValue =
   | { kind: 'discrete'; k: number }
@@ -197,7 +238,43 @@ export function inferRates(
   const nodes: FlattenedNode[] = flattened.nodes ?? [];
   const edges: Edge[] = flattened.edges ?? [];
   const solver = flattened.config?.solver;
-  const h = options.h ?? solver?.h ?? solver?.step ?? 0;
+  const explicitH = options.h ?? solver?.h ?? solver?.step;
+  const derivedH = deriveDiscreteStep(nodes);
+  const hasDiscreteState = nodes.some((node) => STATE_TYPES.has(node.type));
+  // 纯连续且未显式给 h：不存在离散系统，也不产生任何离散步长（tick.h 缺省）。
+  if (explicitH === undefined && derivedH === undefined && !hasDiscreteState) {
+    const assignments: PeriodAssignment[] = [...nodes]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((node) => ({
+        nodeId: node.id,
+        period: CONTINUOUS_PERIOD,
+        k: 0,
+        source: node.type === 'Integrator' ? 'continuous' : 'continuous',
+      }));
+    const signalPeriods: Record<string, Period> = {};
+    for (const node of nodes) {
+      signalPeriods[node.id] = CONTINUOUS_PERIOD;
+      for (const port of node.outputs ?? []) {
+        signalPeriods[endpointKey({ id: node.id, port })] = CONTINUOUS_PERIOD;
+      }
+    }
+    for (const edge of edges) {
+      for (const key of [edge.id, edge.signal, endpointKey(edge.from), endpointKey(edge.to)]) {
+        if (key) signalPeriods[key] = CONTINUOUS_PERIOD;
+      }
+    }
+    return {
+      ok: true,
+      diagnostics,
+      rateInfo: {
+        rateGroups: [],
+        assignments,
+        signalPeriods,
+        diagnostics,
+      },
+    };
+  }
+  const h = explicitH !== undefined ? explicitH : (derivedH ?? DEFAULT_SOLVER_H);
   const nodeIndexById = new Map<string, number>();
   const nodeById = new Map<string, FlattenedNode>();
   nodes.forEach((node, i) => {

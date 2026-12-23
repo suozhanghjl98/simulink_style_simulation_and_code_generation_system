@@ -58,7 +58,7 @@ function setup(respond?: (body: string) => readonly Diagnostic[]) {
     inspector = createInspector({
       spec: COMPUTE_SPEC,
       blockId: 'c1',
-      params: { body: COMPUTE_BODY, inputs: ['u'], outputs: ['y'] },
+      params: { body: COMPUTE_BODY },
       adapter,
       dispatch: (cmd) => commands.push(cmd),
       diagnostics: backend,
@@ -85,7 +85,7 @@ function mountOwned(overrides: Partial<Parameters<typeof createInspector>[0]> = 
     inspector = createInspector({
       spec: COMPUTE_SPEC,
       blockId: 'c1',
-      params: { body: COMPUTE_BODY, inputs: ['u'], outputs: ['y'] },
+      params: { body: COMPUTE_BODY },
       adapter,
       dispatch: (cmd) => commands.push(cmd),
       ...overrides,
@@ -110,8 +110,9 @@ describe('createInspector / 诊断定位', () => {
   it('每条诊断由 origin 唯一定位到视图节点/端口，path 用于字段', () => {
     const { adapter, inspector, dispose } = setup();
     expect(inspector.paramPanel.schema).toBe(COMPUTE_SPEC.params);
-    expect(inspector.paramPanel.element.querySelector('[id^="root_inputs"]')).not.toBeNull();
-    expect(inspector.paramPanel.element.querySelector('[id^="root_outputs"]')).not.toBeNull();
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body']);
+    expect(inspector.paramPanel.element.querySelector('[id^="root_inputs"]')).toBeNull();
+    expect(inspector.paramPanel.element.querySelector('[id^="root_outputs"]')).toBeNull();
     expect(inspector.bodyEditor?.getBody()).toBe(COMPUTE_BODY);
     const diagnostics = mockDiagnostics();
     const expected = [
@@ -121,7 +122,7 @@ describe('createInspector / 诊断定位', () => {
       { nodeId: 'c1', port: undefined, field: 'body' },
     ];
     diagnostics.forEach((d, i) => {
-      const location = resolveDiagnosticLocation(d, adapter, ['body', 'inputs', 'outputs']);
+      const location = resolveDiagnosticLocation(d, adapter, ['body']);
       expect(location.resolved).toBe(true);
       expect(location.node?.id).toBe(expected[i].nodeId);
       expect(location.port).toBe(expected[i].port);
@@ -192,7 +193,7 @@ describe('createInspector / 诊断定位', () => {
   it('只读身份行显示块 ID 与类型；未提供 onLabelChange 时不显示显示名称输入', () => {
     const { inspector, dispose } = mountOwned();
     const identity = inspector.element.querySelector('[data-testid="block-identity"]');
-    expect(identity?.textContent).toBe('块 ID：c1 · 类型：Compute');
+    expect(identity?.textContent).toBe('块 ID：c1 · 类型：func');
     expect(inspector.element.querySelector('[data-testid="block-label-input"]')).toBeNull();
     dispose();
   });
@@ -225,80 +226,37 @@ describe('createInspector / 诊断定位', () => {
     dispose();
   });
 
-  it('setParams 同值 no-op 不打断焦点；不同值同步参数表单与函数体且不产生 Command', () => {
+  it('setParams 同值 no-op 不打断焦点；不同值同步函数体且不产生 Command', () => {
     const { commands, inspector, dispose } = mountOwned();
     const editor = inspector.bodyEditor!;
     const bodyInput = editor.textarea;
-    const firstInput = inspector.paramPanel.element.querySelector('#root_inputs_0') as HTMLInputElement;
-    firstInput.focus();
-    act(() => inspector.setParams({ body: COMPUTE_BODY, inputs: ['u'], outputs: ['y'] }));
-    expect(inspector.paramPanel.element.querySelector('#root_inputs_0')).toBe(firstInput);
-    expect(document.activeElement).toBe(firstInput);
-    expect(editor.textarea).toBe(bodyInput);
-    expect(commands).toEqual([]);
-
-    const newBody = 'y = add(u, 2);';
-    act(() =>
-      inspector.setParams({ body: newBody, inputs: ['u', 'v'], outputs: ['y', 'z'] }),
-    );
-    expect(commands).toEqual([]);
-    expect(editor.textarea).toBe(bodyInput);
-    expect(editor.getBody()).toBe(newBody);
-    expect(
-      (inspector.paramPanel.element.querySelector('#root_inputs_1') as HTMLInputElement).value,
-    ).toBe('v');
-    expect(
-      (inspector.paramPanel.element.querySelector('#root_outputs_1') as HTMLInputElement).value,
-    ).toBe('z');
-
-    // 仅外部更新 inputs 且 body 未变：textarea 节点与选区保持不变
     bodyInput.focus();
     bodyInput.setSelectionRange(3, 5);
-    act(() =>
-      inspector.setParams({ body: newBody, inputs: ['u', 'v', 'w'], outputs: ['y', 'z'] }),
-    );
+    act(() => inspector.setParams({ body: COMPUTE_BODY }));
+    expect(commands).toEqual([]);
     expect(editor.textarea).toBe(bodyInput);
+    expect(document.activeElement).toBe(bodyInput);
     expect(bodyInput.selectionStart).toBe(3);
     expect(bodyInput.selectionEnd).toBe(5);
-    expect(editor.getBody()).toBe(newBody);
+
+    const newBody = 'def f(u):\n    return add(u, 2)\n';
+    act(() => inspector.setParams({ body: newBody }));
     expect(commands).toEqual([]);
+    expect(editor.textarea).toBe(bodyInput);
+    expect(editor.getBody()).toBe(newBody);
+    expect(bodyInput.selectionStart).toBe(3);
+    expect(bodyInput.selectionEnd).toBe(5);
     dispose();
   });
 
-  it('Compute 的 inputs/outputs 数组可增删改，修改产生 set-param 语义 Command', () => {
-    const { commands, inspector, dispose } = mountOwned();
+  it('Compute 参数面板只保留 body，不再渲染 inputs/outputs 端口名字段', () => {
+    const { inspector, dispose } = mountOwned();
     const panel = inspector.paramPanel.element;
-    const item0 = panel.querySelector('#root_inputs_0') as HTMLInputElement;
-    setInputValue(item0, 'v');
-    expect(commands.at(-1)).toMatchObject({
-      kind: 'set-param',
-      target: 'semantic',
-      payload: { blockId: 'c1', params: { inputs: ['v'], outputs: ['y'], body: COMPUTE_BODY } },
-    });
-
-    // 新增项初始为空串（不满足 minLength 1 → 不 dispatch），填入合法值后 dispatch
-    act(() => {
-      (panel.querySelector('#root_inputs__add') as HTMLButtonElement).click();
-    });
-    const added = panel.querySelector('#root_inputs_1') as HTMLInputElement;
-    expect(added).not.toBeNull();
-    const before = commands.length;
-    setInputValue(added, 'w');
-    expect(commands.length).toBe(before + 1);
-    expect(commands.at(-1)).toMatchObject({
-      kind: 'set-param',
-      target: 'semantic',
-      payload: { blockId: 'c1', params: { inputs: ['v', 'w'] } },
-    });
-
-    act(() => {
-      (panel.querySelector('#root_outputs_0__remove') as HTMLButtonElement).click();
-    });
-    expect(commands.at(-1)).toMatchObject({
-      kind: 'set-param',
-      target: 'semantic',
-      payload: { blockId: 'c1', params: { inputs: ['v', 'w'], outputs: [] } },
-    });
+    expect(panel.querySelector('#root_inputs')).toBeNull();
+    expect(panel.querySelector('#root_outputs')).toBeNull();
+    expect(panel.querySelector('#root_inputs__add')).toBeNull();
+    expect(panel.querySelector('#root_outputs__add')).toBeNull();
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body']);
     dispose();
   });
 

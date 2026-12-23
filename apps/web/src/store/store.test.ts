@@ -650,7 +650,7 @@ describe('add-block 视图字段复制', () => {
       target: 'both',
       payload: {
         id: 'b9',
-        block: { id: 'b9', type: 'Compute', params: { body: 'y = u', inputs: ['u'], outputs: ['y'] } },
+        block: { id: 'b9', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
         node: {
           x: 300,
           y: 400,
@@ -677,9 +677,7 @@ describe('add-block 视图字段复制', () => {
       collapsed: true,
     });
     expect(store.getSemantic().blocks.find((item) => item.id === 'b9')?.params).toEqual({
-      body: 'y = u',
-      inputs: ['u'],
-      outputs: ['y'],
+      body: 'def f(u):\n    return u',
     });
     expect(store.getHistory().undo).toHaveLength(1);
     store.undo();

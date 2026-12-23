@@ -13,11 +13,18 @@ const stage: ElaborateBodyStage = elaborateBody;
 const staticCtx = () => ({ constants: { N: 4, kp: 2.5 }, registry });
 
 const STATIC_BODY = [
-  'let acc = 0;',
-  'if (const.N > 0) { let a = add(u, const.kp); acc = a; } else { let b = mul(u, 2); acc = b; }',
-  'for (let i = 0; i < const.N; i++) { acc = add(acc, 1); }',
-  'return acc;',
-].join(' ');
+  'def f(u):',
+  '    y = 0',
+  '    if const.N > 0:',
+  '        a = add(u, const.kp)',
+  '        y = a',
+  '    else:',
+  '        b = mul(u, 2)',
+  '        y = b',
+  '    for i in range(const.N):',
+  '        y = add(y, 1)',
+  '    return y',
+].join('\n');
 
 describe('elaborateBody：可静态展开的分支与循环无告警且展开长度确定', () => {
   it('冻结签名产出 bodies / opNodes / statements / warnings', () => {
@@ -62,7 +69,15 @@ describe('elaborateBody：不可确定的循环产生 W_DYNAMIC_FLOW 且 IR 仍�
     const flat = makeFlat({
       id: 'c1',
       inputs: ['u'],
-      params: { body: 'for (let i = 0; i < u; i++) { let t = add(u, 1); let s = mul(t, 2); } return 0;' },
+      params: {
+        body: [
+          'def f(u):',
+          '    for i in range(u):',
+          '        t = add(u, 1)',
+          '        s = mul(t, 2)',
+          '    return 0',
+        ].join('\n'),
+      },
     });
     const r = stage(flat, registry);
     expect(r.ok).toBe(true);
@@ -86,7 +101,7 @@ describe('elaborateBody：不可确定的循环产生 W_DYNAMIC_FLOW 且 IR 仍�
   it('不可判定分支同样只发警告', () => {
     const flat = makeFlat({
       id: 'c1', inputs: ['u'],
-      params: { body: 'if (u > 0) { let a = u; } else { let b = 1; } return 0;' },
+      params: { body: 'def f(u):\n    if u > 0:\n        a = u\n    else:\n        b = 1\n    return 0' },
     });
     const r = stage(flat, registry);
     expect(r.ok).toBe(true);
@@ -97,7 +112,7 @@ describe('elaborateBody：不可确定的循环产生 W_DYNAMIC_FLOW 且 IR 仍�
 
 describe('elaborateBody：编译器常量边界（E_COMPUTE_STATE）', () => {
   it('函数体内引用非编译器常量被拒绝', () => {
-    const flat = makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'return kp_tune;' } });
+    const flat = makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'def f(u):\n    return kp_tune' } });
     const r = stage(flat, registry);
     expect(r.ok).toBe(false);
     const d = r.diagnostics.find((x) => x.code === DIAGNOSTIC_CODES.E_COMPUTE_STATE);
@@ -109,7 +124,7 @@ describe('elaborateBody：编译器常量边界（E_COMPUTE_STATE）', () => {
   });
 
   it('可调量未声明为输入端口被拒绝', () => {
-    const flat = makeFlat({ id: 'c1', params: { body: 'return u;' } });
+    const flat = makeFlat({ id: 'c1', params: { body: 'def f(x):\n    return u' } });
     const r = stage(flat, registry);
     expect(r.ok).toBe(false);
     expect(r.diagnostics.find((d) => d.code === DIAGNOSTIC_CODES.E_COMPUTE_STATE)?.message)
@@ -118,11 +133,11 @@ describe('elaborateBody：编译器常量边界（E_COMPUTE_STATE）', () => {
 
   it('持久变量 / 递归 / I/O / 隐式时间访问一律 E_COMPUTE_STATE', () => {
     const cases = [
-      'static x = 0; return 0;',
-      'printf(u); return 0;',
-      'return t;',
-      'return f(u);',
-      'while (u > 0) { let a = u; }',
+      'def f(u):\n    static x = 0\n    return 0',
+      'def f(u):\n    printf(u)\n    return 0',
+      'def f(u):\n    return t',
+      'def f(u):\n    return f(u)',
+      'def f(u):\n    while u > 0:\n        a = u\n    return 0',
     ];
     for (const body of cases) {
       const r = stage(makeFlat({ id: 'c1', inputs: ['u'], params: { body } }), registry);
@@ -132,7 +147,7 @@ describe('elaborateBody：编译器常量边界（E_COMPUTE_STATE）', () => {
   });
 
   it('算子签名不符（mock FunctionSpec）判为错误', () => {
-    const r = stage(makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'return add(u);' } }), registry);
+    const r = stage(makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'def f(u):\n    return add(u)' } }), registry);
     expect(r.ok).toBe(false);
     expect(r.diagnostics.some((d) => d.code === 'E_BODY_OPERATOR')).toBe(true);
   });
@@ -142,7 +157,7 @@ describe('elaborateBody：局部临时变量每次求值重建，IR 中无状态
   it('只有 local_assign / return 语句，opNodes 无 state-output', () => {
     const flat = makeFlat({
       id: 'c1', inputs: ['u'],
-      params: { body: 'let a = 0; a = add(a, u); let b = mul(a, const.kp); return b;' },
+      params: { body: 'def f(u):\n    a = 0\n    a = add(a, u)\n    b = mul(a, const.kp)\n    return b' },
     });
     const r = stage(flat, registry);
     expect(r.ok).toBe(true);
@@ -155,24 +170,25 @@ describe('elaborateBody：局部临时变量每次求值重建，IR 中无状态
 });
 
 describe('elaborateBody：端口推导、结构化输入、确定性与顺序', () => {
-  it('输入端口由 params.inputs、节点 inputs 与展平边表合并推导', () => {
+  it('输入/输出端口由 def 参数与 return 值派生（多输入多输出）', () => {
     const flat = makeFlat({
       id: 'c1',
-      inputs: ['u'],
-      params: { body: 'return add(u, v);', inputs: ['w'] },
+      inputs: [],
+      params: { body: 'def mix(a, b):\n    s = add(a, b)\n    return s, mul(b, 2)' },
     });
-    flat.edges.push({ id: 'l1', from: { id: 'src', port: 'o' }, to: { id: 'c1', port: 'v' }, period: 'T_min' });
+    flat.edges.push({ id: 'l1', from: { id: 'src', port: 'o' }, to: { id: 'c1', port: 'b' }, period: 'T_min' });
     const r = stage(flat, registry);
     expect(r.ok).toBe(true);
-    expect(r.bodies.c1!.inputs).toEqual(['u', 'v', 'w']);
+    expect(r.bodies.c1!.inputs).toEqual(['a', 'b']);
+    expect(r.bodies.c1!.outputs).toEqual(['s', 'y2']);
   });
 
   it('结构化 IRStatement[] 输入同样产出算子节点与语句序列', () => {
     const raw: IRStatement[] = [
       { kind: 'local_assign', name: 'a', expr: { kind: 'call', op: 'add', args: [{ kind: 'input', port: 'u' }, { kind: 'constant', name: 'kp' }] } },
-      { kind: 'return', expr: { kind: 'local', name: 'a' } },
+      { kind: 'return', values: [{ kind: 'local', name: 'a' }] },
     ];
-    const r = stage(makeFlat({ id: 'c1', inputs: ['u'], params: { statements: raw } }), registry);
+    const r = stage(makeFlat({ id: 'c1', inputs: ['u'], outputs: ['y'], params: { statements: raw } }), registry);
     expect(r.ok).toBe(true);
     expect(r.statements).toEqual(raw);
     expect(r.opNodes.some((n) => n.kind === 'operator' && n.op === 'add')).toBe(true);
@@ -184,8 +200,8 @@ describe('elaborateBody：端口推导、结构化输入、确定性与顺序', 
   });
 
   it('多个 Compute 按规范化 blockOrder 顺序产出', () => {
-    const flat = makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'return u;' } });
-    flat.nodes.push({ id: 'c2', type: 'Compute', params: { body: 'return add(u, 1);' }, inputs: ['u'], outputs: [] });
+    const flat = makeFlat({ id: 'c1', inputs: ['u'], params: { body: 'def f(u): return u' } });
+    flat.nodes.push({ id: 'c2', type: 'Compute', params: { body: 'def g(u): return add(u, 1)' }, inputs: ['u'], outputs: [] });
     flat.blockOrder = ['c2', 'c1'];
     const r = stage(flat, registry);
     expect(Object.keys(r.bodies)).toEqual(['c2', 'c1']);

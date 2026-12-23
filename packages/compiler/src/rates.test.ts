@@ -177,7 +177,7 @@ describe('T05 inferRates — T_min / 2T_min / 3T_min / default 组合与 gcd 传
       ['3*T_min', 3, 3],
       ['4*T_min', 4, 4],
     ]);
-    expect(info.rateGroups.every((g) => g.k === (g.m ?? 0) * info.k_min)).toBe(true);
+    expect(info.rateGroups.every((g) => g.k === (g.m ?? 0) * (info.k_min ?? 0))).toBe(true);
     expect(dueRateGroups(6, info).map((g) => g.k)).toEqual([1, 2, 3]);
     expect(dueRateGroups(4, info).map((g) => g.k)).toEqual([1, 2, 4]);
     expect(dueRateGroups(0, info).map((g) => g.k)).toEqual([1, 2, 3, 4]);
@@ -388,7 +388,7 @@ describe('T05 inferRates — 改 h 后 k_min 重算且整除性被校验', () =>
       [15, 3],
     ]);
     expect(assignmentsByNode(second).d3).toMatchObject({ period: '3*T_min', k: 15, m: 3 });
-    expect(second.rateGroups.every((g) => g.k === (g.m ?? 0) * second.k_min)).toBe(true);
+    expect(second.rateGroups.every((g) => g.k === (g.m ?? 0) * (second.k_min ?? 0))).toBe(true);
     expect(dueRateGroups(15, second).map((g) => g.k)).toEqual([5, 15]);
 
     const explicitTmin = inferRates(base(), { h: 0.002, T_min: 0.01 }).rateInfo!;

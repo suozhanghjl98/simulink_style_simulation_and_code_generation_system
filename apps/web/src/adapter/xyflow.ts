@@ -56,6 +56,8 @@ import type { AdapterEvent, NodeGeometryPatch } from './events';
 export interface FlowNodeData extends Record<string, unknown> {
   label: string;
   blockType: string;
+  /** 画布中心类型标签（UI 显示名） */
+  typeLabel?: string;
   /** selector 的 CanvasNodeData 用 `type` 承载块类型，此处做兼容读取 */
   type?: string;
   ports: PortSpec[];
@@ -127,7 +129,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       lineClassName: 'ode-resize-line',
     }),
     // 模块自身的固有标签（类型/功能）居中；用户设置的显示名称在最下方
-    createElement('span', { className: 'ode-block-type' }, flow.blockType),
+    createElement('span', { className: 'ode-block-type' }, flow.typeLabel ?? flow.blockType),
     createElement('span', { className: 'ode-block-label' }, flow.label),
     ...ports.flatMap((port) => {
       const isOut = port.direction === 'out';
@@ -252,6 +254,7 @@ export function toFlowNodes(
       data: {
         label: data.label ?? node.id,
         blockType: data.blockType ?? data.type ?? '',
+        ...(typeof data.typeLabel === 'string' ? { typeLabel: data.typeLabel } : {}),
         ports: node.ports,
         anchors: portAnchors(node.ports, rect.w, rect.h),
         width: rect.w,

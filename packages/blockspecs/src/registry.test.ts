@@ -28,7 +28,7 @@ function cloneFunction(id: string, patch: Partial<FunctionSpec>): FunctionSpec {
 }
 
 describe('注册表查询 API', () => {
-  it('get / has / list 对四类块生效，未知 ID 返回 undefined', () => {
+  it('get / has / list 对全部块生效，未知 ID 返回 undefined', () => {
     for (const id of BLOCK_SPEC_IDS) {
       expect(blockRegistry.has(id)).toBe(true);
       expect(hasBlockSpec(id)).toBe(true);
@@ -37,7 +37,7 @@ describe('注册表查询 API', () => {
     }
     expect(getBlockSpec('NotABlock')).toBeUndefined();
     expect(hasBlockSpec('NotABlock')).toBe(false);
-    expect(listBlockSpecs()).toHaveLength(4);
+    expect(listBlockSpecs()).toHaveLength(5);
     expect(listBlockSpecs().map((s) => s.id)).toEqual([...BLOCK_SPEC_IDS]);
   });
 

@@ -56,6 +56,10 @@ export interface ProbeDescriptor {
   label: string;
   /** probe.signal，指向 semantic.lines[].id */
   lineId?: string;
+  /** 规范曲线 id 覆盖（观测器块用块 ID 作为帧信号 id） */
+  seriesId?: string;
+  /** 结果展示分组（缺省「默认」） */
+  group?: string;
   enabled: boolean;
 }
 

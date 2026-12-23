@@ -120,6 +120,12 @@ function planGraphExtras(
     maxLoopBodySlots = Math.max(maxLoopBodySlots ?? 0, body.maxLoopBodySlots);
   }
 
+  const observerProbes = (flat.observers ?? []).map((observer) => ({
+    id: observer.blockId,
+    name: observer.name,
+    signal: observer.signal ?? observer.lineId,
+    group: observer.group,
+  }));
   return {
     constants,
     outputs,
@@ -130,7 +136,8 @@ function planGraphExtras(
       constants,
     },
     config,
-    probes: config?.probes ?? [],
+    probes: [...observerProbes, ...(config?.probes ?? [])],
+    ...(flat.observers && flat.observers.length > 0 ? { observers: flat.observers } : {}),
     solverConfig: config?.solver,
     initialValues,
     flowWarnings: warnings,

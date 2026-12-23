@@ -39,6 +39,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string" },
+        "group": { "type": "string" },
         "t": { "type": "array", "items": { "type": "number" } },
         "v": { "type": "array", "items": { "type": "number" } },
         "min": { "type": "array", "items": { "type": "number" } },

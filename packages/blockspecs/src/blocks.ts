@@ -36,6 +36,7 @@ const INITIAL_STATE_PROPERTY: JsonSchema = {
 /** Integrator (1/s)：入 dx/dt、出 x，1 个连续状态；仅仿真侧，不生成目标代码 */
 export const INTEGRATOR_SPEC: BlockSpec = {
   id: 'Integrator',
+  displayName: '∫',
   kind: 'state',
   ports: [
     { name: 'dx/dt', direction: 'in', type: 'real' },
@@ -67,6 +68,7 @@ export const INTEGRATOR_SPEC: BlockSpec = {
 /** ZOH：节拍开头锁存 u(kT_i) 为 z[k]，区间内恒定且当拍可见；目标侧由 HAL 提供锁存值 */
 export const ZOH_SPEC: BlockSpec = {
   id: 'ZOH',
+  displayName: 'ZOH',
   kind: 'state',
   ports: [
     { name: 'u', direction: 'in', type: 'real' },
@@ -98,6 +100,7 @@ export const ZOH_SPEC: BlockSpec = {
 /** UnitDelay (1/z)：节拍内读旧状态 x_d[k]，节拍末尾统一写回 x_d[k+1] = u[k] */
 export const UNIT_DELAY_SPEC: BlockSpec = {
   id: 'UnitDelay',
+  displayName: '1/z',
   kind: 'state',
   ports: [
     { name: 'u', direction: 'in', type: 'real' },
@@ -130,39 +133,27 @@ export const UNIT_DELAY_SPEC: BlockSpec = {
 };
 
 /**
- * Compute：受限函数体的无状态执行器。
- * 实际端口由函数体签名（params.inputs / params.outputs）导出；
- * 这里给出画布与校验用的默认端口签名，UI 不得自行发明端口名。
+ * Compute（显示名 func）：受限函数体的无状态执行器。
+ * 端口不再由静态表或 params 中的端口名数组声明，而是由函数体
+ * Python 风格显式定义（def 参数 = 输入端口，return 值 = 输出端口）派生。
  */
 export const COMPUTE_SPEC: BlockSpec = {
   id: 'Compute',
+  displayName: 'func',
   kind: 'compute',
-  ports: [
-    { name: 'u', direction: 'in', type: 'real' },
-    { name: 'y', direction: 'out', type: 'real' },
-  ],
+  ports: [],
   params: {
     $schema: 'http://json-schema.org/draft-07/schema#',
     title: 'Compute 参数',
     type: 'object',
     properties: {
       body: {
-        title: '受限函数体',
-        description: '只允许字面量、编译器常量、输入端口、局部临时变量与注册算子',
+        title: 'Python 风格函数定义',
+        description:
+          '以 def 名称(参数...): 开头；def 参数为输入端口，return 值为输出端口；' +
+          '内部只允许字面量、编译器常量、局部临时变量与注册算子',
         type: 'string',
         minLength: 1,
-      },
-      inputs: {
-        title: '输入端口名（可调量必须在此声明）',
-        type: 'array',
-        items: { type: 'string', minLength: 1 },
-        default: ['u'],
-      },
-      outputs: {
-        title: '输出端口名',
-        type: 'array',
-        items: { type: 'string', minLength: 1 },
-        default: ['y'],
       },
     },
     required: ['body'],
@@ -180,7 +171,50 @@ export const COMPUTE_SPEC: BlockSpec = {
     role: 'slot-assignment',
     template: 'v[out] = <codegenTemplate(op)>; /* nodes 拓扑序 */',
   },
-  computeKernel: 'stateless-function-body: y = f(inputs), 内部只含编译器常量',
+  computeKernel: 'stateless-function-body: def f(inputs): return outputs, 内部只含编译器常量',
+};
+
+/**
+ * Observer（观测器）：单输入采样块，不参与计算、不生成代码。
+ * 只有连到 `u` 的信号会被登记为观测曲线：`name` 定义观测名称，
+ * `group` 用于结果展示页的分组选择。
+ */
+export const OBSERVER_SPEC: BlockSpec = {
+  id: 'Observer',
+  displayName: '观测器',
+  kind: 'observer',
+  ports: [{ name: 'u', direction: 'in', type: 'real' }],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: 'Observer 参数',
+    type: 'object',
+    properties: {
+      name: {
+        title: '观测名称',
+        description: '在结果展示中显示的名称；缺省取块 ID',
+        type: 'string',
+      },
+      group: {
+        title: '分组',
+        description: '结果展示页按分组选择观测信号；缺省为「默认」',
+        type: 'string',
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '观测器只采样输入信号，不参与计算与采样节拍调度',
+  },
+  codegen: {
+    enabled: false,
+    role: 'observer-probe',
+  },
+  computeKernel: 'observer: 记录连到 u 端口的信号，不进入计算图',
 };
 
 /** 冻结的四类块定义数组（注册表单例的唯一数据源） */
@@ -189,6 +223,7 @@ export const BLOCK_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
   ZOH_SPEC,
   UNIT_DELAY_SPEC,
   COMPUTE_SPEC,
+  OBSERVER_SPEC,
 ]);
 
 export const BLOCK_SPEC_IDS: readonly string[] = Object.freeze(

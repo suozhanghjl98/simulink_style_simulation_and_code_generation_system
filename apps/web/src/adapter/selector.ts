@@ -30,6 +30,7 @@ import {
 } from './geometry';
 import type { Point } from './geometry';
 import { routeOrthogonalEdges } from './routing';
+import { portsForBlock } from '../../../../packages/blockspecs/src/computePorts';
 import type { RoutingOptions } from './routing';
 
 export interface SelectorOptions {
@@ -42,6 +43,8 @@ export interface SelectorOptions {
 /** data 中的锚点、标签等只用于显示；相对坐标，不进入语义哈希 */
 export interface CanvasNodeData extends Record<string, unknown> {
   type: string;
+  /** 画布中心类型标签（UI 显示名；未配置时回退 type） */
+  typeLabel?: string;
   label: string;
   params: Record<string, unknown>;
   anchors: Record<string, Point>;
@@ -61,8 +64,8 @@ const EMPTY_REGISTRY: BlockRegistry = {
 
 function specsFor(registry: BlockRegistry | undefined, block: SemanticBlock): PortSpec[] {
   const spec = (registry ?? EMPTY_REGISTRY).get(String(block.type));
-  // 端口名完全来自 BlockSpec.ports；未知块类型退化为无端口，不自行编造
-  return spec ? spec.ports.map((port) => ({ ...port })) : [];
+  // 端口名来自 BlockSpec / Compute 函数定义派生；未知块类型退化为无端口，不自行编造
+  return spec ? portsForBlock(spec, block.params ?? {}) : [];
 }
 
 function viewNodeIndex(view: View | undefined): Map<string, ViewNode> {
@@ -107,8 +110,10 @@ export function buildCanvasModel(
     };
     const viewNode = nodesById.get(block.id);
     const rect = normalizedRect(viewNode, fallback, grid);
+    const spec = registry?.get(String(block.type));
     const data: CanvasNodeData = {
       type: String(block.type),
+      ...(spec?.displayName !== undefined ? { typeLabel: spec.displayName } : {}),
       label: viewNode?.label ?? block.id,
       params: { ...block.params },
       anchors: portAnchors(ports, rect.w, rect.h),

@@ -27,7 +27,7 @@ import type {
 } from './types';
 
 const DEFAULT_MAX_POINTS = 4096;
-const DEFAULT_MAX_SIGNALS = 32;
+const DEFAULT_MAX_SIGNALS = 256;
 const DEFAULT_MAX_PENDING_FRAMES = 16;
 
 interface SeriesSlot {
@@ -99,6 +99,40 @@ export class ScopeController {
     else this.selection.delete(id);
     this.applyVisibility();
     return true;
+  }
+
+  /** 目录中的分组列表（按出现顺序去重）。 */
+  getGroups(): string[] {
+    const groups: string[] = [];
+    for (const probe of this.catalog.probes) {
+      const group = probe.group ?? '默认';
+      if (!groups.includes(group)) groups.push(group);
+    }
+    return groups;
+  }
+
+  /** 分组内全部观测信号（规范曲线 id）。 */
+  groupSeriesIds(group: string): string[] {
+    return this.catalog.probes
+      .filter((probe) => (probe.group ?? '默认') === group)
+      .map(probeSeriesId);
+  }
+
+  /** 分组选择：一键显示/隐藏该组全部观测信号；不改变已采集数据。 */
+  setGroupEnabled(group: string, enabled: boolean): boolean {
+    const ids = this.groupSeriesIds(group);
+    if (ids.length === 0) return false;
+    for (const id of ids) {
+      if (enabled) this.selection.add(id);
+      else this.selection.delete(id);
+    }
+    this.applyVisibility();
+    return true;
+  }
+
+  /** 某曲线当前是否可见。 */
+  isSelected(id: string): boolean {
+    return this.selection.has(this.aliases.get(id)?.id ?? id);
   }
 
   /** 信号选择：只接受目录内的规范 id（或其别名），未知 id 忽略。 */

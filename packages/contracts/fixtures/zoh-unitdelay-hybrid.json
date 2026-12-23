@@ -26,13 +26,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return add(mul(u, const.kp), 1);",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    return add(mul(u, const.kp), 1)"
           }
         }
       ],
@@ -165,7 +159,7 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "904a092b0eb65391902c8a869ac43911e9b8a7941eb02a7339d5897fd8f5b0fb",
+    "semanticHash": "5349629665ee0046797077270a7d8830ac5c386d506d9878e427e4163abb999d",
     "computePlanHash": "71971390f2260149a59f305cb1662760ba4ab95799d136f3a4e880c2fc2e83db",
     "executablePlanHash": "e7411e968080cd143492d71209b74d4d33fbdef73a1a44346a2e52dc0ee47148",
     "compilerVersion": "1.0.0-stage1",

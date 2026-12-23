@@ -43,35 +43,8 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return add(add(a, b), add(c, d));",
-            "inputs": [
-              "a",
-              "b",
-              "c",
-              "d"
-            ],
-            "outputs": [
-              "y"
-            ]
-          },
-          "ports": [
-            {
-              "block": "c1",
-              "port": "a"
-            },
-            {
-              "block": "c1",
-              "port": "b"
-            },
-            {
-              "block": "c1",
-              "port": "c"
-            },
-            {
-              "block": "c1",
-              "port": "d"
-            }
-          ]
+            "body": "def f(a, b, c, d):\n    return add(add(a, b), add(c, d))"
+          }
         }
       ],
       "lines": [
@@ -256,7 +229,7 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "4300f2d83d10b5f053d59642d2e0832f939b1abdc3e20d271899093665f45ba8",
+    "semanticHash": "92af5ddf8df8e571933941353efe34b9dc154b28a3f0442df3540184f4b81446",
     "computePlanHash": "d2fb6cee2cc340a90a726be09b2d05067c0650912f3e2b88d5eef8663c8070d4",
     "executablePlanHash": "d293f61c966a613407761bd421cfcacd00473da46455fb9a48ffa629d0a09ad6",
     "compilerVersion": "1.0.0-stage1",

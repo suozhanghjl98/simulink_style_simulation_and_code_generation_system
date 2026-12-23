@@ -97,7 +97,7 @@ afterEach(() => {
 });
 
 describe('自定义节点', () => {
-  it('四类块节点显示的端口名与 BlockSpec.ports 完全一致，且快照稳定', () => {
+  it('全部块节点显示的端口名与 BlockSpec.ports 完全一致，且快照稳定', () => {
     const components = createNodeComponentMap(blockRegistry);
     const model = createMockCanvasModel(blockRegistry, BLOCK_SPEC_LIST.map((s) => s.id));
     expect(Object.keys(BLOCK_NODE_COMPONENTS)).toEqual(BLOCK_SPEC_LIST.map((s) => s.id));
@@ -118,7 +118,7 @@ describe('自定义节点', () => {
       ),
     );
     const nodes = Array.from(container.querySelectorAll('[data-testid="block-node"]'));
-    expect(nodes).toHaveLength(4);
+    expect(nodes).toHaveLength(BLOCK_SPEC_LIST.length);
     for (const el of nodes) {
       const spec = blockRegistry.get(String(el.getAttribute('data-block-type')));
       expect(spec).toBeDefined();
@@ -127,12 +127,12 @@ describe('自定义节点', () => {
         p.getAttribute('data-direction'),
       );
       expect(dirs).toEqual(spec?.ports.map((p) => p.direction));
-      expect(el.querySelector('.block-node-label')?.textContent).toBe(spec?.id);
+      expect(el.querySelector('.block-node-label')?.textContent).toBe(spec?.displayName ?? spec?.id);
     }
     expect(container.innerHTML).toMatchSnapshot();
   });
 
-  it('四类块均可从块库拖入 mock 画布并正确显示端口', () => {
+  it('全部块均可从块库拖入 mock 画布并正确显示端口', () => {
     const dropped: Array<{ type: string; ports: string[] }> = [];
     render(
       createElement(
@@ -149,7 +149,7 @@ describe('自定义节点', () => {
     const canvas = container.querySelector('[data-testid="mock-canvas"]');
     expect(canvas).not.toBeNull();
     const items = Array.from(container.querySelectorAll('[data-testid="palette-item"]'));
-    expect(items).toHaveLength(4);
+    expect(items).toHaveLength(BLOCK_SPEC_LIST.length);
     for (const item of items) {
       const transfer = makeTransfer();
       fireDrag(item, 'dragstart', transfer);
@@ -157,7 +157,7 @@ describe('自定义节点', () => {
       fireDrag(canvas as Element, 'drop', transfer);
     }
     const hosts = Array.from(container.querySelectorAll('[data-testid="canvas-node-host"]'));
-    expect(hosts).toHaveLength(4);
+    expect(hosts).toHaveLength(BLOCK_SPEC_LIST.length);
     expect(hosts.map((host) => host.querySelector('[data-block-type]')?.getAttribute('data-block-type')))
       .toEqual(BLOCK_SPEC_LIST.map((s) => s.id));
     for (const host of hosts) {
@@ -176,7 +176,7 @@ describe('自定义节点', () => {
   it('mock 画布模型的 CanvasNode.ports 由 BlockSpec.ports 派生', () => {
     const model = createMockCanvasModel(blockRegistry, BLOCK_SPEC_LIST.map((s) => s.id));
     expect(model.edges).toEqual([]);
-    expect(model.nodes).toHaveLength(4);
+    expect(model.nodes).toHaveLength(BLOCK_SPEC_LIST.length);
     model.nodes.forEach((node, index) => {
       const spec = BLOCK_SPEC_LIST[index];
       expect(canvasPortsMatchSpec(spec, node.ports)).toBe(true);

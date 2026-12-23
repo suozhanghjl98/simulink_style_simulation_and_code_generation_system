@@ -124,15 +124,16 @@ export function emptyExecutablePlan(config: SolverConfig): ExecutablePlan {
     sinks: [],
     constants: {},
   });
+  const h = config.h ?? 0.01;
   return {
     stateLayout: { continuous: [], discrete: [], zoh: [] },
     initialValues: {},
-    tick: { h: config.h, T_min: config.h, k_min: 1, rateGroups: [] },
+    tick: { h, T_min: h, k_min: 1, rateGroups: [] },
     discretePlan: empty(),
     continuousPlan: { ...empty(), partition: 'continuous' },
     inputSources: {},
     probes: [],
-    solverConfig: config,
+    solverConfig: { ...config, h },
   };
 }
 

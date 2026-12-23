@@ -228,12 +228,12 @@ function statePeriod(ctx: Ctx, node: FlattenedNode, kind: StateNode['kind']): Pe
     const v = p[name];
     if (typeof v === 'string') return v;
     if (typeof v === 'number') {
-      if (v === ctx.rate.T_min) return 'T_min';
+      if (ctx.rate.T_min !== undefined && v === ctx.rate.T_min) return 'T_min';
       // k_i = T_i / h；按整数步数对齐到 rateGroups，再退化到 m*T_min
-      const k = ctx.rate.h > 0 ? Math.round(v / ctx.rate.h) : 0;
+      const k = ctx.rate.h !== undefined && ctx.rate.h > 0 ? Math.round(v / ctx.rate.h) : 0;
       const group = (ctx.rate.rateGroups ?? []).find((g) => g.k === k);
       if (group) return group.period;
-      const m = ctx.rate.T_min > 0 ? Math.round(v / ctx.rate.T_min) : 0;
+      const m = ctx.rate.T_min !== undefined && ctx.rate.T_min > 0 ? Math.round(v / ctx.rate.T_min) : 0;
       if (m > 0) return `${m}T_min`;
     }
   }
@@ -450,8 +450,11 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
         break;
       }
       case 'return': {
-        const src = operand(st.expr);
-        for (const out of body.outputs) wire(src, resolve(ctx, { id: blockId, port: out }));
+        st.values.forEach((value, index) => {
+          const src = operand(value);
+          const out = body.outputs[index];
+          if (out !== undefined) wire(src, resolve(ctx, { id: blockId, port: out }));
+        });
         break;
       }
       case 'expr':

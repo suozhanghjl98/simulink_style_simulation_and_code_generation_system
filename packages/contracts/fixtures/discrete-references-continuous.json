@@ -18,13 +18,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "return mul(u, const.kp);",
-            "inputs": [
-              "u"
-            ],
-            "outputs": [
-              "y"
-            ]
+            "body": "def f(u):\n    return mul(u, const.kp)"
           }
         },
         {
@@ -167,7 +161,7 @@
   ],
   "goldenApplicable": false,
   "golden": {
-    "semanticHash": "938381860803a3a534fb3fc05c168a511955cf31afd8e0aeb9761d1cb7a1032c",
+    "semanticHash": "d51e47c1f056712709302a89c804d872e4f14d83720d5f45194a8f8d267e8c99",
     "computePlanHash": "<pending>",
     "executablePlanHash": "<pending>",
     "compilerVersion": "1.0.0-stage1",

@@ -2,7 +2,7 @@
  * 由 `BlockRegistry`（即 BlockSpec 集合）生成块库条目（T19）。
  *
  * 新增块类型：只需在注册表增加一条 BlockSpec，块库自动出现对应条目，
- * 显示类型名、端口名与默认图标；此处没有按块类型分支，也没有端口名字面量。
+ * 显示类型名（优先 BlockSpec.displayName）、端口名与默认图标；此处没有端口名字面量。
  */
 import type { BlockRegistry, BlockSpec } from '@ode/contracts';
 import { portHandleId } from './ports';
@@ -13,12 +13,14 @@ const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object
   state: '▤',
   compute: 'ƒ',
   alias: '↝',
+  observer: '◉',
 });
 
 const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
   state: '状态元件',
   compute: '计算块',
   alias: '连接别名',
+  observer: '观测',
 });
 
 export function defaultIconFor(spec: BlockSpec): string {
@@ -33,7 +35,7 @@ function paletteItemFor(spec: BlockSpec): PaletteItem {
   return Object.freeze({
     spec,
     id: spec.id,
-    label: spec.id,
+    label: spec.displayName ?? spec.id,
     icon: defaultIconFor(spec),
     kind: spec.kind,
     group: groupFor(spec),

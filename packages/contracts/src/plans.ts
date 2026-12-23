@@ -126,9 +126,10 @@ export type InitialValues = Record<string, number>;
 
 /** 节拍表（02 号 1.2.5）；改 h 触发 k_min 与 rateGroups 重算并要求整除 */
 export interface TickTable {
-  h: number;
-  T_min: number;
-  k_min: number;
+  /** 离散步长；纯连续且无离散步长时不设置 */
+  h?: number;
+  T_min?: number;
+  k_min?: number;
   rateGroups: RateGroup[];
   /** 当前步序号，n mod k_i == 0 到期 */
   n?: number;
@@ -151,6 +152,10 @@ export interface ProbeBinding {
   slot?: number;
   source?: string;
   kind?: string;
+  /** 观测器块 ID（Observer 派生的探针） */
+  blockId?: string;
+  /** 结果展示分组 */
+  group?: string;
 }
 
 /** 02 号 1.2.5 / 03 号 2.6：代码生成期的附加契约 */
@@ -173,6 +178,8 @@ export interface ExecutablePlan {
 export interface FrameSignal {
   id: string;
   name?: string;
+  /** 结果展示分组（来自观测器；可选） */
+  group?: string;
   t?: number[];
   v?: number[];
   min?: number[];

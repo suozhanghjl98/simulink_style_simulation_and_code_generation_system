@@ -35,7 +35,7 @@ describe('冻结常量与导出完备性', () => {
   });
 
   it('I2 块类型封闭、八阶段、SolverRuntime 九方法', () => {
-    expect(BLOCK_TYPES).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Goto', 'From']);
+    expect(BLOCK_TYPES).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Goto', 'From', 'Observer']);
     expect(PIPELINE_STAGES).toEqual([
       'validate', 'flatten', 'elaborateBody', 'inferRates',
       'buildGraph', 'optimize', 'makePlan', 'compile',

@@ -70,7 +70,7 @@ export function createMockDiagnosticSource(
 }
 
 /** mock 诊断夹具：覆盖参数字段、块/端口 origin 与函数体 offset 字符区间 */
-export const COMPUTE_BODY = 'y = add(u, 2);\nstate = 3;\n';
+export const COMPUTE_BODY = 'def f(u):\n    return add(u, 2)\n';
 
 export function mockDiagnostics(): Diagnostic[] {
   return [

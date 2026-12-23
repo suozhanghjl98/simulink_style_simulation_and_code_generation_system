@@ -29,7 +29,8 @@ export function isSelectionCommand(cmd: Command): boolean {
 export function assertKindTarget(cmd: Command): void {
   const viewOnly = cmd.kind === 'move-node' || cmd.kind === 'set-label';
   const semanticOnly =
-    cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe';
+    cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe' ||
+    cmd.kind === 'set-solver-config';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
@@ -344,6 +345,21 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         if (cmd.kind === 'set-function-body' && payload.body !== undefined && key === undefined) {
           asWritableRecord(block.params).body = payload.body;
         }
+        break;
+      }
+      case 'set-solver-config': {
+        if (!sem) break;
+        const cfg = recordField(payload, 'config') ?? payload;
+        const current = draft.semantic.config.solver;
+        const patch = asRecord(cfg) ?? {};
+        const next = {
+          ...current,
+          ...patch,
+        } as Draft<ModelDocument>['semantic']['config']['solver'];
+        // 界面不再手工设置 h：未携带 h/step 时清除旧值，让编译器按离散模块自动推导
+        if (!Object.prototype.hasOwnProperty.call(patch, 'h')) delete next.h;
+        if (!Object.prototype.hasOwnProperty.call(patch, 'step')) delete next.step;
+        draft.semantic.config.solver = next;
         break;
       }
       case 'set-probe': {

@@ -29,9 +29,7 @@ export function baseSemantic(): Semantic {
         id: 'c1',
         type: 'Compute',
         params: {
-          body: 'let t = add(u, const.k); let y = mul(t, 2); return y;',
-          inputs: ['u'],
-          outputs: ['y'],
+          body: 'def f(u):\n    t = add(u, const.k)\n    y = mul(t, 2)\n    return y',
         },
       },
       { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 0.5 } },
@@ -91,12 +89,12 @@ export function mixedSemantic(options: { zohPeriod?: number; delayPeriod?: numbe
       {
         id: 'cc',
         type: 'Compute',
-        params: { body: 'return mul(u, -0.5);', inputs: ['u'], outputs: ['y'] },
+        params: { body: 'def f(u):\n    return mul(u, -0.5)' },
       },
       {
         id: 'c1',
         type: 'Compute',
-        params: { body: 'return add(u, 1);', inputs: ['u'], outputs: ['y'] },
+        params: { body: 'def f(u):\n    return add(u, 1)' },
       },
     ],
     lines: [
@@ -124,7 +122,7 @@ export function directSemantic(): Semantic {
       {
         id: 'c1',
         type: 'Compute',
-        params: { body: 'return add(u, 1);', inputs: ['u'], outputs: ['y'] },
+        params: { body: 'def f(u):\n    return add(u, 1)' },
       },
       { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 0.5 } },
     ],
@@ -145,7 +143,7 @@ export function gotoFromSemantic(): Semantic {
       {
         id: 'c1',
         type: 'Compute',
-        params: { body: 'return add(u, 1);', inputs: ['u'], outputs: ['y'] },
+        params: { body: 'def f(u):\n    return add(u, 1)' },
       },
       { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 0.5 } },
       { id: 'G1', type: 'Goto', params: { tag: 'T' } },

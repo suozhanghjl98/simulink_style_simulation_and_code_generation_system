@@ -244,7 +244,8 @@ export interface SessionInfo {
   status: RuntimeStatus;
   n: number;
   time: number;
-  h: number;
+  /** 离散步长；纯连续无离散系统时缺省 */
+  h?: number;
   k_min: number;
   rateGroups: RateGroup[];
   inputs: Readonly<Record<string, number>>;
@@ -274,9 +275,12 @@ interface Session {
   stepCalls: number;
   /** 运行时私有历史缓冲：探针逐步历史，不写 ComputePlan */
   probeHistory: Map<string, number[]>;
+  /** 运行时探针采样时间列（纯连续自适应步进时 t 非等间隔） */
+  probeTimes: number[];
   /** 运行时私有历史缓冲：帧滚动窗口由 FrameBuffer 持有 */
   inputs: Record<string, number>;
-  h: number;
+  /** 离散步长；纯连续无离散系统时缺省 */
+  h?: number;
   k_min: number;
   rateGroups: RateGroup[];
 }
@@ -407,10 +411,14 @@ export class SolverRuntimeCore implements SolverRuntime {
 
   private makeBuffer(plan: ExecutablePlan, deps: SolverRuntimeDeps, window?: FrameWindow): FrameBufferLike {
     return deps.createFrameBuffer({
-      signals: plan.probes.map((p) => ({ id: p.id, name: p.name })),
+      signals: plan.probes.map((p) => ({
+        id: p.id,
+        name: p.name,
+        ...(p.group !== undefined ? { group: p.group } : {}),
+      })),
       pixelWidth: this.options.pixelWidth ?? 4096,
       maxPoints: window?.maxPoints ?? this.options.maxPoints ?? 16384,
-      maxSignals: window?.maxSignals ?? this.options.maxSignals ?? 16,
+      maxSignals: Math.max(plan.probes.length, window?.maxSignals ?? this.options.maxSignals ?? 64),
       mode: this.options.mode ?? 'minmax',
     });
   }
@@ -467,9 +475,10 @@ export class SolverRuntimeCore implements SolverRuntime {
 
   /** h 变更：重建求解器但逐位保留状态、私有探针历史不受影响 */
   private applyStepSize(session: Session, h: number): void {
+    const baseH = session.h ?? h;
     const rates = recomputeRates(h, session.plan.tick ?? session.plan.tickTable ?? {
-      h: session.h,
-      T_min: session.h * session.k_min,
+      h: baseH,
+      T_min: baseH * session.k_min,
       k_min: session.k_min,
       rateGroups: session.rateGroups,
     }, session.rateGroups);
@@ -497,20 +506,53 @@ export class SolverRuntimeCore implements SolverRuntime {
     if (!plan || typeof plan !== 'object' || !plan.stateLayout || !plan.discretePlan || !plan.continuousPlan) {
       throw new SolverFailure(RPC_INVALID_PARAMS, 'create 需要一个完整的 ExecutablePlan（不解析模型文档）');
     }
-    if (config?.type !== 'fixed-step-euler') {
+    const SUPPORTED = [
+      'fixed-step-euler', 'odeN', 'ode45', 'ode23', 'ode113', 'ode15s', 'ode23s', 'ode23t', 'ode23tb',
+    ];
+    if (typeof config?.type !== 'string' || !SUPPORTED.includes(config.type)) {
       throw new SolverFailure(
         RPC_INVALID_PARAMS,
-        `SolverConfig.type 仅支持 fixed-step-euler，收到 ${String(config?.type)}`,
+        `SolverConfig.type 不支持 ${String(config?.type)}；支持: ${SUPPORTED.join(', ')}`,
       );
     }
-    const deps = await this.runtimeDeps();
-    const h = config.h ?? config.step ?? (plan.tick ?? plan.tickTable)?.h ?? 0;
-    const tick = plan.tick ?? plan.tickTable ?? { h, T_min: h, k_min: 1, rateGroups: [] };
-    const rates = recomputeRates(h, tick, tick.rateGroups ?? [], '/solverConfig/h');
-    if ('diagnostic' in rates) {
-      throw new SolverFailure(RPC_SOLVER_ERROR, rates.diagnostic.message, rates.diagnostic);
+    const badParam = (message: string, pointer: string): never => {
+      throw new SolverFailure(RPC_SOLVER_ERROR, message, diag('E_PARAM', message, pointer));
+    };
+    for (const key of ['absTol', 'relTol', 'minStep', 'maxStep', 'tolerance'] as const) {
+      const value = config[key];
+      if (value !== undefined && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+        badParam(`SolverConfig.${key} 必须为正有限数`, `/solverConfig/${key}`);
+      }
     }
-    const normalized = planWithRates(plan, config, rates.h, rates.k_min, rates.rateGroups);
+    if (config.minStep !== undefined && config.maxStep !== undefined && config.minStep > config.maxStep) {
+      badParam('SolverConfig.minStep 不能大于 maxStep', '/solverConfig/minStep');
+    }
+    if (config.order !== undefined && (!Number.isInteger(config.order) || config.order < 1 || config.order > 4)) {
+      badParam('SolverConfig.order 必须为 1..4 的整数', '/solverConfig/order');
+    }
+    const deps = await this.runtimeDeps();
+    const requestedH = config.h ?? config.step ?? (plan.tick ?? plan.tickTable)?.h;
+    let normalized: ExecutablePlan = plan;
+    let h: number | undefined;
+    let k_min = plan.tick?.k_min ?? 1;
+    let rateGroups = plan.tick?.rateGroups ?? [];
+    if (requestedH !== undefined) {
+      const tick = plan.tick ?? plan.tickTable ?? { h: requestedH, T_min: requestedH, k_min: 1, rateGroups: [] };
+      const rates = recomputeRates(requestedH, tick, tick.rateGroups ?? [], '/solverConfig/h');
+      if ('diagnostic' in rates) {
+        throw new SolverFailure(RPC_SOLVER_ERROR, rates.diagnostic.message, rates.diagnostic);
+      }
+      normalized = planWithRates(plan, config, rates.h, rates.k_min, rates.rateGroups);
+      h = rates.h;
+      k_min = rates.k_min;
+      rateGroups = rates.rateGroups;
+    } else {
+      // 无离散节拍：不设 h，但运行时下发的求解器配置（stop / 容差等）必须覆盖编译期配置
+      const merged: SolverConfig = { ...plan.solverConfig, ...config };
+      delete merged.h;
+      delete merged.step;
+      normalized = { ...plan, solverConfig: merged };
+    }
     const solver = this.makeSolver(normalized, deps);
     const buffer = this.makeBuffer(normalized, deps);
     const handle = `solver-${++this.nextHandle}`;
@@ -521,7 +563,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     const session: Session = {
       handle,
       plan: normalized,
-      config: { ...config, h: rates.h, step: rates.h },
+      config: h !== undefined ? { ...config, h, step: h } : { ...config },
       solver,
       buffer,
       status: 'idle',
@@ -532,10 +574,11 @@ export class SolverRuntimeCore implements SolverRuntime {
       rpcCalls: 0,
       stepCalls: 0,
       probeHistory: new Map<string, number[]>(),
+      probeTimes: [],
       inputs,
-      h: rates.h,
-      k_min: rates.k_min,
-      rateGroups: rates.rateGroups,
+      ...(h !== undefined ? { h } : {}),
+      k_min,
+      rateGroups,
     };
     this.sessions.set(handle, session);
     return handle;
@@ -546,6 +589,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.solver.reset();
     session.buffer.reset();
     session.probeHistory.clear();
+    session.probeTimes = [];
     session.pending.length = 0;
     session.status = 'idle';
     session.stepCalls = 0;
@@ -561,13 +605,14 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.rpcCalls += 1;
     // 帧边界检查控制命令：所有排队的命令在步循环之前按 seq 生效
     this.applyFrameBoundary(session);
-    const h = session.h;
     const frameState: FrameState = frameStateOf(session.status);
     if (session.status === 'paused' || session.status === 'stopped' || session.status === 'finished') {
       session.frameCount += 1;
       return session.buffer.emit(frameState);
     }
     session.status = 'running';
+    const h = session.h;
+    if (h === undefined) return this.advanceContinuous(session, request);
     const n = session.solver.state.n;
     let steps = request?.n_steps ?? request?.steps ?? 1;
     if (request?.until_t !== undefined) {
@@ -603,6 +648,42 @@ export class SolverRuntimeCore implements SolverRuntime {
       : frame;
   }
 
+  /** 纯连续模型（无离散节拍 h）：按求解器自身自适应步推进，时间由 state.time 给出 */
+  private advanceContinuous(session: Session, request: AdvanceRequest): Frame {
+    const stop = session.config.stop;
+    const untilT = request?.until_t;
+    const hasExplicitSteps = request?.n_steps !== undefined || request?.steps !== undefined;
+    let steps = request?.n_steps ?? request?.steps ?? (untilT !== undefined ? 1_000_000 : 1);
+    if (!Number.isFinite(steps) || !Number.isInteger(steps) || steps < 0) {
+      throw new SolverFailure(RPC_INVALID_PARAMS, 'advance.n_steps / steps 必须为非负整数');
+    }
+    let ran = 0;
+    for (let i = 0; i < steps; i += 1) {
+      const current = session.solver.state.time;
+      if (stop !== undefined && current >= stop - TOL) break;
+      if (untilT !== undefined && current >= untilT - TOL) break;
+      const result = session.solver.step();
+      session.stepCalls += 1;
+      ran += 1;
+      const endT = session.solver.state.time;
+      session.buffer.push(endT, result.probes);
+      session.probeTimes.push(endT);
+      for (const [id, value] of Object.entries(result.probes)) {
+        const log = session.probeHistory.get(id) ?? [];
+        log.push(value);
+        session.probeHistory.set(id, log);
+      }
+      if (!hasExplicitSteps && untilT !== undefined && endT >= untilT - TOL) break;
+    }
+    void ran;
+    session.frameCount += 1;
+    const ended = stop !== undefined && session.solver.state.time >= stop - TOL;
+    const frame = session.buffer.emit(ended ? 'finished' : 'running');
+    return request?.frame
+      ? { ...frame, window: { ...frame.window, ...request.frame } }
+      : frame;
+  }
+
   set_param(handle: SolverHandle, name: string, value: number): SetParamResult {
     const session = this.sessionOf(handle);
     if (typeof name !== 'string' || !Number.isFinite(value)) {
@@ -613,6 +694,12 @@ export class SolverRuntimeCore implements SolverRuntime {
     }
     // 特殊参数 h：前置 E_RATE 校验，帧边界重算 k_min 与 rateGroups
     if (STEP_SIZE_NAMES.includes(name)) {
+      if (session.h === undefined) {
+        return {
+          ok: false,
+          diagnostic: diag('E_PARAM', '当前模型没有离散系统，不存在可设置的离散步长 h', '/solverConfig/h'),
+        };
+      }
       const tick = session.plan.tick ?? session.plan.tickTable ?? {
         h: session.h,
         T_min: session.h * session.k_min,
@@ -643,7 +730,11 @@ export class SolverRuntimeCore implements SolverRuntime {
     const session = this.sessionOf(handle);
     const values = [...(session.probeHistory.get(id) ?? [])];
     const t: number[] = new Array<number>(values.length);
-    for (let i = 0; i < values.length; i += 1) t[i] = (i + 1) * session.h;
+    if (session.h !== undefined) {
+      for (let i = 0; i < values.length; i += 1) t[i] = (i + 1) * session.h;
+    } else {
+      for (let i = 0; i < values.length; i += 1) t[i] = session.probeTimes[i] ?? 0;
+    }
     return { id, values, t, min: [...values], max: [...values] };
   }
 
@@ -661,6 +752,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.solver.history.clear();
     session.buffer.clearHistory();
     session.probeHistory.clear();
+    session.probeTimes = [];
     session.pending.length = 0;
     session.status = 'closed';
     this.sessions.delete(handle);
@@ -676,7 +768,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       status: s.status,
       n: s.solver.state.n,
       time: s.solver.state.time,
-      h: s.h,
+      ...(s.h !== undefined ? { h: s.h } : {}),
       k_min: s.k_min,
       rateGroups: s.rateGroups.map((g) => ({ ...g })),
       inputs: { ...s.inputs },

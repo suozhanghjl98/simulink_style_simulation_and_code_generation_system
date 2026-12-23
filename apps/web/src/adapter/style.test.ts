@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { ModelDocument } from '@ode/contracts';
-import { blockRegistry } from '../../../../packages/blockspecs/src/index';
+import { blockRegistry, portsForBlock } from '../../../../packages/blockspecs/src/index';
 import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
@@ -22,6 +22,7 @@ import {
 } from './geometry';
 import type { Rect } from './geometry';
 import { buildCanvasModel } from './selector';
+import { isValidConnection } from './events';
 import { toFlowEdges, toFlowNodes } from './xyflow';
 
 const DEMO_PATH = fileURLToPath(new URL('../../../../examples/demo-model.json', import.meta.url));
@@ -35,6 +36,47 @@ function expectGridAligned(rect: Rect): void {
     expect(corner % GRID_SIZE).toBe(0);
   }
 }
+
+describe('默认类型显示名与 Compute 动态端口', () => {
+  it('画布中心显示 func / ∫ / ZOH / 1/z，Compute 端口由函数定义动态派生', () => {
+    const body = ['def split(u, v):', '    s = add(u, v)', '    d = sub(u, v)', '    return s, d'].join('\n');
+    const doc: ModelDocument = {
+      schemaVersion: '0.2',
+      id: 'm',
+      name: 'names',
+      semantic: {
+        blocks: [
+          { id: 'i', type: 'Integrator', params: { x0: 0 } },
+          { id: 'z', type: 'ZOH', params: { ts: 'default' } },
+          { id: 'd', type: 'UnitDelay', params: { ts: 'default', x0: 0 } },
+          { id: 'c', type: 'Compute', params: { body } },
+        ],
+        lines: [],
+        boundaries: { inputs: [], constants: {} },
+        config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+      },
+    };
+    const canvas = buildCanvasModel(doc.semantic, undefined, blockRegistry);
+    const labelOf = (type: string): unknown =>
+      canvas.nodes.find((node) => node.data?.type === type)?.data?.typeLabel;
+    expect(labelOf('Integrator')).toBe('∫');
+    expect(labelOf('ZOH')).toBe('ZOH');
+    expect(labelOf('UnitDelay')).toBe('1/z');
+    expect(labelOf('Compute')).toBe('func');
+    const compute = canvas.nodes.find((node) => node.id === 'c')!;
+    expect(compute.ports.map((port) => `${port.direction}:${port.name}`)).toEqual([
+      'in:u', 'in:v', 'out:s', 'out:d',
+    ]);
+    const flowCompute = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] }).find((node) => node.id === 'c')!;
+    expect(flowCompute.data.typeLabel).toBe('func');
+    expect(flowCompute.data.ports.map((port) => port.name)).toEqual(['u', 'v', 's', 'd']);
+    const ctx = { document: doc, registry: blockRegistry };
+    expect(isValidConnection({ source: 'c', sourceHandle: 'd', target: 'd', targetHandle: 'u' }, ctx)).toBe(true);
+    expect(isValidConnection({ source: 'c', sourceHandle: 'ghost', target: 'd', targetHandle: 'u' }, ctx)).toBe(false);
+    expect(isValidConnection({ source: 'c', sourceHandle: 's', target: 'c', targetHandle: 'u' }, ctx)).toBe(true);
+    expect(isValidConnection({ source: 'c', sourceHandle: 's', target: 'c', targetHandle: 's' }, ctx)).toBe(false);
+  });
+});
 
 describe('模块矩形：四角恰好落在网格点', () => {
   it('defaultGridLayout / normalizedRect / gridAlignedRect 与 demo-model 的全部 view 节点对齐', () => {
@@ -130,8 +172,9 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
       expect(node.data.height).toBe(h);
       const block = demo.semantic.blocks.find((item) => item.id === node.id)!;
       const spec = blockRegistry.get(String(block.type))!;
-      expect(node.data.ports).toEqual(spec.ports);
-      expect(node.data.anchors).toEqual(portAnchors(spec.ports, w, h));
+      const expectedPorts = portsForBlock(spec, block.params ?? {});
+      expect(node.data.ports).toEqual(expectedPorts);
+      expect(node.data.anchors).toEqual(portAnchors(expectedPorts, w, h));
       expect(node.data.ports.map((port) => port.name)).toEqual(
         canvas.nodes.find((item) => item.id === node.id)!.ports.map((port) => port.name),
       );
@@ -192,7 +235,7 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*top:\s*50%/);
     expect(source).toContain("className: 'ode-block-type'");
-    expect(source).toMatch(/createElement\('span', \{ className: 'ode-block-type' \}, flow\.blockType\)/);
+    expect(source).toMatch(/createElement\('span', \{ className: 'ode-block-type' \}, flow\.typeLabel \?\? flow\.blockType\)/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*bottom:\s*2px/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-family:[^;}]*serif/);

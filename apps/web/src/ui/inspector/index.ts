@@ -45,7 +45,7 @@ export function createInspector(options: InspectorOptions): Inspector {
   // 只读身份信息：块 ID 与类型（来自注入的 spec，不做语义改写）
   const identity = doc.createElement('div');
   identity.setAttribute('data-testid', 'block-identity');
-  identity.textContent = `块 ID：${options.blockId} · 类型：${options.spec.id}`;
+  identity.textContent = `块 ID：${options.blockId} · 类型：${options.spec.displayName ?? options.spec.id}`;
   element.appendChild(identity);
 
   // 显示名称：仅在外部提供 onLabelChange 时显示，输入事件只回调，不自行写语义

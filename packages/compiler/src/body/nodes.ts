@@ -137,10 +137,13 @@ export function emitOpNodes(
         locals.set(s.name, id);
         return id;
       }
-      case 'expr':
-      case 'return': {
+      case 'expr': {
         const value = exprRef(s.expr);
-        return emit(s.kind, 'statement', [value], s.kind);
+        return emit('expr', 'statement', [value], 'expr');
+      }
+      case 'return': {
+        const values = s.values.map(exprRef);
+        return emit('return', 'statement', values, 'return');
       }
       case 'if_else': {
         const condition = exprRef(s.condition);

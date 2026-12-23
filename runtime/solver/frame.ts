@@ -34,6 +34,7 @@ export interface FrameSignalDef {
   id: string;
   name?: string;
   unit?: string;
+  group?: string;
 }
 
 export interface FrameBufferOptions {
@@ -89,7 +90,7 @@ export type SampleValues = readonly number[] | Float64Array | Readonly<Record<st
 
 export const DEFAULT_PIXEL_WIDTH = 800;
 export const DEFAULT_MAX_POINTS = 4000;
-export const DEFAULT_MAX_SIGNALS = 16;
+export const DEFAULT_MAX_SIGNALS = 64;
 
 const FRAME_VALIDATOR = createValidator('Frame');
 
@@ -170,6 +171,7 @@ export class FrameBuffer {
       id: def.id,
       ...(def.name !== undefined ? { name: def.name } : {}),
       ...(def.unit !== undefined ? { unit: def.unit } : {}),
+      ...(def.group !== undefined ? { group: def.group } : {}),
     }));
     this.signals = this.signalDefs.map((def) => ({
       def,
@@ -215,6 +217,7 @@ export class FrameBuffer {
       const buf = this.signals[s];
       const meta: FrameSignal = { id: buf.def.id, t };
       if (buf.def.name !== undefined) meta.name = buf.def.name;
+      if (buf.def.group !== undefined) meta.group = buf.def.group;
       if (buf.def.unit !== undefined) meta.unit = buf.def.unit;
       if (this.mode === 'minmax') {
         const min = new Array<number>(columns);

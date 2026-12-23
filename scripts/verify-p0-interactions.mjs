@@ -379,8 +379,9 @@ await scenario('初始状态：工具条/诊断/4 节点 4 连线；中心固有
       };
     }))`),
   );
+  const displayNames = { Integrator: '∫', ZOH: 'ZOH', UnitDelay: '1/z', Compute: 'func' };
   for (const node of labels) {
-    assert(node.typeText === node.blockType, `${node.id} 中心应显示固有块类型 ${node.blockType}，实际 ${node.typeText}`);
+    assert(node.typeText === displayNames[node.blockType], `${node.id} 中心应显示类型名 ${displayNames[node.blockType]}，实际 ${node.typeText}`);
     assert(node.typeCenterOffset < 2, `${node.id} 固有标签应水平居中`);
     assert(node.labelText.trim().length > 0, `${node.id} 底部应显示自定义名称`);
     assert(node.labelBottomGap >= 0 && node.labelBottomGap <= 8, `${node.id} 名称应贴底显示，gap=${node.labelBottomGap}`);
@@ -487,7 +488,7 @@ await scenario('属性编辑：参数/标签/失焦保持/Compute 属性/撤销�
   await loadFresh('props');
   await clickNode('i_theta');
   const identity = await evaluate(`document.querySelector('[data-testid="block-identity"]')?.textContent ?? ''`);
-  assert(identity.includes('i_theta') && identity.includes('Integrator'), `应显示块 ID 与类型，实际 ${identity}`);
+  assert(identity.includes('i_theta') && identity.includes('∫'), `应显示块 ID 与类型（∫），实际 ${identity}`);
   assert((await evaluate(`document.querySelector('[data-testid="block-label-input"]')?.value`)) === '角度 θ', '显示名称初值应为 角度 θ');
   const refs = await evaluate(`(() => {
     window.__inspRef = document.querySelector('[data-testid="inspector"]');
@@ -517,24 +518,18 @@ await scenario('属性编辑：参数/标签/失焦保持/Compute 属性/撤销�
 
   await clickNode('sin_th');
   assert((await evaluate(`document.querySelectorAll('[data-testid="body-input"]').length`)) === 1, 'Compute 应只有一份函数体编辑器');
-  const bodyBefore = (await getState()).blocks.find((item) => item.id === 'sin_th').params;
-  await setNativeValue('#root_inputs_0', '');
-  await WAIT(350);
-  const invalid = await getState();
-  assert(JSON.stringify(invalid.blocks.find((item) => item.id === 'sin_th').params) === JSON.stringify(bodyBefore), '非法空端口名不应写入语义');
-  assert(Boolean(await evaluate(`document.querySelector('#root_inputs_0__error')?.textContent`)), '非法端口名应显示字段错误');
-  await setNativeValue('#root_inputs_0', 'u');
-  await WAIT(300);
+  assert(await evaluate(`document.querySelector('#root_inputs') === null && document.querySelector('#root_outputs') === null`), 'Compute 参数面板不应再渲染 inputs/outputs 端口名字段');
   const bodyRef = await evaluate(`(() => { window.__bodyRef = document.querySelector('[data-testid="body-input"]'); return Boolean(window.__bodyRef); })()`);
   assert(bodyRef, '应存在函数体编辑器');
-  await setNativeValue('[data-testid="body-input"]', 'return sin(add(u, 0));');
+  const nextBody = 'def f(u):\n    return sin(add(u, 0))';
+  await setNativeValue('[data-testid="body-input"]', nextBody);
   await WAIT(400);
   const bodyEdited = await getState();
-  assert(bodyEdited.blocks.find((item) => item.id === 'sin_th').params.body === 'return sin(add(u, 0));', '函数体修改应写入语义');
+  assert(bodyEdited.blocks.find((item) => item.id === 'sin_th').params.body === nextBody, '函数体修改应写入语义');
   assert(await evaluate(`document.activeElement === window.__bodyRef && document.querySelector('[data-testid="body-input"]') === window.__bodyRef`), '函数体编辑不应失焦/重建');
   await evaluate(`document.querySelector('[data-testid="undo-button"]').click()`);
   await WAIT(450);
-  assert((await evaluate(`document.querySelector('[data-testid="body-input"]')?.value`)) === 'return sin(u);', '撤销应回写旧函数体');
+  assert((await evaluate(`document.querySelector('[data-testid="body-input"]')?.value`)) === 'def f(u):\n    return sin(u)', '撤销应回写旧函数体');
 });
 
 await scenario('连线：新增/非法提示/选中删除与撤销/改接', async () => {
@@ -614,7 +609,7 @@ await scenario('编译诊断：失败列表、字符区间高亮与节点聚焦�
   assert(okStatus === '已编译', `单摆模型应编译成功，实际 ${okStatus}`);
   assert((await evaluate(`document.querySelector('[data-testid="diagnostic-count"]').textContent`)) === '诊断 0', '成功编译应 0 诊断');
   await clickNode('sin_th');
-  await setNativeValue('[data-testid="body-input"]', 'return add(u, ;');
+  await setNativeValue('[data-testid="body-input"]', 'def f(u):\n    return add(u, ');
   await WAIT(400);
   assert((await evaluate(`document.querySelector('[data-testid="compile-status"]').textContent`)) === '待编译', '修改语义后应回到待编译');
   const failed = await clickCompile();
@@ -644,7 +639,7 @@ await scenario('编译诊断：失败列表、字符区间高亮与节点聚焦�
   assert(locate.active === 'true', '当前诊断条目应高亮');
   assert(locate.mark !== null || locate.selection.some((v) => typeof v === 'number' && v > 0), '应高亮/选中函数体字符区间');
 
-  await setNativeValue('[data-testid="body-input"]', 'return sin(u);');
+  await setNativeValue('[data-testid="body-input"]', 'def f(u):\n    return sin(u)');
   await WAIT(500);
   const fixed = await getState();
   assert(fixed.ui.compile === 'dirty' && fixed.ui.diagnostics.length === 0, '语义修改后应清空旧诊断并回到待编译');
@@ -691,8 +686,8 @@ await scenario('属性修改对编译/运行生效：后端同步、单摆 theta
     })())`),
   );
   assert(scope.hasPlot && scope.canvasWidth > 0, '结果页应显示示波器绘图');
-  const series = scope.series.find((item) => item.id === 'theta');
-  assert(series && series.points >= 40, `应收到 theta 探针数据点，实际 ${JSON.stringify(scope.series)}`);
+  const series = scope.series.find((item) => item.id === 'obs_theta');
+  assert(series && series.points >= 40, `应收到 obs_theta 观测器数据点，实际 ${JSON.stringify(scope.series)}`);
 });
 
 /* ------------------------------- 汇总 ------------------------------- */

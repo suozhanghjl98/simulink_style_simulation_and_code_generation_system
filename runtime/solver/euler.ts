@@ -38,8 +38,35 @@ import {
   type StateIndex,
 } from './state';
 
-/** 唯一已实现的求解器类型；其余 SolverConfig.type 取值属 Stage 2 扩展 */
-export const SUPPORTED_SOLVER_TYPES: readonly string[] = ['fixed-step-euler'];
+/** 支持的求解器类型（fixed-step-euler 为历史默认） */
+export const SUPPORTED_SOLVER_TYPES: readonly string[] = [
+  'fixed-step-euler',
+  'odeN',
+  'ode45',
+  'ode23',
+  'ode113',
+  'ode15s',
+  'ode23s',
+  'ode23t',
+  'ode23tb',
+];
+
+export type SolverMethod = 'euler' | 'odeN' | 'ode45' | 'ode23' | 'ode113' | 'ode15s' | 'ode23s' | 'ode23t' | 'ode23tb';
+
+/** 求解器统计（自适应接受/拒绝步数、步内子步数），供测试与诊断 */
+export interface SolverStats {
+  acceptedSteps: number;
+  rejectedSteps: number;
+  substeps: number;
+}
+
+function positiveOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
 
 const EMPTY_SLOTS: readonly number[] = [];
 
@@ -256,11 +283,22 @@ export class EulerSolver {
   readonly plan: ExecutablePlan;
   readonly index: StateIndex;
   readonly config: SolverConfig;
+  /** 离散步长；纯连续自适应求解时不存在（0 表示无离散节拍） */
   readonly h: number;
+  /** 是否存在离散节拍（False 时自适应求解器直接按容差推进时间） */
+  readonly hasMacroStep: boolean;
   /** 按周期从小到大排序、稳定可复现的速率组 */
   readonly rateGroups: RateGroup[];
   /** 求解器私有历史缓冲，绝不写入 ComputePlan */
   readonly history: SolverHistoryBuffer;
+  /** 当前求解方法（由 SolverConfig.type + order 决定） */
+  readonly method: SolverMethod;
+  readonly absTol: number;
+  readonly relTol: number;
+  readonly minStep: number;
+  readonly maxStep: number;
+  readonly order: number;
+  readonly solverStats: SolverStats = { acceptedSteps: 0, rejectedSteps: 0, substeps: 0 };
 
   private readonly continuousEval?: ComputePlanEval;
   private readonly discreteEval?: ComputePlanEval;
@@ -281,6 +319,7 @@ export class EulerSolver {
   private readonly discreteHasWork: boolean;
   private readonly inputs: Record<string, number>;
   private readonly probeLog: Map<string, number[]> = new Map();
+  private stepHint: number;
   private stateValue: SolverState;
   private outputsValue: Record<string, number> = {};
   private lastContinuousSlots: readonly number[] = [];
@@ -289,14 +328,39 @@ export class EulerSolver {
   constructor(plan: ExecutablePlan, options: EulerSolverOptions = {}) {
     if (!SUPPORTED_SOLVER_TYPES.includes(plan.solverConfig.type)) {
       throw new Error(
-        `不支持的 SolverConfig.type: ${plan.solverConfig.type}；Stage 1 仅实现 fixed-step-euler（其余取值为 Stage 2 预留）`,
+        `不支持的 SolverConfig.type: ${plan.solverConfig.type}；支持: ${SUPPORTED_SOLVER_TYPES.join(', ')}`,
       );
     }
     const tick = plan.tick ?? plan.tickTable;
     this.plan = plan;
     this.config = plan.solverConfig;
-    this.h = tick?.h ?? plan.solverConfig.h;
-    if (!(this.h > 0)) throw new Error('tick.h 必须为正数');
+    const cfg = plan.solverConfig;
+    const tickH = tick?.h ?? plan.solverConfig.h;
+    this.method = cfg.type === 'fixed-step-euler' ? 'euler' : (cfg.type as SolverMethod);
+    this.order = clampNumber(Math.trunc(typeof cfg.order === 'number' && Number.isFinite(cfg.order) ? cfg.order : 4), 1, 4);
+    this.absTol = positiveOr(cfg.absTol, positiveOr(cfg.tolerance, 1e-6));
+    this.relTol = positiveOr(cfg.relTol, 1e-3);
+    const adaptive = this.method !== 'euler' && !(this.method === 'odeN');
+    if (tickH !== undefined && tickH > 0) {
+      this.h = tickH;
+      this.hasMacroStep = true;
+      const rawMin = positiveOr(cfg.minStep, Math.max(1e-12, this.h * 1e-6));
+      const rawMax = positiveOr(cfg.maxStep, this.h);
+      this.maxStep = rawMax;
+      this.minStep = Math.min(rawMin, this.h);
+    } else if (adaptive) {
+      // 纯连续自适应求解：没有离散节拍/离散步长，求解器自行按容差选步长
+      this.h = 0;
+      this.hasMacroStep = false;
+      this.minStep = positiveOr(cfg.minStep, 1e-9);
+      this.maxStep = Math.max(this.minStep, positiveOr(cfg.maxStep, 0.1));
+    } else {
+      // 纯连续固定步长求解（Euler/odeN）：需要基础积分步长，以 maxStep 或内部 0.01 工作，不写入模型配置
+      this.h = positiveOr(cfg.maxStep, 0.01);
+      this.hasMacroStep = true;
+      this.minStep = positiveOr(cfg.minStep, Math.max(1e-12, this.h * 1e-6));
+      this.maxStep = this.h;
+    }
     this.index = buildStateIndex(plan.stateLayout);
     const rawGroups = tick?.rateGroups ?? plan.discretePlan.rateGroups ?? plan.continuousPlan.rateGroups ?? [];
     this.rateGroups = sortRateGroups(rawGroups.length > 0 ? rawGroups : [{ period: 'T_min', k: 1, m: 1 }]);
@@ -310,6 +374,7 @@ export class EulerSolver {
     this.continuousSlotDecls = declaredSlots(plan.continuousPlan);
     this.discreteSlotDecls = declaredSlots(plan.discretePlan);
     this.history = new HistoryBuffer(options.historyCapacity ?? 8);
+    this.stepHint = this.hasMacroStep ? Math.min(this.h, this.maxStep) : Math.min(0.01, this.maxStep);
     this.stateValue = createSolverState(plan, this.index);
     const dp = plan.discretePlan;
     this.discreteHasWork = dp.nodes.length + dp.sinks.length + dp.outputs.length > 0;
@@ -354,6 +419,10 @@ export class EulerSolver {
     this.lastDiscreteSlots = [];
     this.probeLog.clear();
     this.history.clear();
+    this.stepHint = this.hasMacroStep ? Math.min(this.h, this.maxStep) : Math.min(0.01, this.maxStep);
+    this.solverStats.acceptedSteps = 0;
+    this.solverStats.rejectedSteps = 0;
+    this.solverStats.substeps = 0;
   }
 
   /** 对应 SolverRuntime.read_probe 的 values 列 */
@@ -361,8 +430,105 @@ export class EulerSolver {
     return [...(this.probeLog.get(id) ?? [])];
   }
 
-  /** 单步：03 号文档 2.8 的固定顺序 */
+  /** 单步：按 SolverConfig.type 与是否存在离散节拍分派积分器 */
   step(): StepResult {
+    if (!this.hasMacroStep) return this.stepContinuousAdaptive();
+    if (this.method === 'euler' || (this.method === 'odeN' && this.order === 1)) {
+      return this.stepEuler();
+    }
+    return this.stepAdvanced();
+  }
+
+  /** 纯连续自适应单步：直接按 absTol/relTol 推进一个自适应时间步（不依赖 h） */
+  private stepContinuousAdaptive(): StepResult {
+    const n = this.stateValue.n;
+    const time = this.stateValue.time;
+    const trace: StepEvent[] = [];
+    const inputs: EvalInputs = { ...this.inputs };
+    const event = (kind: StepEventKind, extra: Partial<StepEvent> = {}): StepEvent =>
+      ({ kind, n, time, ...extra });
+
+    trace.push(event('continuous-eval'));
+    const startSlots = this.evaluate(
+      this.plan.continuousPlan,
+      snapshotOf(this.stateValue, time),
+      time,
+      inputs,
+    );
+    const dx = this.index.continuous.map((entry) => readSlot(startSlots, this.derivativeSlot(entry)));
+
+    let y = Array.from(this.stateValue.continuous);
+    let accepted = 0;
+    let order = 2;
+    const stop = this.config.stop;
+    const remainingStop = stop !== undefined ? stop - time : undefined;
+    let dt = clampNumber(this.stepHint, this.minStep, this.maxStep);
+    if (remainingStop !== undefined && remainingStop > 0) dt = Math.min(dt, remainingStop);
+    if (remainingStop !== undefined && remainingStop <= 0) dt = 0;
+    if (dt > 0) {
+      for (let guard = 0; guard < 200000; guard += 1) {
+        const trial = this.trialStep(y, time, dt, inputs);
+        const landsOnStop = remainingStop !== undefined && dt >= remainingStop - 1e-12 * Math.max(1, time);
+        if (trial.errNorm <= 1 || dt <= this.minStep * (1 + 1e-12) || landsOnStop) {
+          y = trial.y;
+          order = trial.order;
+          accepted = dt;
+          const safe = trial.errNorm <= 0 || !Number.isFinite(trial.errNorm)
+            ? 5
+            : 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
+          this.stepHint = clampNumber(dt * safe, this.minStep, this.maxStep);
+          break;
+        }
+        this.solverStats.rejectedSteps += 1;
+        const safe = 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
+        dt = Math.max(this.minStep, dt * clampNumber(safe, 0.1, 0.5));
+        if (remainingStop !== undefined) dt = Math.min(dt, remainingStop);
+      }
+    }
+    if (accepted <= 0) {
+      // 已到达停止时间：零步长收尾（仅记录当前状态）
+      if (remainingStop !== undefined && remainingStop <= 0) {
+        accepted = 0;
+      } else {
+        // 极小步长兜底
+        accepted = this.minStep;
+        y = this.trialStep(y, time, accepted, inputs).y;
+      }
+    }
+    for (let i = 0; i < y.length; i += 1) this.stateValue.continuous[i] = y[i];
+    this.stateValue.n = n + 1;
+    this.stateValue.time = time + accepted;
+    this.solverStats.acceptedSteps += 1;
+    this.solverStats.substeps += 1;
+    trace.push(event('integrate'));
+
+    const endTime = this.stateValue.time;
+    const finalSlots = this.evaluate(
+      this.plan.continuousPlan,
+      snapshotOf(this.stateValue, endTime),
+      endTime,
+      inputs,
+    );
+    this.lastContinuousSlots = Array.from(finalSlots);
+    const probes = this.recordProbes(finalSlots, []);
+    trace.push(event('probe'));
+    this.history.push(snapshotOf(this.stateValue, endTime));
+    void order;
+    return {
+      n,
+      time,
+      dx,
+      dueGroups: [],
+      outputs: {},
+      probes,
+      trace,
+      continuousSlots: this.lastContinuousSlots,
+      discreteSlots: [],
+    };
+  }
+
+  /** 03 号文档 2.8 的固定顺序（显式 Euler；保持既有执行轨迹不变） */
+  private stepEuler(): StepResult {
     const n = this.stateValue.n;
     const time = n * this.h;
     this.stateValue.time = time;
@@ -431,6 +597,391 @@ export class EulerSolver {
     this.history.push(snapshotOf(this.stateValue, time));
     this.stateValue.n = n + 1;
     this.stateValue.time = (n + 1) * this.h;
+
+    return {
+      n,
+      time,
+      dx,
+      dueGroups: dueGroups.map((g) => ({ ...g })),
+      outputs,
+      probes,
+      trace,
+      continuousSlots: this.lastContinuousSlots,
+      discreteSlots,
+    };
+  }
+
+  /* ------------------------- 高阶 / 自适应积分实现 ------------------------- */
+
+  /** 连续导数 f(t,y)：复用连续分区求值器与导数槽位绑定 */
+  private derivativeAt(y: readonly number[], time: number, inputs: EvalInputs): number[] {
+    const snapshot: StateSnapshot = {
+      continuous: Array.from(y),
+      discrete: Array.from(this.stateValue.discrete),
+      zoh: Array.from(this.stateValue.zoh),
+      time,
+    };
+    const slots = this.evaluate(this.plan.continuousPlan, snapshot, time, inputs);
+    return this.index.continuous.map((entry) => readSlot(slots, this.derivativeSlot(entry)));
+  }
+
+  private errorNorm(err: readonly number[], yNew: readonly number[], yOld: readonly number[]): number {
+    let norm = 0;
+    for (let i = 0; i < yNew.length; i += 1) {
+      const scale = this.absTol + this.relTol * Math.max(Math.abs(yNew[i] ?? 0), Math.abs(yOld[i] ?? 0));
+      const value = Math.abs(err[i] ?? 0) / scale;
+      if (value > norm) norm = value;
+    }
+    return norm;
+  }
+
+  /** 显式单步 RK（order = 1..4），固定步长 */
+  private explicitRk(y: readonly number[], time: number, dt: number, inputs: EvalInputs, order: number): number[] {
+    const n = y.length;
+    if (order <= 1) {
+      const k1 = this.derivativeAt(y, time, inputs);
+      return y.map((v, i) => v + dt * (k1[i] ?? 0));
+    }
+    if (order === 2) {
+      const k1 = this.derivativeAt(y, time, inputs);
+      const y2 = y.map((v, i) => v + dt * (k1[i] ?? 0));
+      const k2 = this.derivativeAt(y2, time + dt, inputs);
+      return y.map((v, i) => v + 0.5 * dt * ((k1[i] ?? 0) + (k2[i] ?? 0)));
+    }
+    if (order === 3) {
+      const k1 = this.derivativeAt(y, time, inputs);
+      const y2 = y.map((v, i) => v + 0.5 * dt * (k1[i] ?? 0));
+      const k2 = this.derivativeAt(y2, time + 0.5 * dt, inputs);
+      const y3 = y.map((v, i) => v - dt * (k1[i] ?? 0) + 2 * dt * (k2[i] ?? 0));
+      const k3 = this.derivativeAt(y3, time + dt, inputs);
+      return y.map((v, i) => v + (dt / 6) * ((k1[i] ?? 0) + 4 * (k2[i] ?? 0) + (k3[i] ?? 0)));
+    }
+    const k1 = this.derivativeAt(y, time, inputs);
+    const y2 = y.map((v, i) => v + 0.5 * dt * (k1[i] ?? 0));
+    const k2 = this.derivativeAt(y2, time + 0.5 * dt, inputs);
+    const y3 = y.map((v, i) => v + 0.5 * dt * (k2[i] ?? 0));
+    const k3 = this.derivativeAt(y3, time + 0.5 * dt, inputs);
+    const y4 = y.map((v, i) => v + dt * (k3[i] ?? 0));
+    const k4 = this.derivativeAt(y4, time + dt, inputs);
+    return y.map((v, i) =>
+      v + (dt / 6) * ((k1[i] ?? 0) + 2 * (k2[i] ?? 0) + 2 * (k3[i] ?? 0) + (k4[i] ?? 0)));
+  }
+
+  /** Bogacki-Shampine RK23（3(2) 嵌入式） */
+  private stepRk23(y: readonly number[], time: number, dt: number, inputs: EvalInputs): { y: number[]; err: number[]; order: number } {
+    const k1 = this.derivativeAt(y, time, inputs);
+    const y2 = y.map((v, i) => v + 0.5 * dt * (k1[i] ?? 0));
+    const k2 = this.derivativeAt(y2, time + 0.5 * dt, inputs);
+    const y3 = y.map((v, i) => v + 0.75 * dt * (k2[i] ?? 0));
+    const k3 = this.derivativeAt(y3, time + 0.75 * dt, inputs);
+    const yNew = y.map((v, i) =>
+      v + dt * ((2 / 9) * (k1[i] ?? 0) + (1 / 3) * (k2[i] ?? 0) + (4 / 9) * (k3[i] ?? 0)));
+    const k4 = this.derivativeAt(yNew, time + dt, inputs);
+    const yLow = y.map((v, i) =>
+      v + dt * (
+        (7 / 24) * (k1[i] ?? 0) + (1 / 4) * (k2[i] ?? 0) +
+        (1 / 3) * (k3[i] ?? 0) + (1 / 8) * (k4[i] ?? 0)
+      ));
+    return { y: yNew, err: yNew.map((v, i) => v - (yLow[i] ?? 0)), order: 3 };
+  }
+
+  /** Dormand-Prince RK45（5(4) 嵌入式，FSAL） */
+  private stepRk45(y: readonly number[], time: number, dt: number, inputs: EvalInputs): { y: number[]; err: number[]; order: number } {
+    const k1 = this.derivativeAt(y, time, inputs);
+    const y2 = y.map((v, i) => v + dt * ((1 / 5) * (k1[i] ?? 0)));
+    const k2 = this.derivativeAt(y2, time + dt / 5, inputs);
+    const y3 = y.map((v, i) => v + dt * ((3 / 40) * (k1[i] ?? 0) + (9 / 40) * (k2[i] ?? 0)));
+    const k3 = this.derivativeAt(y3, time + (3 * dt) / 10, inputs);
+    const y4 = y.map((v, i) => v + dt * (
+      (44 / 45) * (k1[i] ?? 0) - (56 / 15) * (k2[i] ?? 0) + (32 / 9) * (k3[i] ?? 0)
+    ));
+    const k4 = this.derivativeAt(y4, time + (4 * dt) / 5, inputs);
+    const y5 = y.map((v, i) => v + dt * (
+      (19372 / 6561) * (k1[i] ?? 0) - (25360 / 2187) * (k2[i] ?? 0) +
+      (64448 / 6561) * (k3[i] ?? 0) - (212 / 729) * (k4[i] ?? 0)
+    ));
+    const k5 = this.derivativeAt(y5, time + (8 * dt) / 9, inputs);
+    const y6 = y.map((v, i) => v + dt * (
+      (9017 / 3168) * (k1[i] ?? 0) - (355 / 33) * (k2[i] ?? 0) +
+      (46732 / 5247) * (k3[i] ?? 0) + (49 / 176) * (k4[i] ?? 0) - (5103 / 18656) * (k5[i] ?? 0)
+    ));
+    const k6 = this.derivativeAt(y6, time + dt, inputs);
+    const yNew = y.map((v, i) => v + dt * (
+      (35 / 384) * (k1[i] ?? 0) + (500 / 1113) * (k3[i] ?? 0) +
+      (125 / 192) * (k4[i] ?? 0) - (2187 / 6784) * (k5[i] ?? 0) + (11 / 84) * (k6[i] ?? 0)
+    ));
+    const k7 = this.derivativeAt(yNew, time + dt, inputs);
+    const yLow = y.map((v, i) => v + dt * (
+      (5179 / 57600) * (k1[i] ?? 0) + (7571 / 16695) * (k3[i] ?? 0) +
+      (393 / 640) * (k4[i] ?? 0) - (92097 / 339200) * (k5[i] ?? 0) +
+      (187 / 2100) * (k6[i] ?? 0) + (1 / 40) * (k7[i] ?? 0)
+    ));
+    return { y: yNew, err: yNew.map((v, i) => v - (yLow[i] ?? 0)), order: 5 };
+  }
+
+  /** 线性方程组高斯消元（带部分主元）；奇异时返回 undefined */
+  private solveLinear(matrix: number[][], rhs: number[]): number[] | undefined {
+    const n = rhs.length;
+    const a = matrix.map((row, i) => [...row, rhs[i] ?? 0]);
+    for (let col = 0; col < n; col += 1) {
+      let pivot = col;
+      for (let row = col + 1; row < n; row += 1) {
+        if (Math.abs(a[row][col]) > Math.abs(a[pivot][col])) pivot = row;
+      }
+      if (Math.abs(a[pivot][col]) < 1e-14) return undefined;
+      if (pivot !== col) {
+        const tmp = a[pivot];
+        a[pivot] = a[col];
+        a[col] = tmp;
+      }
+      const diag = a[col][col];
+      for (let row = col + 1; row < n; row += 1) {
+        const factor = a[row][col] / diag;
+        if (factor === 0) continue;
+        for (let j = col; j <= n; j += 1) a[row][j] -= factor * a[col][j];
+      }
+    }
+    const x = new Array<number>(n).fill(0);
+    for (let row = n - 1; row >= 0; row -= 1) {
+      let sum = a[row][n];
+      for (let j = row + 1; j < n; j += 1) sum -= a[row][j] * x[j];
+      x[row] = sum / a[row][row];
+    }
+    return x;
+  }
+
+  /**
+   * 隐式单步（theta 法 / 隐式 Euler 与梯形公式）：
+   * G(Y) = Y - y - dt * ((1-theta) f(y,t) + theta f(Y,t+dt)) = 0，
+   * 牛顿迭代 + 数值雅可比（有限差分）；不收敛返回 undefined。
+   */
+  private implicitStep(
+    y: readonly number[],
+    time: number,
+    dt: number,
+    inputs: EvalInputs,
+    theta: number,
+  ): number[] | undefined {
+    const n = y.length;
+    if (n === 0) return [];
+    const f0 = this.derivativeAt(y, time, inputs);
+    let current = y.slice();
+    for (let iter = 0; iter < 16; iter += 1) {
+      const fCur = this.derivativeAt(current, time + dt, inputs);
+      const residual = current.map((v, i) =>
+        v - y[i] - dt * ((1 - theta) * (f0[i] ?? 0) + theta * (fCur[i] ?? 0)));
+      let resNorm = 0;
+      for (const r of residual) resNorm = Math.max(resNorm, Math.abs(r));
+      if (resNorm <= 1e-11 * (1 + Math.max(0, ...current.map((v) => Math.abs(v))))) return current;
+
+      const jac: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+      for (let j = 0; j < n; j += 1) {
+        const eps = 1e-7 * (1 + Math.abs(current[j]));
+        const perturbed = current.slice();
+        perturbed[j] += eps;
+        const fPert = this.derivativeAt(perturbed, time + dt, inputs);
+        for (let i = 0; i < n; i += 1) {
+          const df = ((fPert[i] ?? 0) - (fCur[i] ?? 0)) / eps;
+          jac[i][j] = (i === j ? 1 : 0) - dt * theta * df;
+        }
+      }
+      const delta = this.solveLinear(jac, residual.map((r) => -r));
+      if (!delta) return undefined;
+      let stepNorm = 0;
+      for (let i = 0; i < n; i += 1) {
+        current[i] += delta[i];
+        stepNorm = Math.max(stepNorm, Math.abs(delta[i]));
+      }
+      if (!Number.isFinite(stepNorm)) return undefined;
+      if (stepNorm <= 1e-12 * (1 + Math.max(0, ...current.map((v) => Math.abs(v))))) return current;
+    }
+    // 最后一次残差检查
+    const fCur = this.derivativeAt(current, time + dt, inputs);
+    const residual = current.map((v, i) =>
+      v - y[i] - dt * ((1 - theta) * (f0[i] ?? 0) + theta * (fCur[i] ?? 0)));
+    const resNorm = Math.max(0, ...residual.map((r) => Math.abs(r)));
+    return resNorm <= 1e-8 * (1 + Math.max(0, ...current.map((v) => Math.abs(v)))) ? current : undefined;
+  }
+
+  /** 单步核心：显式嵌入式 / Adams 预测校正 / 隐式（步长倍增误差） */
+  private trialStep(
+    y: readonly number[],
+    time: number,
+    dt: number,
+    inputs: EvalInputs,
+    abmHistory?: Array<{ t: number; y: number[]; f: number[]; dt: number }>,
+  ): { y: number[]; errNorm: number; order: number } {
+    if (this.method === 'ode45') {
+      const r = this.stepRk45(y, time, dt, inputs);
+      return { y: r.y, errNorm: this.errorNorm(r.err, r.y, y), order: r.order };
+    }
+    if (this.method === 'ode23') {
+      const r = this.stepRk23(y, time, dt, inputs);
+      return { y: r.y, errNorm: this.errorNorm(r.err, r.y, y), order: r.order };
+    }
+    if (this.method === 'ode113') {
+      const history = abmHistory ?? [];
+      const fNow = this.derivativeAt(y, time, inputs);
+      const last = history[history.length - 1];
+      const useABM = history.length >= 2 && last !== undefined && Math.abs(last.dt - dt) <= 0.05 * dt;
+      if (!useABM) {
+        // 起步 / 步长变化：用 RK3 与 RK4 之差估计局部误差
+        const high = this.explicitRk(y, time, dt, inputs, 4);
+        const low = this.explicitRk(y, time, dt, inputs, 3);
+        const err = high.map((v, i) => v - (low[i] ?? 0));
+        return { y: high, errNorm: this.errorNorm(err, high, y), order: 4 };
+      }
+      const prev = history[history.length - 2]!;
+      const yp = y.map((v, i) =>
+        v + dt * (1.5 * (fNow[i] ?? 0) - 0.5 * (prev.f[i] ?? 0)));
+      const fp = this.derivativeAt(yp, time + dt, inputs);
+      const yc = y.map((v, i) => v + 0.5 * dt * ((fNow[i] ?? 0) + (fp[i] ?? 0)));
+      const fc = this.derivativeAt(yc, time + dt, inputs);
+      const yc2 = y.map((v, i) => v + 0.5 * dt * ((fNow[i] ?? 0) + (fc[i] ?? 0)));
+      const err = yc2.map((v, i) => v - (yp[i] ?? 0));
+      return { y: yc2, errNorm: this.errorNorm(err, yc2, y), order: 2 };
+    }
+    // 隐式刚性求解器：二阶隐式梯形核心 + 步长倍增（Richardson）误差估计
+    // （当前阶段统一用牛顿隐式核心保证刚度稳定性；更高阶 BDF/TR-BDF2 逐步替换）
+    const implicitOrder = 2;
+    const theta = 0.5;
+    const core = (start: readonly number[], t: number, step: number): number[] | undefined =>
+      this.implicitStep(start, t, step, inputs, theta);
+    const big = core(y, time, dt);
+    const half = core(y, time, dt / 2);
+    const twoHalf = half === undefined ? undefined : core(half, time + dt / 2, dt / 2);
+    if (!big || !half || !twoHalf) {
+      return { y: y.slice(), errNorm: Number.POSITIVE_INFINITY, order: implicitOrder };
+    }
+    const divisor = Math.pow(2, implicitOrder) - 1;
+    const err = twoHalf.map((v, i) => (v - (big[i] ?? 0)) / divisor);
+    return { y: twoHalf, errNorm: this.errorNorm(err, twoHalf, y), order: implicitOrder };
+  }
+
+  /** 一个宏步 h 内的连续积分：非自适应高阶 RK 或自适应子步 */
+  private integrateInterval(y0: readonly number[], time0: number, inputs: EvalInputs): number[] {
+    if (this.method === 'odeN') {
+      this.solverStats.substeps += 1;
+      this.solverStats.acceptedSteps += 1;
+      return this.explicitRk(y0, time0, this.h, inputs, this.order);
+    }
+    let y = y0.slice();
+    let time = time0;
+    let remaining = this.h;
+    let dt = Math.min(this.stepHint, this.maxStep, remaining);
+    if (!(dt > 0)) dt = remaining;
+    const history: Array<{ t: number; y: number[]; f: number[]; dt: number }> = [];
+    let guard = 0;
+    const maxSubsteps = 200000;
+    const timeEps = 1e-13 * Math.max(1, this.h);
+    while (remaining > timeEps && guard < maxSubsteps) {
+      guard += 1;
+      dt = Math.min(dt, this.maxStep, remaining);
+      if (dt < this.minStep) dt = Math.min(this.minStep, remaining);
+      if (remaining - dt <= timeEps) dt = remaining;
+      const result = this.trialStep(y, time, dt, inputs, history);
+      if (result.errNorm <= 1 || dt <= this.minStep * (1 + 1e-12) || remaining <= timeEps) {
+        // 接受：ode113 记录历史（步长变化时清空重来）
+        if (this.method === 'ode113') {
+          history.push({ t: time + dt, y: result.y.slice(), f: this.derivativeAt(result.y, time + dt, inputs), dt });
+          if (history.length > 4) history.shift();
+          if (history.length >= 2) {
+            const hPrev = history[history.length - 2].dt;
+            if (Math.abs(hPrev - dt) > 0.05 * dt) history.splice(0, history.length - 1);
+          }
+        }
+        y = result.y;
+        time += dt;
+        remaining -= dt;
+        this.solverStats.acceptedSteps += 1;
+        this.solverStats.substeps += 1;
+        const safe = result.errNorm <= 0 || !Number.isFinite(result.errNorm) ? 5 : 0.9 * Math.pow(result.errNorm, -1 / (result.order + 1));
+        dt = clampNumber(dt * safe, 0.2, 5);
+        dt = Math.max(this.minStep, Math.min(this.maxStep, dt));
+      } else {
+        this.solverStats.rejectedSteps += 1;
+        const safe = 0.9 * Math.pow(result.errNorm, -1 / (result.order + 1));
+        dt = Math.max(this.minStep, dt * clampNumber(safe, 0.1, 0.5));
+      }
+      if (!(dt > 0) || !Number.isFinite(dt)) dt = Math.min(this.minStep, remaining);
+      if (remaining <= 0) break;
+    }
+    this.stepHint = Math.max(this.minStep, Math.min(this.maxStep, dt));
+    return y;
+  }
+
+  /** 高阶 / 自适应路径：离散节拍先按固定 h 调度，连续状态在一个宏步内按所选积分器推进 */
+  private stepAdvanced(): StepResult {
+    const n = this.stateValue.n;
+    const time = n * this.h;
+    this.stateValue.time = time;
+    const trace: StepEvent[] = [];
+    const inputs: EvalInputs = { ...this.inputs };
+    const event = (kind: StepEventKind, extra: Partial<StepEvent> = {}): StepEvent =>
+      ({ kind, n, time, ...extra });
+
+    // 1) 起始连续求值（与 Euler 一致：离散锁存前采样 ZOH 输入链）
+    trace.push(event('continuous-eval'));
+    const continuousSlots0 = this.evaluate(
+      this.plan.continuousPlan,
+      snapshotOf(this.stateValue, time),
+      time,
+      inputs,
+    );
+    this.lastContinuousSlots = Array.from(continuousSlots0);
+    const dx = this.index.continuous.map((entry) => readSlot(continuousSlots0, this.derivativeSlot(entry)));
+
+    // 2) 到期速率组按周期从小到大执行
+    const dueGroups = this.rateGroups.filter((group) => isDue(n, group.k));
+    let discreteSlots: readonly number[] = [];
+    const outputs: Record<string, number> = {};
+    for (const group of dueGroups) {
+      const extra = { k: group.k, period: group.period };
+      for (const entry of this.zohByGroup.get(this.groupKey(group)) ?? []) {
+        const value = this.sampleZoh(entry, continuousSlots0, time, inputs);
+        if (value === undefined) continue;
+        this.stateValue.zoh[entry.index] = value;
+        trace.push(event('zoh-latch', { ...extra, name: entry.id, value }));
+      }
+      trace.push(event('group-eval', extra));
+      const slots: SlotVector = this.discreteHasWork
+        ? this.evaluate(this.plan.discretePlan, snapshotOf(this.stateValue, time), time, inputs)
+        : EMPTY_SLOTS;
+      discreteSlots = Array.from(slots);
+      this.lastDiscreteSlots = discreteSlots;
+      for (const sink of this.sinksOf(group)) {
+        const entry = this.resolveSinkEntry(sink.name, sink.blockId, sink.slot);
+        if (entry) this.stateValue.discrete[entry.index] = readSlot(slots, sink.slot);
+        trace.push(event('sinks', { ...extra, name: sink.name, value: readSlot(slots, sink.slot) }));
+      }
+      for (const output of this.plan.discretePlan.outputs) {
+        const value = readSlot(slots, output.slot);
+        outputs[output.name] = value;
+        this.outputsValue[output.name] = value;
+        trace.push(event('outputs', { ...extra, name: output.name, value }));
+      }
+    }
+
+    // 3) 连续状态积分（一个宏步 h）
+    const nextY = this.integrateInterval(Array.from(this.stateValue.continuous), time, inputs);
+    for (let i = 0; i < nextY.length; i += 1) this.stateValue.continuous[i] = nextY[i];
+    trace.push(event('integrate'));
+
+    // 4) 记录探针（宏步末端状态）
+    const endTime = time + this.h;
+    const finalSlots = this.evaluate(
+      this.plan.continuousPlan,
+      snapshotOf(this.stateValue, endTime),
+      endTime,
+      inputs,
+    );
+    this.lastContinuousSlots = Array.from(finalSlots);
+    const probes = this.recordProbes(finalSlots, discreteSlots);
+    trace.push(event('probe'));
+
+    this.history.push(snapshotOf(this.stateValue, time));
+    this.stateValue.n = n + 1;
+    this.stateValue.time = endTime;
 
     return {
       n,

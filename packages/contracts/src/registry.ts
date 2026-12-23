@@ -33,7 +33,9 @@ export interface CodegenRule {
 /** 语义契约：类型 ID、端口签名、参数 schema、是否状态元件、采样周期约束、代码生成标志 */
 export interface BlockSpec {
   id: BlockType | (string & {});
-  kind: 'state' | 'compute' | 'alias';
+  /** UI 显示名（例如 Integrator → ∫、Compute → func）；缺省显示 id */
+  displayName?: string;
+  kind: 'state' | 'compute' | 'alias' | 'observer';
   ports: PortSpec[];
   params: JsonSchema;
   isStateElement: boolean;

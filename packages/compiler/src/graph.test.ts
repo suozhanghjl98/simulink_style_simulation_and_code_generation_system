@@ -120,7 +120,7 @@ function body(
 function simpleBody(blockId: string, inputs: string[], outputs: string[]): FunctionBodyIR {
   const first = inp(inputs[0] ?? 'u');
   const expr = inputs.slice(1).reduce<IRExpr>((acc, p) => bin('+', acc, inp(p)), first);
-  return body(blockId, inputs, outputs, [{ kind: 'return', expr }]);
+  return body(blockId, inputs, outputs, [{ kind: 'return', values: [expr] }]);
 }
 
 const codes = (ds: readonly { code: string }[]): string[] => ds.map((d) => d.code);
@@ -370,7 +370,7 @@ describe('T06：Goto/From 展平后与表达式展开后的图', () => {
         { kind: 'local_assign', name: 't', expr: { kind: 'unary', op: 'abs', arg: inp('u') } },
         { kind: 'if_else', condition: lit(1), then: [{ kind: 'expr', expr: lit(0) }], else: [] },
         { kind: 'for_loop', index: 'i', bound: lit(2), staticallyBounded: true, body: [] },
-        { kind: 'return', expr },
+        { kind: 'return', values: [expr] },
       ]),
     };
     const r = buildGraph(flat, bodies, rate());

@@ -413,7 +413,7 @@ describe('P0 新增/复制模块语义', () => {
           {
             id: 'c1',
             type: 'Compute',
-            params: { body: 'y = u', inputs: ['u', 'v'], outputs: ['y', 'z'] },
+            params: { body: 'def f(u, v):\n    return u' },
           },
         ],
       },
@@ -451,8 +451,6 @@ describe('P0 新增/复制模块语义', () => {
       expect(String(duplicated.type)).toBe('Compute');
       expect(duplicated.params).toEqual(original.params);
       expect(duplicated.params).not.toBe(original.params);
-      expect(duplicated.params.inputs).not.toBe(original.params.inputs);
-      expect(duplicated.params.outputs).not.toBe(original.params.outputs);
 
       const dupNode = store.getView()!.nodes!.find((node) => node.id === 'Compute-1');
       expect(dupNode).toMatchObject({
@@ -752,7 +750,7 @@ describe('P0 删除选中连线与检查器装配', () => {
           {
             id: 'Compute-1',
             type: 'Compute',
-            params: { body: 'y = u', inputs: ['u'], outputs: ['y'] },
+            params: { body: 'def f(u):\n    return u' },
           },
         ],
       },
@@ -795,14 +793,14 @@ describe('P0 删除选中连线与检查器装配', () => {
           target: 'semantic',
           payload: {
             blockId: 'Compute-1',
-            params: { body: 'y = add(u, 2);', inputs: ['u'], outputs: ['y'] },
+            params: { body: 'def f(u):\n    return add(u, 2)' },
           },
         });
       });
       expect(q('[data-testid="inspector"]')).toBe(inspectorEl);
       expect(q('[data-testid="block-label-input"]')).toBe(labelInput);
       expect(q('[data-testid="body-input"]')).toBe(bodyInput);
-      expect(bodyInput.value).toBe('y = add(u, 2);');
+      expect(bodyInput.value).toBe('def f(u):\n    return add(u, 2)');
       expect(labelInput.value).toBe('主控');
       expect(document.activeElement).toBe(labelInput);
       expect(labelInput.selectionStart).toBe(1);
@@ -953,19 +951,19 @@ describe('P0 编译状态、全局诊断与定位', () => {
     const { app, q, qAll, dispose } = await mountApp();
     try {
       const compute = blockRegistry.get('Compute')!;
-      const body = 'y = add(u, 2);\nstate = 3;\n';
+      const body = 'def f(u):\n    state = 3\n';
       await act(async () => {
         app.addBlockAt(compute, { x: 40, y: 40 });
         app.addBlockAt(compute, { x: 300, y: 40 });
         app.store.dispatch({
           kind: 'set-param',
           target: 'semantic',
-          payload: { blockId: 'Compute-1', params: { body, inputs: ['u'], outputs: ['y'] } },
+          payload: { blockId: 'Compute-1', params: { body } },
         });
         app.store.dispatch({
           kind: 'set-param',
           target: 'semantic',
-          payload: { blockId: 'Compute-2', params: { body, inputs: ['u'], outputs: ['y'] } },
+          payload: { blockId: 'Compute-2', params: { body } },
         });
       });
       // 当前选中 Compute-2

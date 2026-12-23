@@ -82,18 +82,18 @@ afterEach(() => {
 });
 
 describe('块库由 BlockSpec 生成', () => {
-  it('四类块的类型名、端口名、默认图标均取自注册表', () => {
+  it('全部块的类型名、端口名、默认图标均取自注册表', () => {
     const items = createPaletteItems(blockRegistry);
     expect(items.map((item) => item.id)).toEqual(BLOCK_SPEC_LIST.map((spec) => spec.id));
-    expect(items.map((item) => item.label)).toEqual(BLOCK_SPEC_LIST.map((spec) => spec.id));
-    expect(items).toHaveLength(4);
+    expect(items.map((item) => item.label)).toEqual(BLOCK_SPEC_LIST.map((spec) => spec.displayName ?? spec.id));
+    expect(items).toHaveLength(BLOCK_SPEC_LIST.length);
     for (const item of items) {
       expect(item.ports.map((port) => port.name)).toEqual(item.spec.ports.map((p) => p.name));
       expect(item.ports.map((port) => port.direction)).toEqual(item.spec.ports.map((p) => p.direction));
       expect(item.icon).toBe(defaultIconFor(item.spec));
       expect(item.icon.length).toBeGreaterThan(0);
     }
-    expect(groupPaletteItems(items).map((g) => g.group)).toEqual(['状态元件', '计算块']);
+    expect(groupPaletteItems(items).map((g) => g.group)).toEqual(['状态元件', '计算块', '观测']);
   });
 
   it('Palette 渲染出每个类型名与端口名，且快照稳定', () => {
@@ -111,7 +111,7 @@ describe('块库由 BlockSpec 生成', () => {
         p.getAttribute('data-port-name'),
       );
       expect(shown).toEqual(spec?.ports.map((p) => p.name));
-      expect(el.querySelector('.palette-label')?.textContent).toBe(spec?.id);
+      expect(el.querySelector('.palette-label')?.textContent).toBe(spec?.displayName ?? spec?.id);
       expect(el.querySelector('.palette-icon')?.textContent).toBe(defaultIconFor(spec as BlockSpec));
     }
     expect(container.innerHTML).toMatchSnapshot();
@@ -147,9 +147,10 @@ describe('块库由 BlockSpec 生成', () => {
     ]);
     const registry = createBlockRegistry([...BLOCK_SPEC_LIST, custom]);
     const items = createPaletteItems(registry);
-    expect(items).toHaveLength(5);
-    expect(items[4].label).toBe('Gain');
-    expect(items[4].ports.map((p) => p.name)).toEqual(['in0', 'out0']);
+    expect(items).toHaveLength(BLOCK_SPEC_LIST.length + 1);
+    const customItem = items[items.length - 1];
+    expect(customItem.label).toBe('Gain');
+    expect(customItem.ports.map((p) => p.name)).toEqual(['in0', 'out0']);
     render(createElement(Palette, { registry }));
     const el = container.querySelector('[data-block-type="Gain"]');
     expect(
