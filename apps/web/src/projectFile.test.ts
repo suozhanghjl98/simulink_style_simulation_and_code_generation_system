@@ -1,0 +1,164 @@
+import { describe, expect, it } from 'vitest';
+import type { ModelDocument } from '@ode/contracts';
+import {
+  PROJECT_FILENAME_FALLBACK,
+  parseProject,
+  serializeProject,
+  suggestProjectFilename,
+} from './projectFile';
+
+function sampleProject(): ModelDocument {
+  return {
+    schemaVersion: '0.2',
+    id: 'mdl_project_test',
+    name: '测试工程：单摆/反馈',
+    semantic: {
+      blocks: [
+        { id: 'i_theta', type: 'Integrator', params: { x0: 0.2 } },
+        {
+          id: 'compute_sin',
+          type: 'Compute',
+          params: { body: 'def f(u):\n    return sin(u)' },
+        },
+        { id: 'obs_theta', type: 'Observer', params: { name: 'theta', group: '状态' } },
+      ],
+      lines: [
+        {
+          id: 'L1',
+          from: { block: 'compute_sin', port: 'y' },
+          to: { block: 'i_theta', port: 'dx/dt' },
+        },
+      ],
+      boundaries: { inputs: [], constants: { g: 9.81 } },
+      config: {
+        solver: { type: 'fixed-step-euler', h: 0.01, stop: 2 },
+        probes: [{ signal: 'L1', name: 'theta', enabled: true }],
+      },
+    },
+    view: {
+      nodes: [
+        { id: 'i_theta', x: 80, y: 60, label: '角度积分', style: 'accent' },
+        { id: 'compute_sin', x: 280, y: 60, collapsed: true },
+      ],
+      edges: [{ id: 'L1', points: [[200, 100], [260, 100]] }],
+      annotations: [{ id: 'a1', text: '反馈回路', x: 10, y: 10 }],
+    },
+  };
+}
+
+describe('projectFile 工程序列化与解析', () => {
+  it('serializeProject 输出 2 空格缩进的格式化 JSON，完整保留 semantic 与 view', () => {
+    const project = sampleProject();
+    const text = serializeProject(project);
+    expect(text).toBe(JSON.stringify(project, null, 2));
+    expect(text).toContain('\n  "semantic": {');
+    expect(text).toContain('\n  "view": {');
+  });
+
+  it('parseProject 与 serializeProject 往返一致', () => {
+    const project = sampleProject();
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.document).toEqual(project);
+    expect(parsed.document.view?.nodes).toHaveLength(2);
+    expect(parsed.document.semantic.blocks.map((block) => block.id)).toEqual([
+      'i_theta',
+      'compute_sin',
+      'obs_theta',
+    ]);
+  });
+
+  it('parseProject 接受最小合法结构（对象 + semantic.blocks/lines 数组）', () => {
+    const parsed = parseProject(
+      JSON.stringify({ semantic: { blocks: [], lines: [] } }),
+    );
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.document.semantic.blocks).toEqual([]);
+      expect(parsed.document.semantic.lines).toEqual([]);
+    }
+  });
+
+  it('非法 JSON、空内容、非对象顶层返回可读错误', () => {
+    const broken = parseProject('{ "semantic": ');
+    expect(broken.ok).toBe(false);
+    if (!broken.ok) expect(broken.error).toContain('JSON');
+
+    const empty = parseProject('   ');
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) expect(empty.error).toContain('为空');
+
+    for (const text of ['[]', '"doc"', '42', 'null']) {
+      const result = parseProject(text);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain('对象');
+    }
+  });
+
+  it('缺少 semantic 或 blocks/lines 不是数组时返回明确错误', () => {
+    const missing = parseProject(JSON.stringify({ id: 'x', name: 'no semantic' }));
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.error).toContain('semantic');
+
+    const nullSemantic = parseProject(JSON.stringify({ semantic: null }));
+    expect(nullSemantic.ok).toBe(false);
+    if (!nullSemantic.ok) expect(nullSemantic.error).toContain('semantic');
+
+    const badBlocks = parseProject(
+      JSON.stringify({ semantic: { blocks: {}, lines: [] } }),
+    );
+    expect(badBlocks.ok).toBe(false);
+    if (!badBlocks.ok) expect(badBlocks.error).toContain('semantic.blocks');
+
+    const badLines = parseProject(
+      JSON.stringify({ semantic: { blocks: [], lines: 'none' } }),
+    );
+    expect(badLines.ok).toBe(false);
+    if (!badLines.ok) expect(badLines.error).toContain('semantic.lines');
+  });
+});
+
+describe('projectFile 文件名生成', () => {
+  it('基于模型名称生成 .json 文件名，并清理非法字符', () => {
+    const filename = suggestProjectFilename({
+      name: 'a/b\\c:d*e?f"g<h>i|j',
+      id: 'mdl_1',
+    });
+    expect(filename).toBe('a_b_c_d_e_f_g_h_i_j.json');
+    expect(filename.endsWith('.json')).toBe(true);
+    expect(filename).not.toMatch(/[<>:"/\\|?*]/);
+  });
+
+  it('名称包含空格/中文与斜杠时保留可读内容并压缩空白', () => {
+    expect(suggestProjectFilename({ name: '  单摆 / 反馈   模型  ', id: 'mdl_x' })).toBe(
+      '单摆 _ 反馈 模型.json',
+    );
+  });
+
+  it('去除首尾点号与空格，规避 Windows 保留设备名', () => {
+    expect(suggestProjectFilename({ name: 'demo... ', id: 'ignored' })).toBe('demo.json');
+    expect(suggestProjectFilename({ name: 'CON', id: 'ignored' })).toBe('_CON.json');
+  });
+
+  it('名称为空时回退 id，二者皆空时回退默认主体', () => {
+    expect(suggestProjectFilename({ name: '   ', id: 'mdl:fallback/1' })).toBe(
+      'mdl_fallback_1.json',
+    );
+    expect(suggestProjectFilename({ name: '', id: '' })).toBe(
+      `${PROJECT_FILENAME_FALLBACK}.json`,
+    );
+    expect(suggestProjectFilename({} as { name?: unknown; id?: unknown })).toBe(
+      `${PROJECT_FILENAME_FALLBACK}.json`,
+    );
+  });
+
+  it('示例模型文件名安全且以 .json 结尾', () => {
+    const filename = suggestProjectFilename({
+      name: '小幅度单摆示例（显式 sin 块 + 1/s 反馈）',
+      id: 'mdl_demo_small_pendulum',
+    });
+    expect(filename).toBe('小幅度单摆示例（显式 sin 块 + 1_s 反馈）.json');
+    expect(filename).not.toMatch(/[<>:"/\\|?*]/);
+  });
+});
