@@ -36,6 +36,7 @@ import {
   buildCanvasModel,
   createEditorAdapter,
   defaultPortLabelsVisible,
+  defaultNodeSize,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_COLUMNS,
@@ -325,11 +326,13 @@ function occupiedRects(document: ModelDocument, registry: BlockRegistry): RectLi
   const canvas = buildCanvasModel(document.semantic, document.view, registry);
   const byId = new Map<string, RectLike>();
   for (const node of canvas.nodes) {
+    const data = (node.data ?? {}) as { type?: unknown; params?: Record<string, unknown> };
+    const fallback = defaultNodeSize(String(data.type ?? ''), data.params);
     byId.set(node.id, {
       x: node.x,
       y: node.y,
-      w: node.w ?? DEFAULT_NODE_WIDTH,
-      h: node.h ?? DEFAULT_NODE_HEIGHT,
+      w: node.w ?? fallback.w,
+      h: node.h ?? fallback.h,
     });
   }
   for (const node of document.view?.nodes ?? []) {
@@ -429,6 +432,45 @@ function cloneValue<T>(value: T): T {
     return out as T;
   }
   return value;
+}
+
+/**
+ * 新块初始参数：通用地从 BlockSpec.params 的 JSON Schema 属性默认值派生
+ * （`properties.*.default`），不写块类型分支或端口名字面量。
+ * alias 类块（Goto/From）的必填文本标签在 schema 未声明 default 时以语义默认 'A' 起步。
+ */
+function defaultParamsFromSpec(spec: BlockSpec): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  const schema = spec.params;
+  if (!schema || typeof schema !== 'object') return params;
+  const properties = schema.properties;
+  if (!properties || typeof properties !== 'object') return params;
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const aliasKind = String(spec.kind) === 'alias';
+  for (const [key, property] of Object.entries(properties)) {
+    if (!property || typeof property !== 'object') continue;
+    if (property.default !== undefined) {
+      params[key] = cloneValue(property.default);
+      continue;
+    }
+    if (aliasKind && required.has(key) && property.type === 'string') {
+      params[key] = 'A';
+    }
+  }
+  return params;
+}
+
+/** 插入新块时的初始参数：schema 默认值 + 接口标签的作用域唯一默认名称 */
+function initialParamsFor(
+  spec: BlockSpec,
+  blocks: readonly SemanticBlock[],
+): Record<string, unknown> {
+  const params = defaultParamsFromSpec(spec);
+  if (spec.id === 'Inport' || spec.id === 'Outport') {
+    // 接口标签默认名称在定义内输入输出合计唯一：in1/in2… 或 out1/out2…
+    params.name = nextPortLabelName(blocks, spec.id);
+  }
+  return params;
 }
 
 /**
@@ -837,21 +879,18 @@ export function createAppServices(
     const current = store.getDocument();
     const projection = currentProjection(current);
     const id = nextBlockId(spec.id, current);
+    const params = initialParamsFor(spec, projection.blocks);
+    // 默认尺寸按块类型/参数派生（Constant/Goto/From/Inport/Outport/无输入源 Compute 为 120×40，其余 160×80）
+    const size = defaultNodeSize(spec.id, params);
     const occupied = occupiedRects(projection.projected, registry);
     const desired = { x: quantizeToGrid(position.x), y: quantizeToGrid(position.y) };
     const slot = nearestFreeSlot(
       desired,
-      DEFAULT_NODE_WIDTH,
-      DEFAULT_NODE_HEIGHT,
+      size.w,
+      size.h,
       occupied,
-      () => freeGridSlot(projection.projected, registry),
+      () => freeGridSlot(projection.projected, registry, size),
     );
-    let params: Record<string, unknown> = {};
-    if (spec.id === 'Inport' || spec.id === 'Outport') {
-      // 接口标签默认名称在定义内输入输出合计唯一：in1/in2… 或 out1/out2…
-      const name = nextPortLabelName(projection.blocks, spec.id);
-      params = { name };
-    }
     const defId = projection.definitionId;
     const cmd: Command = {
       kind: 'add-block',
@@ -859,7 +898,7 @@ export function createAppServices(
       payload: {
         id,
         block: { id, type: spec.id, params },
-        node: { x: slot.x, y: slot.y },
+        node: { x: slot.x, y: slot.y, w: size.w, h: size.h },
       },
       ...(defId !== undefined ? { scope: defId } : {}),
     };
@@ -880,13 +919,17 @@ export function createAppServices(
     const viewNode = (projection.view?.nodes ?? []).find((node) => node.id === sourceId);
     const originX = quantizeToGrid(sourceNode?.x ?? viewNode?.x ?? 0);
     const originY = quantizeToGrid(sourceNode?.y ?? viewNode?.y ?? 0);
+    const defaultSize = defaultNodeSize(
+      String(source.type),
+      (source.params ?? {}) as Record<string, unknown>,
+    );
     const width = Math.max(
       GRID_SIZE,
-      quantizeToGrid(sourceNode?.w ?? viewNode?.w ?? DEFAULT_NODE_WIDTH),
+      quantizeToGrid(sourceNode?.w ?? viewNode?.w ?? defaultSize.w),
     );
     const height = Math.max(
       GRID_SIZE,
-      quantizeToGrid(sourceNode?.h ?? viewNode?.h ?? DEFAULT_NODE_HEIGHT),
+      quantizeToGrid(sourceNode?.h ?? viewNode?.h ?? defaultSize.h),
     );
     const newId = nextBlockId(String(source.type), current);
 
@@ -1097,7 +1140,8 @@ export function createAppServices(
     renamePortLabel,
     addBlock(spec) {
       const projection = currentProjection();
-      const slot = freeGridSlot(projection.projected, registry);
+      const size = defaultNodeSize(spec.id, initialParamsFor(spec, projection.blocks));
+      const slot = freeGridSlot(projection.projected, registry, size);
       addBlockAt(spec, slot);
     },
     addBlockAt,
@@ -1178,27 +1222,36 @@ export function createAppServices(
 /**
  * 格点定位：新增块落在网格上第一个与已有节点保持一个网格净距的空位。
  * 只读取 view 几何（显示数据），不参与语义推导；坐标与步长均为 GRID_SIZE 整数倍。
+ * `size` 为待放入块的默认尺寸（紧凑块 120×40，其余 160×80），保证落位判定与实际占用一致。
  */
 function freeGridSlot(
   current: ModelDocument,
   registry: BlockRegistry,
+  size: { readonly w: number; readonly h: number } = {
+    w: DEFAULT_NODE_WIDTH,
+    h: DEFAULT_NODE_HEIGHT,
+  },
 ): { x: number; y: number } {
   const canvas = buildCanvasModel(current.semantic, current.view, registry);
-  const occupied = canvas.nodes.map((node) => ({
-    x: node.x,
-    y: node.y,
-    w: node.w ?? DEFAULT_NODE_WIDTH,
-    h: node.h ?? DEFAULT_NODE_HEIGHT,
-  }));
+  const occupied = canvas.nodes.map((node) => {
+    const data = (node.data ?? {}) as { type?: unknown; params?: Record<string, unknown> };
+    const fallback = defaultNodeSize(String(data.type ?? ''), data.params);
+    return {
+      x: node.x,
+      y: node.y,
+      w: node.w ?? fallback.w,
+      h: node.h ?? fallback.h,
+    };
+  });
   const clearance = GRID_SIZE;
   for (let row = 0; row < 64; row += 1) {
     for (let column = 0; column < GRID_COLUMNS; column += 1) {
       const x = quantizeToGrid(GRID_ORIGIN_X + column * GRID_STEP_X);
       const y = quantizeToGrid(GRID_ORIGIN_Y + row * GRID_STEP_Y);
       const free = occupied.every((rect) =>
-        x + DEFAULT_NODE_WIDTH + clearance <= rect.x ||
+        x + size.w + clearance <= rect.x ||
         x >= rect.x + rect.w + clearance ||
-        y + DEFAULT_NODE_HEIGHT + clearance <= rect.y ||
+        y + size.h + clearance <= rect.y ||
         y >= rect.y + rect.h + clearance,
       );
       if (free) return { x, y };
@@ -1289,10 +1342,11 @@ function CanvasHost(props: { services: AppServices }): ReactElement {
         services.addBlock(spec);
         return;
       }
-      // 中心对齐鼠标：desired = quantize(pos - 默认节点一半)
+      // 中心对齐鼠标：desired = quantize(pos - 该块默认尺寸一半)
+      const dropSize = defaultNodeSize(spec.id, defaultParamsFromSpec(spec));
       services.addBlockAt(spec, {
-        x: quantizeToGrid(position.x - DEFAULT_NODE_WIDTH / 2),
-        y: quantizeToGrid(position.y - DEFAULT_NODE_HEIGHT / 2),
+        x: quantizeToGrid(position.x - dropSize.w / 2),
+        y: quantizeToGrid(position.y - dropSize.h / 2),
       });
     },
   });

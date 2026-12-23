@@ -15,7 +15,6 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import type {
-  BlockSpec,
   CompilationResult,
   CompilerRegistry,
   ComputePlan,
@@ -23,7 +22,7 @@ import type {
   ModelDocument,
   Semantic,
 } from '@ode/contracts';
-import { compilerRegistry, createBlockRegistry } from '../../packages/blockspecs/src/index';
+import { compilerRegistry } from '../../packages/blockspecs/src/index';
 import { compile } from '../../packages/compiler/src/index';
 import { createInterpreter } from '../../runtime/solver/interp';
 import { createEulerSolver, type EulerSolver } from '../../runtime/solver/euler';
@@ -51,35 +50,11 @@ export const FIXTURE_DIR = fileURLToPath(
   new URL('../../packages/contracts/fixtures/', import.meta.url),
 );
 
-function aliasSpec(id: string, inPort: string, outPort: string): BlockSpec {
-  return {
-    id,
-    kind: 'alias',
-    ports: [
-      { name: inPort, direction: 'in', type: 'real' },
-      { name: outPort, direction: 'out', type: 'real' },
-    ],
-    params: {
-      type: 'object',
-      properties: { tag: { type: 'string', minLength: 1 } },
-      required: ['tag'],
-      additionalProperties: false,
-    },
-    isStateElement: false,
-    stateCount: 0,
-    codegen: { enabled: false },
-  };
-}
-
-/** 与 T23 夹具一致的扩展注册表（四类块 + 两个连接别名规格） */
-export const aliasRegistry: CompilerRegistry = {
-  blocks: createBlockRegistry([
-    ...compilerRegistry.blocks.list(),
-    aliasSpec('Goto', 'u', 'y'),
-    aliasSpec('From', 'y', 'y'),
-  ]),
-  functions: compilerRegistry.functions,
-};
+/**
+ * Goto/From 已进入默认注册表（BLOCK_SPEC_LIST），历史夹具的 `registry:'alias-extended'`
+ * 无需再注入重复 id 的扩展规格，直接落到默认 compilerRegistry。
+ */
+export const aliasRegistry: CompilerRegistry = compilerRegistry;
 
 export function loadFixtures(): Fixture[] {
   return readdirSync(FIXTURE_DIR)

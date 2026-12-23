@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeDiagnostic, type Command, type DiagnosticOrigin, type ModelDocument } from '@ode/contracts';
-import { blockRegistry } from '../../../packages/blockspecs/src/index';
+import { blockRegistry, validateBlockParams } from '../../../packages/blockspecs/src/index';
 import { createEditorAdapter, type EditorAdapterHandle } from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
@@ -752,6 +752,61 @@ describe('P0 新增/复制模块语义', () => {
     } finally {
       selectionStore.getState().clear();
       services.dispose();
+    }
+  });
+
+  it('Constant / Goto / From 插入：schema 默认参数、默认 120×40、校验通过，复制保持紧凑尺寸', async () => {
+    const { app, dispose } = await mountApp();
+    try {
+      const constant = blockRegistry.get('Constant')!;
+      const goto = blockRegistry.get('Goto')!;
+      const from = blockRegistry.get('From')!;
+      let cid = '';
+      let gid = '';
+      let fid = '';
+      await act(async () => {
+        cid = app.addBlockAt(constant, { x: 40, y: 40 });
+        gid = app.addBlockAt(goto, { x: 500, y: 40 });
+        fid = app.addBlockAt(from, { x: 40, y: 200 });
+      });
+      const doc = app.store.getDocument();
+      const blockOf = (id: string) =>
+        app.store.getDocument().semantic.blocks.find((block) => block.id === id)!;
+      expect(doc.semantic.blocks.map((block) => block.id)).toEqual([
+        'Constant-1',
+        'Goto-1',
+        'From-1',
+      ]);
+      expect(blockOf(cid).params).toEqual({ value: 1 });
+      expect(blockOf(gid).params).toEqual({ tag: 'A' });
+      expect(blockOf(fid).params).toEqual({ tag: 'A' });
+      expect(validateBlockParams(constant, blockOf(cid).params).valid).toBe(true);
+      expect(validateBlockParams(goto, blockOf(gid).params).valid).toBe(true);
+      expect(validateBlockParams(from, blockOf(fid).params).valid).toBe(true);
+      const nodeOf = (id: string) =>
+        app.store.getDocument().view?.nodes?.find((node) => node.id === id)!;
+      for (const id of [cid, gid, fid]) {
+        const node = nodeOf(id);
+        expect({ w: node.w, h: node.h }).toEqual({ w: 120, h: 40 });
+        expect(node.x % 20).toBe(0);
+        expect(node.y % 20).toBe(0);
+      }
+
+      // 复制紧凑块：保持 120×40，落点按紧凑宽度避让（40 + 120 + 20 = 180）
+      const dupId = app.duplicateBlock(cid)!;
+      expect(dupId).toBe('Constant-2');
+      expect(nodeOf(dupId)).toMatchObject({ x: 180, y: 40, w: 120, h: 40 });
+      expect(blockOf(dupId).params).toEqual({ value: 1 });
+
+      // 从块库点击插入（addBlock）同样带默认参数且尺寸紧凑
+      await act(async () => {
+        app.addBlock(constant);
+      });
+      const added = app.store.getDocument().semantic.blocks.find((block) => block.id === 'Constant-3')!;
+      expect(added.params).toEqual({ value: 1 });
+      expect({ w: nodeOf('Constant-3').w, h: nodeOf('Constant-3').h }).toEqual({ w: 120, h: 40 });
+    } finally {
+      await dispose();
     }
   });
 });

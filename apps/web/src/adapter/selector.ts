@@ -8,6 +8,7 @@
  */
 import type {
   BlockRegistry,
+  BlockSpec,
   CanvasEdge,
   CanvasModel,
   CanvasNode,
@@ -21,9 +22,8 @@ import type {
   ViewSelector,
 } from '@ode/contracts';
 import {
-  DEFAULT_NODE_HEIGHT,
-  DEFAULT_NODE_WIDTH,
   defaultGridLayout,
+  defaultNodeSize,
   minNodeHeightForPorts,
   normalizedRect,
   portAnchors,
@@ -46,6 +46,10 @@ export interface CanvasNodeData extends Record<string, unknown> {
   type: string;
   /** 画布中心类型标签（UI 显示名；未配置时回退 type） */
   typeLabel?: string;
+  /** 画布中心主符号（语义派生：常量值 / Goto / From / 无输入源 Compute；缺省用 typeLabel） */
+  symbol?: string;
+  /** 主符号旁的小字细节（常量标记 / 别名 tag / 源模式提示），纯显示数据 */
+  detail?: string;
   label: string;
   params: Record<string, unknown>;
   anchors: Record<string, Point>;
@@ -75,6 +79,46 @@ const EMPTY_REGISTRY: BlockRegistry = {
   has: () => false,
   list: () => [],
 };
+
+function trimmedText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * 画布中心符号派生（纯显示数据，不引入端口名清单与几何/颜色字段）：
+ * - constant 类别（Constant）：优先显示常量数值，小字细节 'C'；数值非法时回退 'C'；
+ * - alias 类别（Goto / From）：中心显示语义名，小字细节 `[tag]`；
+ * - compute 类别且端口派生为「0 输入 + 有输出」：无输入源模式，显示 '~' 与小字 '源'；
+ * - 其余块不派生，沿用 typeLabel（displayName）/ blockType 既有外观。
+ */
+function deriveBlockSymbol(
+  blockType: string,
+  spec: BlockSpec | undefined,
+  params: Readonly<Record<string, unknown>>,
+  ports: readonly PortSpec[],
+): { readonly symbol?: string; readonly detail?: string } {
+  const kind = String(spec?.kind ?? '');
+  if (kind === 'constant' || blockType === 'Constant') {
+    const value = params.value;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return { symbol: String(value), detail: 'C' };
+    }
+    return { symbol: 'C' };
+  }
+  if (blockType === 'Goto' || blockType === 'From') {
+    const tag = trimmedText(params.tag);
+    return {
+      symbol: blockType,
+      ...(tag.length > 0 ? { detail: `[${tag}]` } : {}),
+    };
+  }
+  if (kind === 'compute' || blockType === 'Compute') {
+    const hasInput = ports.some((port) => port.direction === 'in');
+    const hasOutput = ports.some((port) => port.direction === 'out');
+    if (!hasInput && hasOutput) return { symbol: '~', detail: '源' };
+  }
+  return {};
+}
 
 function specsFor(
   registry: BlockRegistry | undefined,
@@ -120,16 +164,22 @@ export function buildCanvasModel(
 
   const nodes: CanvasNode[] = blocks.map((block) => {
     const ports = specsFor(registry, block, semantic);
+    const defaultSize = defaultNodeSize(
+      String(block.type),
+      (block.params ?? {}) as Readonly<Record<string, unknown>>,
+      grid,
+    );
     const fallback = defaults.get(block.id) ?? {
       x: 0,
       y: 0,
-      w: DEFAULT_NODE_WIDTH,
-      h: DEFAULT_NODE_HEIGHT,
+      w: defaultSize.w,
+      h: defaultSize.h,
     };
     const viewNode = nodesById.get(block.id);
     const normalized = normalizedRect(viewNode, fallback, grid);
-    // 端口变多时按 2 格间隔需要更高节点：自动向上扩展（底边不动，保持与下方模块净距）
-    const requiredH = minNodeHeightForPorts(ports);
+    // 端口变多时按 2 格间隔需要更高节点：自动向上扩展（底边不动，保持与下方模块净距）；
+    // 紧凑块（默认 40 高、单端口）以自身默认高度为下限，不会被强行拉回 80。
+    const requiredH = minNodeHeightForPorts(ports, fallback.h);
     const rect =
       normalized.h < requiredH
         ? {
@@ -139,9 +189,13 @@ export function buildCanvasModel(
           }
         : normalized;
     const spec = registry?.get(String(block.type));
+    const params = (block.params ?? {}) as Readonly<Record<string, unknown>>;
+    const symbolFields = deriveBlockSymbol(String(block.type), spec, params, ports);
     const data: CanvasNodeData = {
       type: String(block.type),
       ...(spec?.displayName !== undefined ? { typeLabel: spec.displayName } : {}),
+      ...(symbolFields.symbol !== undefined ? { symbol: symbolFields.symbol } : {}),
+      ...(symbolFields.detail !== undefined ? { detail: symbolFields.detail } : {}),
       label: viewNode?.label ?? block.id,
       params: { ...block.params },
       anchors: portAnchors(ports, rect.w, rect.h),

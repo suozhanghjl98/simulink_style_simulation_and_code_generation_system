@@ -3,6 +3,7 @@
 import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeDiagnostic, type ModelDocument } from '@ode/contracts';
+import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import { createEditorAdapter } from './adapter';
 import { createApp, createAppServices, type AppServices } from './app';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
@@ -132,8 +133,8 @@ describe('子模块作用域地址栏（面包屑）', () => {
       expect((q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
       expect((q('[data-testid="enter-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
       expect((q('[data-testid="unpack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
-      // 根作用域块库仍只含五类普通块
-      expect(qAll('[data-testid="palette-item"]')).toHaveLength(5);
+      // 根作用域块库含注册表全部普通块（不含子模块接口标签）
+      expect(qAll('[data-testid="palette-item"]')).toHaveLength(blockRegistry.list().length);
     } finally {
       await dispose();
     }
@@ -222,7 +223,7 @@ describe('进入子模块、面包屑切换与层级编辑', () => {
       expect(group?.textContent).toContain('输入标签');
       expect(group?.textContent).toContain('输出标签');
       expect(qAll('[data-testid="palette-interface-item"]')).toHaveLength(2);
-      expect(qAll('[data-testid="palette-item"]')).toHaveLength(5);
+      expect(qAll('[data-testid="palette-item"]')).toHaveLength(blockRegistry.list().length);
 
       // 点击添加输入标签：默认名称 in2（去重），写入定义与 view.subsystems
       const addInport = qAll('[data-testid="palette-interface-item"]').find(

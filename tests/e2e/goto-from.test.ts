@@ -1,10 +1,11 @@
 /**
  * T24 / 1.1 口径 3、1.4.7「Goto-From 与直接连线对照」。
- * 扩展注册表口径：alias-extended 夹具注入含 Goto/From alias BlockSpec 的注册表。
+ * Goto/From 已进入默认注册表；历史 alias-extended 夹具与默认注册表产出等价。
  */
 import { describe, expect, it } from 'vitest';
 import { hashCanonicalJson } from '@ode/contracts';
 import { bits, compiled, compileFixture, fixture, registryOf, solverOf } from './support';
+import { compilerRegistry } from '../../packages/blockspecs/src/index';
 import { compilerPipeline, normalizeSemantic } from '../../packages/compiler/src/index';
 import { validate } from '../../packages/compiler/src/validate';
 
@@ -46,7 +47,9 @@ describe('T24-A03 Goto-From 与直接连线等价（口径 3）', () => {
     expect(fa.flattened).toEqual(fb.flattened);
     // 扩展注册表是 Goto/From 能被 validate 接受的前置，默认注册表报 E_BLOCK_TYPE
     expect(validate(a.document.semantic, registryOf(a).blocks).ok).toBe(true);
-    expect(validate(a.document.semantic, registryOf(b).blocks).ok).toBe(false);
+    // 默认注册表已内置 Goto/From：直接连线对照模型与 alias-extended 夹具均通过 validate
+    expect(validate(a.document.semantic, compilerRegistry.blocks).ok).toBe(true);
+    expect(validate(b.document.semantic, compilerRegistry.blocks).ok).toBe(true);
 
     const bad = fixture('goto-tag-error');
     expect(bad.goldenApplicable).toBe(false);

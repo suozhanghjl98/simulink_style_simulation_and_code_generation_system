@@ -28,8 +28,11 @@ export type {
   NodeGeometryPatch,
 } from './events';
 export {
+  COMPACT_NODE_HEIGHT,
+  COMPACT_NODE_WIDTH,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
+  defaultNodeSize,
   GRID_COLUMNS,
   GRID_ORIGIN_X,
   GRID_ORIGIN_Y,

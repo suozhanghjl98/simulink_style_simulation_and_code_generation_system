@@ -10,10 +10,13 @@ import { describe, expect, it } from 'vitest';
 import type { ModelDocument } from '@ode/contracts';
 import { blockRegistry, portsForBlock } from '../../../../packages/blockspecs/src/index';
 import {
+  COMPACT_NODE_HEIGHT,
+  COMPACT_NODE_WIDTH,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_SIZE,
   defaultGridLayout,
+  defaultNodeSize,
   gridAlignedRect,
   isGridAlignedRect,
   normalizedRect,
@@ -278,7 +281,10 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*top:\s*50%/);
     expect(source).toContain("className: 'ode-block-type'");
-    expect(source).toMatch(/createElement\('span', \{ className: 'ode-block-type' \}, flow\.typeLabel \?\? flow\.blockType\)/);
+    expect(source).toContain(
+      'const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;',
+    );
+    expect(source).toContain("className: 'ode-block-detail'");
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*bottom:\s*2px/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-family:[^;}]*serif/);
@@ -286,7 +292,11 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(source).toMatch(/NodeResizer/);
     expect(source).toMatch(/isVisible:\s*selected === true/);
     expect(source).toMatch(/minWidth:\s*RESIZE_MIN_WIDTH/);
-    expect(source).toContain('minHeight: Math.max(RESIZE_MIN_HEIGHT, minNodeHeightForPorts(ports))');
+    // 默认高度 80 的节点最小高度仍为 80；高度 40 的紧凑节点允许保持 2 格高度
+    expect(source).toMatch(
+      /minHeight:\s*Math\.max\(\s*resizeBaseHeight,\s*minNodeHeightForPorts\(ports,\s*resizeBaseHeight\),\s*\)/,
+    );
+    expect(source).toMatch(/const resizeBaseHeight = Math\.min\(RESIZE_MIN_HEIGHT, flow\.height\)/);
   });
 
   it('非法拖动预览：仅本地改节点几何与 dragInvalid 标记，不清空原模型与连线', () => {
@@ -501,5 +511,159 @@ describe('多端口节点自动扩大尺寸', () => {
     ).toEqual([20, 60, 100, 140]);
     expect(Object.values(anchors).every((anchor) => anchor.y % GRID_SIZE === 0)).toBe(true);
     expect(isCanvasMoveFeasible(canvas, [{ id: 'sin_th', x: 60, y: 120 }])).toBe(true);
+  });
+});
+
+describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
+  const compactSemantic: ModelDocument['semantic'] = {
+    blocks: [
+      { id: 'c', type: 'Constant', params: { value: 2.5 } },
+      { id: 'g', type: 'Goto', params: { tag: 'A' } },
+      { id: 'f', type: 'From', params: { tag: 'A' } },
+      { id: 'src', type: 'Compute', params: { body: 'def f():\n    return 1' } },
+      { id: 'norm', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+      { id: 'integ', type: 'Integrator', params: { x0: 0 } },
+    ],
+    lines: [],
+    boundaries: { inputs: [], constants: {} },
+    config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+  };
+
+  it('默认尺寸派生：常量/别名/无输入源为 120×40，其余块保持 160×80', () => {
+    const compact = { w: COMPACT_NODE_WIDTH, h: COMPACT_NODE_HEIGHT };
+    expect(compact).toEqual({ w: 120, h: 40 });
+    expect(defaultNodeSize('Constant', { value: 1 })).toEqual(compact);
+    expect(defaultNodeSize('Goto', { tag: 'A' })).toEqual(compact);
+    expect(defaultNodeSize('From', { tag: 'A' })).toEqual(compact);
+    expect(defaultNodeSize('Compute', { body: 'def f():\n    return 1' })).toEqual(compact);
+    // 有输入 Compute、状态块与空 Compute 保持既有默认 160×80
+    expect(defaultNodeSize('Compute', { body: 'def f(u):\n    return u' })).toEqual({
+      w: DEFAULT_NODE_WIDTH,
+      h: DEFAULT_NODE_HEIGHT,
+    });
+    expect(defaultNodeSize('Compute', {})).toEqual({
+      w: DEFAULT_NODE_WIDTH,
+      h: DEFAULT_NODE_HEIGHT,
+    });
+    expect(defaultNodeSize('Integrator', { x0: 0 })).toEqual({
+      w: DEFAULT_NODE_WIDTH,
+      h: DEFAULT_NODE_HEIGHT,
+    });
+    expect(defaultNodeSize('Observer', {})).toEqual({
+      w: DEFAULT_NODE_WIDTH,
+      h: DEFAULT_NODE_HEIGHT,
+    });
+    // 自定义网格步长仍量化对齐
+    for (const grid of [10, 20]) {
+      const size = defaultNodeSize('Goto', { tag: 'A' }, grid);
+      expect(size.w % grid).toBe(0);
+      expect(size.h % grid).toBe(0);
+    }
+    // 显式 view 尺寸优先，不因默认紧凑尺寸被改写
+    const view = {
+      nodes: [
+        { id: 'c', x: 40, y: 40, w: 180, h: 80 },
+        { id: 'g', x: 260, y: 40 },
+      ],
+    };
+    const canvas = buildCanvasModel(compactSemantic, view, blockRegistry);
+    const byId = new Map(canvas.nodes.map((node) => [node.id, node]));
+    expect(byId.get('c')).toMatchObject({ w: 180, h: 80 });
+    expect(byId.get('g')).toMatchObject({ w: 120, h: 40 });
+  });
+
+  it('缺 view 时默认布局与画布节点：120×40、四角对齐网格、单端口锚点仍落在格点', () => {
+    const layout = defaultGridLayout(compactSemantic);
+    const expected = new Map([
+      ['c', { w: 120, h: 40 }],
+      ['g', { w: 120, h: 40 }],
+      ['f', { w: 120, h: 40 }],
+      ['src', { w: 120, h: 40 }],
+      ['norm', { w: 160, h: 80 }],
+      ['integ', { w: 160, h: 80 }],
+    ]);
+    for (const [id, size] of expected) {
+      const rect = layout.get(id)!;
+      expect(rect.w).toBe(size.w);
+      expect(rect.h).toBe(size.h);
+      expectGridAligned(rect);
+    }
+    const canvas = buildCanvasModel(compactSemantic, undefined, blockRegistry);
+    for (const node of canvas.nodes) {
+      expectGridAligned({ x: node.x, y: node.y, w: node.w!, h: node.h! });
+      const size = expected.get(node.id)!;
+      expect({ w: node.w, h: node.h }).toEqual(size);
+      const anchors = portAnchors(node.ports, node.w!, node.h!);
+      for (const anchor of Object.values(anchors)) {
+        expect(anchor.y % GRID_SIZE).toBe(0);
+        expect(anchor.y).toBeGreaterThanOrEqual(0);
+        expect(anchor.y).toBeLessThanOrEqual(node.h!);
+      }
+      if (size.h === COMPACT_NODE_HEIGHT && node.ports.length === 1) {
+        // 40px 高单端口：锚点位于节点垂直中心且仍在 20px 格点上（y=20）
+        expect(Object.values(anchors)[0].y).toBe(20);
+      }
+    }
+    const compactNode = canvas.nodes.find((node) => node.id === 'c')!;
+    expect(compactNode.ports.map((port) => port.name)).toEqual(['y']);
+    expect(compactNode.data?.anchors).toEqual(portAnchors(compactNode.ports, 120, 40));
+  });
+
+  it('中心符号派生：常量值/别名 tag/源模式，普通 Compute 保持原有 typeLabel', () => {
+    const canvas = buildCanvasModel(compactSemantic, undefined, blockRegistry);
+    const dataOf = (id: string): Record<string, unknown> =>
+      (canvas.nodes.find((node) => node.id === id)!.data ?? {}) as Record<string, unknown>;
+    expect(dataOf('c')).toMatchObject({ symbol: '2.5', detail: 'C' });
+    expect(dataOf('g')).toMatchObject({ symbol: 'Goto', detail: '[A]' });
+    expect(dataOf('f')).toMatchObject({ symbol: 'From', detail: '[A]' });
+    expect(dataOf('src')).toMatchObject({ symbol: '~', detail: '源' });
+    expect(dataOf('norm').symbol).toBeUndefined();
+    expect(dataOf('norm').detail).toBeUndefined();
+    expect(dataOf('norm').typeLabel).toBe('func');
+    expect(dataOf('integ').symbol).toBeUndefined();
+    expect(dataOf('integ').typeLabel).toBe('∫');
+
+    // 常量值非法时回退 'C'
+    const fallbackDoc = structuredClone(compactSemantic);
+    fallbackDoc.blocks[0] = { id: 'c', type: 'Constant', params: {} };
+    const fallback = buildCanvasModel(fallbackDoc, undefined, blockRegistry);
+    const fallbackNode = fallback.nodes.find((node) => node.id === 'c')!;
+    expect(fallbackNode.data).toMatchObject({ symbol: 'C' });
+    expect((fallbackNode.data ?? {}).detail).toBeUndefined();
+
+    const flow = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    const flowOf = (id: string): Record<string, unknown> =>
+      flow.find((node) => node.id === id)!.data as unknown as Record<string, unknown>;
+    expect(flowOf('c')).toMatchObject({ symbol: '2.5', detail: 'C', width: 120, height: 40 });
+    expect(flowOf('g')).toMatchObject({ symbol: 'Goto', detail: '[A]', width: 120, height: 40 });
+    expect(flowOf('src')).toMatchObject({ symbol: '~', detail: '源', width: 120, height: 40 });
+    expect(flowOf('norm')).toMatchObject({ typeLabel: 'func', width: 160, height: 80 });
+  });
+
+  it('紧凑排版：40px 节点使用独立 CSS 作用域，不改变 80px 节点样式；拖拽预览保持 40 高', () => {
+    const css = readFileSync(HTML_PATH, 'utf8');
+    expect(css).toMatch(/\.ode-block\[data-compact="true"\]\s+\.ode-block-type\s*\{[^}]*font-size:\s*13px/);
+    expect(css).toMatch(/\.ode-block\[data-compact="true"\]\s+\.ode-block-label\s*\{[^}]*opacity:/);
+    expect(css).toMatch(/\.ode-block\[data-block-type="Constant"\]\s*\{/);
+    expect(css).toMatch(/\.ode-block\[data-block-type="Goto"\]\s*\{/);
+    expect(css).toMatch(/\.ode-block\[data-block-type="From"\]\s*\{/);
+    const source = readFileSync(XYFLOW_PATH, 'utf8');
+    expect(source).toContain('const compact = flow.height <= COMPACT_NODE_HEIGHT;');
+    expect(source).toContain("...(compact ? { 'data-compact': 'true' } : {})");
+    expect(source).toContain("className: 'ode-block-detail'");
+    expect(source).toContain('const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;');
+
+    const canvas = buildCanvasModel(compactSemantic, undefined, blockRegistry);
+    const nodes = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    const compact = nodes.find((node) => node.id === 'c')!;
+    expect(compact.height).toBe(40);
+    const moved = applyFlowDragPreview(nodes, [{ id: 'c', x: 200, y: 100 }]).find(
+      (node) => node.id === 'c',
+    )!;
+    expect(moved.position).toEqual({ x: 200, y: 100 });
+    // 移动紧凑节点不应被抬回 80 高
+    expect(moved.height).toBe(COMPACT_NODE_HEIGHT);
+    expect(moved.width).toBe(COMPACT_NODE_WIDTH);
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'c', x: 200, y: 100 }])).toBe(true);
   });
 });

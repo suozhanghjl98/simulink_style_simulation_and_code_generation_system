@@ -65,7 +65,12 @@ function simulate(doc: ModelDocument): Trace {
 describe('demo：连续二阶对象 + 离散 PI 跟踪（参考输入 + 阶跃指令）', () => {
   const doc = loadExample('demo-pi-subsystems.json');
   const constants = doc.semantic.boundaries.constants;
-  const tStep = constants.t_step!;
+  // 阶跃时刻由无输入 Compute 发生器给出（def f(): return 1.0），从其函数体读取设定值
+  const stepGen = doc.semantic.blocks.find((block) => block.id === 'const_tstep');
+  const tStep = Number(
+    /return\s+([0-9.]+)/.exec(String((stepGen?.params as Record<string, unknown>)?.body))?.[1],
+  );
+  expect(tStep).toBe(1);
   const ts = constants.Ts!;
 
   it('根模型由两个 Subsystem 与阶跃指令源组成，控制器具备 r/y 输入与 u 输出', () => {

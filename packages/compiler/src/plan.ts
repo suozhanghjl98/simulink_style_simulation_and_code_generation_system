@@ -215,6 +215,12 @@ interface GraphContext {
   consumers: Map<string, string>;
   /** 端点 / signal → 生产者引用（别名不动点传播后的只读视图） */
   edgeRefs: Map<string, Ref>;
+  /** Constant 块的常量源槽位 → 字面量值（探针按 lit: 直接读取，不依赖执行器槽位） */
+  constantSourceValues: Map<number, number>;
+  /** 被状态输入 / 模型输出绑定的字面量 → 常量源槽位（按需分配，普通内联操作数不占槽位） */
+  literalSlots: Map<number, number>;
+  /** 含真实算子节点的块 ID：其端点上的字面量别名（过程式局部赋值传播）不可当作常量生产者 */
+  blockHasOps: ReadonlySet<string>;
   /** edge.id → 生产者引用（探针按边 ID 绑定） */
   edgeProducers: Map<string, Ref>;
   edges: readonly Edge[];
@@ -261,6 +267,7 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
   const lookup = new Map<string, Ref>();
   const sources: Source[] = [];
   const sourceById = new Map<string, Source>();
+  const constantSourceValues = new Map<number, number>();
 
   const pushSource = (id: string, kind: SourceKind, blockId?: string, period?: Period, name?: string): Source => {
     const existing = sourceById.get(id);
@@ -306,6 +313,14 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
       addKey(lookup, f.id, ref);
       addKey(lookup, String(f.out), ref);
       addKey(lookup, name, ref);
+    } else if (f.kind === 'constant' && f.blockId !== undefined) {
+      // Constant 块：固定值源，占一个 kind:'constant' 固定槽位（不占状态、无节点开销）；
+      // 下游操作数、模型输出与探针都按槽位/字面量内联，值来自 F 节点 out 的数值字面量。
+      const value = numericValue(String(f.out), constants) ?? numericValue(f.id, constants) ?? 0;
+      const src = pushSource(String(value), 'constant', f.blockId, 'continuous');
+      const ref: Ref = { kind: 'source', slot: src.slot };
+      addKey(lookup, f.id, ref);
+      constantSourceValues.set(src.slot, value);
     } else if (isPseudoNode(f)) {
       // literal / constant 伪节点不占槽位、不发射 op 节点，只登记常量 / 字面量引用。
       const text = String(f.out);
@@ -390,6 +405,68 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
     if (e.signal !== undefined) addKey(edgeRefs, e.signal, prod);
   }
 
+  // 4.5) 字面量绑定槽位：仅当字面量直接作为状态输入 / 模型输出 / 输出端口的
+  //      生产者（如 0 输入 Compute `return 2`）时，才分配 kind:'constant' 固定槽位；
+  //      普通算子操作数仍以 lit: 内联，不改变既有计算图与槽位布局。
+  const literalSlots = new Map<number, number>();
+  const ensureLiteralSlot = (value: number): number => {
+    const existing = literalSlots.get(value);
+    if (existing !== undefined) return existing;
+    const src = pushSource(String(value), 'constant');
+    literalSlots.set(value, src.slot);
+    constantSourceValues.set(src.slot, value);
+    return src.slot;
+  };
+  const literalOf = (ref: Ref | undefined): number | undefined =>
+    ref?.kind === 'literal' ? ref.value : undefined;
+  const blockHasOps = new Set<string>();
+  for (const n of all) {
+    if (n.blockId !== undefined && !isPseudoNode(n)) blockHasOps.add(n.blockId);
+  }
+  const blockOfKey = (key: string): string => key.split(':')[0] ?? key;
+  const trustedLiteralEdge = (edge: Edge): number | undefined => {
+    if (blockHasOps.has(edge.from.id) || blockHasOps.has(blockOfKey(edge.from.id))) return undefined;
+    return literalOf(edgeProducers.get(edge.id));
+  };
+  const stateBlockIds = new Set<string>();
+  for (const s of states) {
+    stateBlockIds.add(s.blockId);
+    stateBlockIds.add(s.id);
+    stateBlockIds.add(s.id.split(':')[0]);
+  }
+  for (const e of edges) {
+    const toKey = canonicalEndpoint(e.to);
+    const isStateInput = stateBlockIds.has(e.to.id) || stateBlockIds.has(toKey);
+    const isOutputEdge = e.to.port === 'out' || /^(?:out[.:]|@out:)/.test(e.to.id) ||
+      (e.to.port === undefined && /^out/.test(e.to.id));
+    if (!isStateInput && !isOutputEdge) continue;
+    const value = trustedLiteralEdge(e);
+    if (value !== undefined) ensureLiteralSlot(value);
+  }
+  const declaredOutputs = new Set<string>();
+  const rawOutputs = g.outputs ?? g.boundaries?.outputs;
+  if (Array.isArray(rawOutputs)) {
+    for (const item of rawOutputs as ReadonlyArray<OutputDecl | string>) {
+      declaredOutputs.add(typeof item === 'string' ? item : item.name);
+    }
+  } else if (rawOutputs && typeof rawOutputs === 'object') {
+    for (const name of Object.keys(rawOutputs as Record<string, string>)) declaredOutputs.add(name);
+  }
+  if (declaredOutputs.size > 0) {
+    // 只认“带块前缀的输出端点键”（@out:N / g1:y / g1.y 等）：裸键（如函数体内的 `y = 0`
+    // 过程式局部变量登记出的字面量键）不是模型输出 y 的生产者，误配会凭空多出常量源槽位
+    // 并改变既有黄金哈希；含真实算子的块（blockHasOps）也不参与字面量输出绑定。
+    for (const map of [lookup, edgeRefs]) {
+      for (const [key, ref] of map) {
+        if (!declaredOutputs.has(tailOf(key))) continue;
+        if (!/[:.@/]/.test(key)) continue;
+        if (blockHasOps.has(blockOfKey(key))) continue;
+        const value = literalOf(ref);
+        if (value !== undefined) ensureLiteralSlot(value);
+      }
+    }
+  }
+
   // 5) 边表中 to 端点 → 消费节点 id（拓扑依赖的辅助信息）。
   const consumers = new Map<string, string>();
   const byIdOrBlock = new Map<string, WorkNode[]>();
@@ -430,7 +507,7 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
   return {
     lookup, all, sources, sourceById, constants,
     fixedSlots: sources.length + loopBodySlots,
-    loopBodySlots, consumers, edgeRefs, edgeProducers, edges, states, partitions,
+    loopBodySlots, consumers, edgeRefs, edgeProducers, constantSourceValues, literalSlots, blockHasOps, edges, states, partitions,
   };
 }
 
@@ -698,9 +775,14 @@ function edgeProducerToken(ctx: GraphContext, edge: Edge, nodeIds?: ReadonlySet<
   for (const key of keys) {
     const ref = refOfToken(ctx, key);
     if (!ref) continue;
+    const blockId = edge.from.id.split(':')[0] ?? edge.from.id;
     const score = ref.kind === 'node'
       ? (nodeIds?.has(ref.id) ? 3 : 2)
-      : ref.kind === 'source' ? 1 : 0;
+      : ref.kind === 'source'
+        ? 1
+        : ref.kind === 'literal' && ctx.literalSlots.has(ref.value) && !ctx.blockHasOps.has(blockId)
+          ? 1
+          : 0;
     if (score > 0 && (best === undefined || score > best.score)) best = { key, score };
   }
   return best?.key;
@@ -762,7 +844,12 @@ function findSinkTokens(ctx: GraphContext, pc: PartitionContext): Array<{ name: 
 interface OutputSpec { name: string; token?: Operand; slot?: number }
 
 /** GAP-02：按 outputs 声明 + 边表端点绑定真实节点输出，绝不回退同名状态源 */
-function outputToken(ctx: GraphContext, pc: PartitionContext, name: string): Operand | undefined {
+function outputToken(
+  ctx: GraphContext,
+  pc: PartitionContext,
+  name: string,
+  allowLiteral = false,
+): Operand | undefined {
   const nodeIds = new Set(pc.nodes.map((n) => n.id));
   const legal = new Set(pc.legalSources);
   const scored: Array<{ key: string; score: number }> = [];
@@ -782,8 +869,20 @@ function outputToken(ctx: GraphContext, pc: PartitionContext, name: string): Ope
   for (const [key, ref] of ctx.lookup) consider(key, ref);
   for (const [key, ref] of ctx.edgeRefs) consider(key, ref);
   scored.sort((a, b) => b.score - a.score || a.key.localeCompare(b.key));
-  // 同名状态源（score 5）与常量内联（30，无槽位可比）都不作为输出绑定
-  return scored.length > 0 && scored[0].score >= 80 ? scored[0].key : undefined;
+  // 同名状态源（score 5）与常量内联（30，无槽位可比）都不作为输出绑定；
+  // 仅当分区内没有任何真实求值节点（纯常量源 / 0 输入字面量发生器）且字面量
+  // 已按需分配常量源槽位时，才接受字面量作为输出绑定。
+  if (scored.length === 0) return undefined;
+  const top = scored[0];
+  if (top.score >= 80) return top.key;
+  if (allowLiteral) {
+    const topRef = refOfToken(ctx, top.key);
+    const blockId = top.key.split(':')[0] ?? top.key;
+    if (topRef?.kind === 'literal' && ctx.literalSlots.has(topRef.value) && !ctx.blockHasOps.has(blockId)) {
+      return top.key;
+    }
+  }
+  return undefined;
 }
 
 /** 连续侧采样边界：把 roots（i1.dx / z1.u）挂在显式命名的 outputs 上供求解器读取 */
@@ -809,7 +908,12 @@ function boundaryOutputSpecs(ctx: GraphContext, pc: PartitionContext): OutputSpe
   return out;
 }
 
-function outputSpecs(graph: Elaborated, ctx: GraphContext, pc: PartitionContext): OutputSpec[] {
+function outputSpecs(
+  graph: Elaborated,
+  ctx: GraphContext,
+  pc: PartitionContext,
+  allowLiteral = false,
+): OutputSpec[] {
   const g = readExtras(graph);
   const raw = g.outputs ?? g.boundaries?.outputs;
   const specs: OutputSpec[] = [];
@@ -837,7 +941,7 @@ function outputSpecs(graph: Elaborated, ctx: GraphContext, pc: PartitionContext)
   // 声明式输出按边表 / 端点解析；解析不到时由 planOutputs 回退到分区最后节点输出。
   const resolved = specs.map((s): OutputSpec => {
     if (s.slot !== undefined) return s;
-    const token = s.token !== undefined ? outputToken(ctx, pc, String(s.token)) : undefined;
+    const token = s.token !== undefined ? outputToken(ctx, pc, String(s.token), allowLiteral) : undefined;
     const fallback = s.token !== undefined
       ? (refOfToken(ctx, String(s.token))?.kind === 'node' ? s.token : undefined)
       : undefined;
@@ -889,7 +993,7 @@ function buildPartitionPlan(
     const ref = resolveRef(ctx, s.token);
     return ref.kind !== 'node' || ids.has(ref.id);
   });
-  const outputs = outputSpecs(graph, ctx, pc);
+  const outputs = outputSpecs(graph, ctx, pc, ordered.length === 0);
   // sinks / outputs 是 nodes 之后的独立阶段；其引用计入 last_use 的尾部。
   const tailUses: Operand[] = [
     ...sinkTokens.map((s) => s.token),
@@ -920,6 +1024,11 @@ function buildPartitionPlan(
     return token;
   };
   const toSlot = (token: Operand): number => {
+    const ref = resolveRef(ctx, token);
+    if (ref.kind === 'literal') {
+      const slot = ctx.literalSlots.get(ref.value);
+      if (slot !== undefined) return slot;
+    }
     const value = toOperand(token);
     return typeof value === 'number' ? value : 0;
   };
@@ -1082,12 +1191,66 @@ function resolveProbeEdge(
   return edge;
 }
 
+/** 纯常量节点静态求值（仅用于探针）：节点若未进入任何分区（例如只被 Observer 观测的
+ *  0 输入发生器 `return add(const.k, 2)`），按 FunctionSpec.eval 折叠成字面量供探针读取，
+ *  不改变计算图、节点或槽位布局。含非恒定输入 / 非纯算子时返回 undefined。 */
+function probeConstantOperand(
+  ctx: GraphContext,
+  parts: readonly PartitionContext[],
+  operand: Operand,
+  memo: Map<string, number | undefined>,
+): number | undefined {
+  if (typeof operand === 'number') {
+    const literal = ctx.constantSourceValues.get(operand);
+    if (literal !== undefined) return literal;
+    const src = ctx.sources[operand];
+    if (src?.kind === 'constant') return numericValue(src.id, ctx.constants);
+    return undefined;
+  }
+  const raw = String(operand);
+  const direct = numericValue(raw, ctx.constants);
+  if (direct !== undefined) return direct;
+  const ref = refOfToken(ctx, raw);
+  if (ref === undefined) return undefined;
+  if (ref.kind === 'literal') return ref.value;
+  if (ref.kind === 'constant') return ctx.constants[ref.name];
+  if (ref.kind === 'source') return ctx.constantSourceValues.get(ref.slot);
+  if (ref.kind === 'node') return probeConstantNode(ctx, parts, ref.id, memo);
+  return undefined;
+}
+
+function probeConstantNode(
+  ctx: GraphContext,
+  parts: readonly PartitionContext[],
+  nodeId: string,
+  memo: Map<string, number | undefined>,
+): number | undefined {
+  if (memo.has(nodeId)) return memo.get(nodeId);
+  memo.set(nodeId, undefined);
+  if (parts.some((p) => p.nodes.some((n) => n.id === nodeId))) return undefined;
+  const node = ctx.all.find((n) => n.id === nodeId);
+  if (node === undefined || node.kind === 'statement') return undefined;
+  const spec = FUNCTION_SPECS[node.op];
+  if (spec === undefined || node.in.length !== spec.signature.arity) return undefined;
+  const args: number[] = [];
+  for (const operand of node.in) {
+    const value = probeConstantOperand(ctx, parts, operand, memo);
+    if (value === undefined) return undefined;
+    args.push(value);
+  }
+  const result = spec.eval(...args);
+  const finite = Number.isFinite(result) ? result : undefined;
+  memo.set(nodeId, finite);
+  return finite;
+}
+
 function bindProbe(
   graph: Elaborated,
   ctx: GraphContext,
   parts: readonly PartitionContext[],
   slotOf: (t: Operand) => number,
   input: Probe,
+  constMemo: Map<string, number | undefined>,
 ): PlanProbeBinding {
   const edgeById = new Map(ctx.edges.map((e) => [e.id, e]));
   // GAP-04：edge.id → 生产者。T03 展平把线 id 规范化为 e<序号>，而探针
@@ -1106,8 +1269,15 @@ function bindProbe(
     ...(input.group !== undefined ? { group: input.group } : {}),
   };
   if (ref) {
-    if (ref.kind === 'source') binding.slot = ref.slot;
-    else if (ref.kind === 'node') binding.slot = slotOf(ref.id);
+    if (ref.kind === 'source') {
+      binding.slot = ref.slot;
+      const literal = ctx.constantSourceValues.get(ref.slot);
+      if (literal !== undefined) binding.source = `lit:${literal}`;
+    } else if (ref.kind === 'node') {
+      const folded = probeConstantNode(ctx, parts, ref.id, constMemo);
+      if (folded !== undefined) binding.source = `lit:${folded}`;
+      else binding.slot = slotOf(ref.id);
+    }
     else if (ref.kind === 'constant') binding.source = `const.${ref.name}`;
     else if (ref.kind === 'literal') binding.source = `lit:${ref.value}`;
   }
@@ -1123,6 +1293,7 @@ function buildProbes(
   const g = readExtras(graph);
   const legacy = g.probes ?? g.config?.probes ?? [];
   const bindings: PlanProbeBinding[] = [];
+  const constMemo = new Map<string, number | undefined>();
 
   // 观测器优先：仅连到 Observer.u 的线才成为观测曲线；signal 取 lineId（展平后
   // 按规范化边序对应 e<序号>），同时保留 from 端点用于兜底解析。
@@ -1148,8 +1319,15 @@ function buildProbes(
       group: observer.group,
     };
     if (ref) {
-      if (ref.kind === 'source') binding.slot = ref.slot;
-      else if (ref.kind === 'node') binding.slot = slotOf(ref.id);
+      if (ref.kind === 'source') {
+        binding.slot = ref.slot;
+        const literal = ctx.constantSourceValues.get(ref.slot);
+        if (literal !== undefined) binding.source = `lit:${literal}`;
+      } else if (ref.kind === 'node') {
+        const folded = probeConstantNode(ctx, parts, ref.id, constMemo);
+        if (folded !== undefined) binding.source = `lit:${folded}`;
+        else binding.slot = slotOf(ref.id);
+      }
       else if (ref.kind === 'constant') binding.source = `const.${ref.name}`;
       else if (ref.kind === 'literal') binding.source = `lit:${ref.value}`;
     }
@@ -1157,7 +1335,7 @@ function buildProbes(
   }
   const seen = new Set(bindings.map((b) => b.id));
   for (const probe of legacy) {
-    const binding = bindProbe(graph, ctx, parts, slotOf, probe);
+    const binding = bindProbe(graph, ctx, parts, slotOf, probe, constMemo);
     if (seen.has(binding.id)) continue;
     seen.add(binding.id);
     bindings.push(binding);

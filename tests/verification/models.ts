@@ -10,7 +10,6 @@
  *    这样才不会因同一问题在第一步就阻断所有后续断言。
  */
 import type {
-  BlockSpec,
   CompilerRegistry,
   ModelDocument,
   Semantic,
@@ -175,38 +174,10 @@ export function document(semantic: Semantic, view?: ModelDocument['view']): Mode
 }
 
 /**
- * Goto/From 的 BlockSpec 缺失是 T26 的一个接线问题；为了仍能验证 flatten 之后的
- * 等价性，这里用真实 createBlockRegistry 组装扩展注册表（不是 mock 实现）。
+ * Goto/From 已进入默认 BLOCK_SPEC_LIST；保留 extendedRegistry 导出名兼容既有调用方，
+ * 其规格直接来自默认注册表，不再追加重复 id 的自建 alias 规格。
  */
-const ALIAS_PARAMS: BlockSpec['params'] = {
-  type: 'object',
-  properties: {
-    tag: { type: 'string', minLength: 1 },
-    type: { type: 'string' },
-    dimension: { type: 'number' },
-  },
-  required: ['tag'],
-};
-const GOTO_SPEC: BlockSpec = {
-  id: 'Goto',
-  kind: 'alias',
-  ports: [{ name: 'u', direction: 'in', type: 'real' }],
-  params: ALIAS_PARAMS,
-  isStateElement: false,
-  stateCount: 0,
-  codegen: { enabled: false, role: 'alias' },
-};
-const FROM_SPEC: BlockSpec = {
-  id: 'From',
-  kind: 'alias',
-  ports: [{ name: 'y', direction: 'out', type: 'real' }],
-  params: ALIAS_PARAMS,
-  isStateElement: false,
-  stateCount: 0,
-  codegen: { enabled: false, role: 'alias' },
-};
-
 export const extendedRegistry: CompilerRegistry = Object.freeze({
-  blocks: createBlockRegistry([...BLOCK_SPEC_LIST, GOTO_SPEC, FROM_SPEC]),
+  blocks: createBlockRegistry([...BLOCK_SPEC_LIST]),
   functions: functionRegistry,
 });

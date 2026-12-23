@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Line, Semantic, SemanticBlock, SubsystemDef } from '@ode/contracts';
-import { blockRegistry, compilerRegistry, createBlockRegistry } from '../../blockspecs/src/index';
+import { blockRegistry, compilerRegistry } from '../../blockspecs/src/index';
 import { validate } from './validate';
 import { expandSubsystems } from './expandSubsystems';
 import { compile, semanticHash } from './index';
@@ -276,26 +276,7 @@ describe('expandSubsystems：嵌套与作用域', () => {
         },
       },
     });
-    const extended = createBlockRegistry([
-      ...blockRegistry.list(),
-      {
-        id: 'Goto',
-        kind: 'alias',
-        ports: [{ name: 'u', direction: 'in', type: 'real' }],
-        params: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'], additionalProperties: false },
-        isStateElement: false,
-        codegen: { enabled: false },
-      },
-      {
-        id: 'From',
-        kind: 'alias',
-        ports: [{ name: 'y', direction: 'out', type: 'real' }],
-        params: { type: 'object', properties: { tag: { type: 'string' } }, required: ['tag'], additionalProperties: false },
-        isStateElement: false,
-        codegen: { enabled: false },
-      },
-    ]);
-    const v = validate(gotofrom, extended);
+    const v = validate(gotofrom, blockRegistry);
     expect(v.diagnostics).toEqual([]);
     expect(v.ok).toBe(true);
     const x = expandSubsystems(v.normalized!);
@@ -307,10 +288,7 @@ describe('expandSubsystems：嵌套与作用域', () => {
     const rootGoto = x.expanded!.blocks.find((b) => b.id === 'gRoot');
     expect(rootGoto?.params.tag).toBe('shared');
     // 经完整编译：内部 Goto/From 正确配对，两个同名 tag 不冲突
-    const result = compile(gotofrom, {
-      cache: false,
-      registry: { blocks: extended, functions: compilerRegistry.functions },
-    });
+    const result = compile(gotofrom, { cache: false, registry: compilerRegistry });
     expect(result.ok).toBe(true);
     expect(result.diagnostics.filter((d) => d.code === 'E_GOTO_TAG')).toEqual([]);
   });
@@ -573,7 +551,9 @@ describe('展开与直接建模的编译等价性', () => {
   });
 
   it('块库仍只暴露普通块（Subsystem/Inport/Outport 不进入 list()）', () => {
-    expect(blockRegistry.list().map((s) => s.id)).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Observer']);
+    expect(blockRegistry.list().map((s) => s.id)).toEqual([
+      'Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Observer', 'Goto', 'From',
+    ]);
     for (const id of ['Subsystem', 'Inport', 'Outport']) {
       expect(blockRegistry.has(id)).toBe(true);
       expect(blockRegistry.get(id)?.id).toBe(id);

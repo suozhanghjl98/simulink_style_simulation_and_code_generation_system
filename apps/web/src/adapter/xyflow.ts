@@ -44,6 +44,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import type { CanvasModel, CanvasNode, PortSpec } from '@ode/contracts';
 import {
+  COMPACT_NODE_HEIGHT,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_SIZE,
@@ -61,6 +62,10 @@ export interface FlowNodeData extends Record<string, unknown> {
   blockType: string;
   /** 画布中心类型标签（UI 显示名） */
   typeLabel?: string;
+  /** 画布中心主符号（语义派生：常量值 / Goto / From / 无输入源 Compute） */
+  symbol?: string;
+  /** 主符号旁的小字细节（常量标记 / 别名 tag / 源模式提示） */
+  detail?: string;
   /** selector 的 CanvasNodeData 用 `type` 承载块类型，此处做兼容读取 */
   type?: string;
   ports: PortSpec[];
@@ -117,6 +122,14 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
     ...(flow.anchors ?? {}),
   };
   const showPortLabels = flow.portLabelsVisible !== false;
+  // 高度 2 个网格单位（40px）的紧凑节点：启用紧凑排版（符号居中、弱化下方名称）
+  const compact = flow.height <= COMPACT_NODE_HEIGHT;
+  // 中心主符号：派生符号（常量值 / Goto / From / 源模式）优先，否则沿用类型显示名
+  const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;
+  const centerDetail = typeof flow.detail === 'string' && flow.detail.length > 0 ? flow.detail : undefined;
+  // 缩放最小高度：80px 节点保持既有下限 80；紧凑节点按自身高度放宽到 40，
+  // 但仍不低于端口数决定的最小高度（端口多时自动抬高）。
+  const resizeBaseHeight = Math.min(RESIZE_MIN_HEIGHT, flow.height);
   return createElement(
     'div',
     {
@@ -128,6 +141,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
         boxSizing: 'border-box',
       },
       'data-block-type': flow.blockType,
+      ...(compact ? { 'data-compact': 'true' } : {}),
       ...(focused ? { 'data-node-focused': 'true' } : {}),
       ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
     },
@@ -135,13 +149,23 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
     createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
       isVisible: selected === true,
       minWidth: RESIZE_MIN_WIDTH,
-      minHeight: Math.max(RESIZE_MIN_HEIGHT, minNodeHeightForPorts(ports)),
+      minHeight: Math.max(
+        resizeBaseHeight,
+        minNodeHeightForPorts(ports, resizeBaseHeight),
+      ),
       keepAspectRatio: false,
       handleClassName: 'ode-resize-handle',
       lineClassName: 'ode-resize-line',
     }),
-    // 模块自身的固有标签（类型/功能）居中；用户设置的显示名称在最下方
-    createElement('span', { className: 'ode-block-type' }, flow.typeLabel ?? flow.blockType),
+    // 模块自身的固有标签（类型/符号）居中，可带小字细节；用户设置的显示名称在最下方
+    createElement(
+      'span',
+      { className: 'ode-block-type' },
+      centerSymbol,
+      ...(centerDetail !== undefined
+        ? [createElement('span', { key: 'detail', className: 'ode-block-detail' }, centerDetail)]
+        : []),
+    ),
     createElement('span', { className: 'ode-block-label' }, flow.label),
     ...ports.flatMap((port) => {
       const isOut = port.direction === 'out';
@@ -299,6 +323,8 @@ export function toFlowNodes(
         label: data.label ?? node.id,
         blockType: data.blockType ?? data.type ?? '',
         ...(typeof data.typeLabel === 'string' ? { typeLabel: data.typeLabel } : {}),
+        ...(typeof data.symbol === 'string' ? { symbol: data.symbol } : {}),
+        ...(typeof data.detail === 'string' ? { detail: data.detail } : {}),
         ports: node.ports,
         anchors: portAnchors(node.ports, rect.w, rect.h),
         width: rect.w,
@@ -512,8 +538,9 @@ export function isCanvasMoveFeasible(
     const patch = byId.get(node.id);
     if (!patch) return node;
     moved.add(node.id);
-    const minHeight = minNodeHeightForPorts(node.ports);
     const baseH = finite(node.h) ? node.h : DEFAULT_NODE_HEIGHT;
+    // 80px 节点沿用既有最小高度 80；40px 紧凑节点按自身高度作为端口下限基准
+    const minHeight = minNodeHeightForPorts(node.ports, Math.min(RESIZE_MIN_HEIGHT, baseH));
     const nextH = finite(patch.h) ? Math.max(grid, quantizeToGrid(patch.h, grid)) : baseH;
     return {
       ...node,
@@ -552,7 +579,10 @@ export function applyFlowDragPreview(
     const nodeData = node.data;
     const baseW = nodeData.width ?? DEFAULT_NODE_WIDTH;
     const baseH = nodeData.height ?? DEFAULT_NODE_HEIGHT;
-    const minHeight = minNodeHeightForPorts(nodeData.ports);
+    const minHeight = minNodeHeightForPorts(
+      nodeData.ports,
+      Math.min(RESIZE_MIN_HEIGHT, baseH),
+    );
     const rect = gridAlignedRect(
       {
         x: finite(patch.x) ? patch.x : node.position.x,

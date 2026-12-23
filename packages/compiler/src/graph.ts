@@ -483,8 +483,34 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
   for (const st of body.statements) statement(st);
 }
 
-/** 无函数体 IR 的 Compute 块：退化为一个 statement 节点，保留输入/输出连通性 */
-function buildOpaqueCompute(ctx: Ctx, node: FlattenedNode): void {
+/**
+ * Constant 块：固定数值源，不占状态、不参与采样节拍。
+ * 以 kind:'constant' 的 F 节点登记在输出端点键上（id = blockId:port），
+ * 使下游边 from 端点可直接解析为常量而无需真实算子节点。
+ */
+function buildConstantBlocks(ctx: Ctx): void {
+  for (const node of ctx.flat.nodes) {
+    if (node.type !== 'Constant') continue;
+    const params = (node.params ?? {}) as Record<string, unknown>;
+    const raw = params.value;
+    const value = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(value)) continue;
+    const outs = node.outputs.length > 0 ? node.outputs : ['y'];
+    for (const ref of outs) {
+      addF(ctx, {
+        id: portKey(node.id, ref, outs),
+        op: 'literal',
+        in: [],
+        out: value,
+        period: 'continuous',
+        blockId: node.id,
+        kind: 'constant',
+      });
+    }
+  }
+}
+
+/** 无函数体 IR 的 Compute 块：退化为一个 statement 节点，保留输入/输出连通性 */function buildOpaqueCompute(ctx: Ctx, node: FlattenedNode): void {
   const id = `${node.id}:compute`;
   const ins = node.inputs.map((p) => portKey(node.id, p, node.inputs));
   const period = node.period ?? periodFor(ctx, [node.id, ...ins], defaultDiscretePeriod(ctx));
@@ -904,6 +930,7 @@ export const buildGraph: BuildGraphStage = (
   buildFlatEdges(ctx);
   buildStateNodes(ctx);
   buildAliasBlocks(ctx);
+  buildConstantBlocks(ctx);
   buildBoundaryNodes(ctx);
   buildOperatorNodes(ctx);
 

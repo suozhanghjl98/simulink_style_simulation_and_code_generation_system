@@ -5,10 +5,10 @@
   "semantic": {
     "blocks": [
       {
-        "id": "step_clk_one",
-        "type": "Compute",
+        "id": "const_one",
+        "type": "Constant",
         "params": {
-          "body": "def f(z):\n    return 1.0 + 0.0 * z"
+          "value": 1
         }
       },
       {
@@ -19,10 +19,31 @@
         }
       },
       {
+        "id": "goto_T",
+        "type": "Goto",
+        "params": {
+          "tag": "T"
+        }
+      },
+      {
+        "id": "from_T",
+        "type": "From",
+        "params": {
+          "tag": "T"
+        }
+      },
+      {
+        "id": "const_tstep",
+        "type": "Compute",
+        "params": {
+          "body": "def f():\n    return 1.0"
+        }
+      },
+      {
         "id": "step_cmd",
         "type": "Compute",
         "params": {
-          "body": "def f(t):\n    return ge(t, const.t_step)"
+          "body": "def f(t, t_step):\n    return ge(t, t_step)"
         }
       },
       {
@@ -33,6 +54,27 @@
         }
       },
       {
+        "id": "goto_R",
+        "type": "Goto",
+        "params": {
+          "tag": "R"
+        }
+      },
+      {
+        "id": "from_R",
+        "type": "From",
+        "params": {
+          "tag": "R"
+        }
+      },
+      {
+        "id": "from_Y",
+        "type": "From",
+        "params": {
+          "tag": "Y"
+        }
+      },
+      {
         "id": "ctrl",
         "type": "Subsystem",
         "params": {
@@ -40,10 +82,52 @@
         }
       },
       {
+        "id": "goto_U",
+        "type": "Goto",
+        "params": {
+          "tag": "U"
+        }
+      },
+      {
+        "id": "from_U",
+        "type": "From",
+        "params": {
+          "tag": "U"
+        }
+      },
+      {
         "id": "plant",
         "type": "Subsystem",
         "params": {
           "definition": "def_plant"
+        }
+      },
+      {
+        "id": "goto_Y",
+        "type": "Goto",
+        "params": {
+          "tag": "Y"
+        }
+      },
+      {
+        "id": "from_R_obs",
+        "type": "From",
+        "params": {
+          "tag": "R"
+        }
+      },
+      {
+        "id": "from_U_obs",
+        "type": "From",
+        "params": {
+          "tag": "U"
+        }
+      },
+      {
+        "id": "from_Y_obs",
+        "type": "From",
+        "params": {
+          "tag": "Y"
         }
       },
       {
@@ -73,9 +157,9 @@
     ],
     "lines": [
       {
-        "id": "clk_one_to_t",
+        "id": "l_one_to_clk",
         "from": {
-          "block": "step_clk_one",
+          "block": "const_one",
           "port": "y"
         },
         "to": {
@@ -84,21 +168,21 @@
         }
       },
       {
-        "id": "clk_t_fb",
+        "id": "l_clk_to_goto_T",
         "from": {
           "block": "step_clock",
           "port": "x"
         },
         "to": {
-          "block": "step_clk_one",
-          "port": "z"
+          "block": "goto_T",
+          "port": "u"
         }
       },
       {
-        "id": "clk_t_to_step",
+        "id": "l_from_T_to_cmd",
         "from": {
-          "block": "step_clock",
-          "port": "x"
+          "block": "from_T",
+          "port": "y"
         },
         "to": {
           "block": "step_cmd",
@@ -107,53 +191,18 @@
         "signal": "time_t"
       },
       {
-        "id": "line_u",
+        "id": "l_tstep_to_cmd",
         "from": {
-          "block": "ctrl",
-          "port": "u"
-        },
-        "to": {
-          "block": "plant",
-          "port": "u"
-        },
-        "signal": "u_cmd"
-      },
-      {
-        "id": "line_y",
-        "from": {
-          "block": "plant",
+          "block": "const_tstep",
           "port": "y"
         },
         "to": {
-          "block": "ctrl",
-          "port": "y"
-        },
-        "signal": "y_meas"
-      },
-      {
-        "id": "line_obs_y",
-        "from": {
-          "block": "plant",
-          "port": "y"
-        },
-        "to": {
-          "block": "obs_y",
-          "port": "u"
+          "block": "step_cmd",
+          "port": "t_step"
         }
       },
       {
-        "id": "line_obs_u",
-        "from": {
-          "block": "ctrl",
-          "port": "u"
-        },
-        "to": {
-          "block": "obs_u",
-          "port": "u"
-        }
-      },
-      {
-        "id": "step_cmd_to_hold",
+        "id": "l_cmd_to_hold",
         "from": {
           "block": "step_cmd",
           "port": "y"
@@ -165,9 +214,20 @@
         "signal": "r_raw"
       },
       {
-        "id": "line_r",
+        "id": "l_hold_to_goto_R",
         "from": {
           "block": "step_hold",
+          "port": "y"
+        },
+        "to": {
+          "block": "goto_R",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l_from_R_to_ctrl",
+        "from": {
+          "block": "from_R",
           "port": "y"
         },
         "to": {
@@ -177,13 +237,81 @@
         "signal": "r_cmd"
       },
       {
-        "id": "line_obs_r",
+        "id": "l_from_Y_to_ctrl",
         "from": {
-          "block": "step_hold",
+          "block": "from_Y",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl",
+          "port": "y"
+        },
+        "signal": "y_meas"
+      },
+      {
+        "id": "l_ctrl_to_goto_U",
+        "from": {
+          "block": "ctrl",
+          "port": "u"
+        },
+        "to": {
+          "block": "goto_U",
+          "port": "u"
+        },
+        "signal": "u_cmd"
+      },
+      {
+        "id": "l_from_U_to_plant",
+        "from": {
+          "block": "from_U",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l_plant_to_goto_Y",
+        "from": {
+          "block": "plant",
+          "port": "y"
+        },
+        "to": {
+          "block": "goto_Y",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l_obs_r",
+        "from": {
+          "block": "from_R_obs",
           "port": "y"
         },
         "to": {
           "block": "obs_r",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l_obs_u",
+        "from": {
+          "block": "from_U_obs",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_u",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l_obs_y",
+        "from": {
+          "block": "from_Y_obs",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_y",
           "port": "u"
         }
       }
@@ -193,7 +321,6 @@
       "constants": {
         "wn2": 16,
         "two_zeta_wn": 5.6,
-        "t_step": 1.0,
         "kp": 1.5,
         "ki": 3,
         "Ts": 0.05
@@ -234,6 +361,13 @@
             }
           },
           {
+            "id": "from_i",
+            "type": "From",
+            "params": {
+              "tag": "I"
+            }
+          },
+          {
             "id": "ctrl_pi_integral",
             "type": "Compute",
             "params": {
@@ -245,6 +379,13 @@
             "type": "ZOH",
             "params": {
               "ts": 0.05
+            }
+          },
+          {
+            "id": "goto_I",
+            "type": "Goto",
+            "params": {
+              "tag": "I"
             }
           },
           {
@@ -294,7 +435,7 @@
             }
           },
           {
-            "id": "ctrl_l3",
+            "id": "ctrl_l_err_to_integral",
             "from": {
               "block": "ctrl_err",
               "port": "y"
@@ -305,9 +446,20 @@
             }
           },
           {
-            "id": "ctrl_l4",
+            "id": "ctrl_l_err_to_output",
             "from": {
-              "block": "ctrl_hold_i",
+              "block": "ctrl_err",
+              "port": "y"
+            },
+            "to": {
+              "block": "ctrl_pi_output",
+              "port": "e"
+            }
+          },
+          {
+            "id": "ctrl_l_from_i",
+            "from": {
+              "block": "from_i",
               "port": "y"
             },
             "to": {
@@ -316,7 +468,7 @@
             }
           },
           {
-            "id": "ctrl_l5",
+            "id": "ctrl_l_integral_to_hold",
             "from": {
               "block": "ctrl_pi_integral",
               "port": "y"
@@ -328,18 +480,7 @@
             "signal": "i_new"
           },
           {
-            "id": "ctrl_l6",
-            "from": {
-              "block": "ctrl_err",
-              "port": "y"
-            },
-            "to": {
-              "block": "ctrl_pi_output",
-              "port": "e"
-            }
-          },
-          {
-            "id": "ctrl_l7",
+            "id": "ctrl_l_integral_to_out",
             "from": {
               "block": "ctrl_pi_integral",
               "port": "y"
@@ -350,7 +491,18 @@
             }
           },
           {
-            "id": "ctrl_l8",
+            "id": "ctrl_l_hold_to_goto_I",
+            "from": {
+              "block": "ctrl_hold_i",
+              "port": "y"
+            },
+            "to": {
+              "block": "goto_I",
+              "port": "u"
+            }
+          },
+          {
+            "id": "ctrl_l_out_to_hold",
             "from": {
               "block": "ctrl_pi_output",
               "port": "y"
@@ -359,10 +511,10 @@
               "block": "ctrl_hold_u",
               "port": "u"
             },
-            "signal": "u_cmd"
+            "signal": "u_pi"
           },
           {
-            "id": "ctrl_l9",
+            "id": "ctrl_l_hold_to_outport",
             "from": {
               "block": "ctrl_hold_u",
               "port": "y"
@@ -386,6 +538,20 @@
             }
           },
           {
+            "id": "from_v",
+            "type": "From",
+            "params": {
+              "tag": "V"
+            }
+          },
+          {
+            "id": "from_x",
+            "type": "From",
+            "params": {
+              "tag": "X"
+            }
+          },
+          {
             "id": "plant_dyn",
             "type": "Compute",
             "params": {
@@ -400,10 +566,24 @@
             }
           },
           {
+            "id": "goto_V",
+            "type": "Goto",
+            "params": {
+              "tag": "V"
+            }
+          },
+          {
             "id": "plant_i_x",
             "type": "Integrator",
             "params": {
               "x0": 0
+            }
+          },
+          {
+            "id": "goto_X",
+            "type": "Goto",
+            "params": {
+              "tag": "X"
             }
           },
           {
@@ -430,8 +610,8 @@
           {
             "id": "plant_l2",
             "from": {
-              "block": "plant_i_x",
-              "port": "x"
+              "block": "from_x",
+              "port": "y"
             },
             "to": {
               "block": "plant_dyn",
@@ -441,8 +621,8 @@
           {
             "id": "plant_l3",
             "from": {
-              "block": "plant_i_v",
-              "port": "x"
+              "block": "from_v",
+              "port": "y"
             },
             "to": {
               "block": "plant_dyn",
@@ -474,6 +654,28 @@
           {
             "id": "plant_l6",
             "from": {
+              "block": "plant_i_v",
+              "port": "x"
+            },
+            "to": {
+              "block": "goto_V",
+              "port": "u"
+            }
+          },
+          {
+            "id": "plant_l7",
+            "from": {
+              "block": "plant_i_x",
+              "port": "x"
+            },
+            "to": {
+              "block": "goto_X",
+              "port": "u"
+            }
+          },
+          {
+            "id": "plant_l8",
+            "from": {
               "block": "plant_i_x",
               "port": "x"
             },
@@ -489,18 +691,17 @@
   "view": {
     "nodes": [
       {
-        "id": "step_clk_one",
+        "id": "const_one",
         "x": 20,
         "y": 40,
-        "w": 160,
-        "h": 80,
-        "style": "ode-compute",
-        "label": "时钟源 dx/dt = 1",
-        "icon": "1"
+        "w": 120,
+        "h": 40,
+        "label": "时钟速率 1",
+        "icon": "C"
       },
       {
         "id": "step_clock",
-        "x": 210,
+        "x": 260,
         "y": 40,
         "w": 160,
         "h": 80,
@@ -509,9 +710,33 @@
         "icon": "1/s"
       },
       {
+        "id": "goto_T",
+        "x": 520,
+        "y": 60,
+        "w": 120,
+        "h": 40,
+        "label": "Goto T"
+      },
+      {
+        "id": "from_T",
+        "x": 20,
+        "y": 160,
+        "w": 120,
+        "h": 40,
+        "label": "From T"
+      },
+      {
+        "id": "const_tstep",
+        "x": 20,
+        "y": 260,
+        "w": 140,
+        "h": 40,
+        "label": "阶跃时刻 1 s（无输入发生器）"
+      },
+      {
         "id": "step_cmd",
-        "x": 420,
-        "y": 40,
+        "x": 280,
+        "y": 180,
         "w": 200,
         "h": 80,
         "style": "ode-compute",
@@ -519,66 +744,138 @@
         "icon": "step"
       },
       {
+        "id": "step_hold",
+        "x": 560,
+        "y": 180,
+        "w": 160,
+        "h": 80,
+        "style": "ode-zoh",
+        "label": "指令采样保持 ZOH",
+        "icon": "ZOH"
+      },
+      {
+        "id": "goto_R",
+        "x": 800,
+        "y": 200,
+        "w": 120,
+        "h": 40,
+        "label": "Goto R"
+      },
+      {
+        "id": "from_R",
+        "x": 20,
+        "y": 420,
+        "w": 120,
+        "h": 40,
+        "label": "From R"
+      },
+      {
+        "id": "from_Y",
+        "x": 20,
+        "y": 540,
+        "w": 120,
+        "h": 40,
+        "label": "From Y"
+      },
+      {
         "id": "ctrl",
-        "x": 80,
-        "y": 220,
-        "w": 240,
-        "h": 180,
+        "x": 260,
+        "y": 380,
+        "w": 260,
+        "h": 200,
         "style": "ode-subsystem",
         "label": "离散 PI 跟踪控制器",
         "icon": "PI",
         "portLabelsVisible": true
       },
       {
+        "id": "goto_U",
+        "x": 600,
+        "y": 460,
+        "w": 120,
+        "h": 40,
+        "label": "Goto U"
+      },
+      {
+        "id": "from_U",
+        "x": 20,
+        "y": 740,
+        "w": 120,
+        "h": 40,
+        "label": "From U"
+      },
+      {
         "id": "plant",
-        "x": 560,
-        "y": 220,
-        "w": 240,
-        "h": 160,
+        "x": 260,
+        "y": 680,
+        "w": 260,
+        "h": 180,
         "style": "ode-subsystem",
         "label": "连续二阶对象",
         "icon": "G(s)",
         "portLabelsVisible": true
       },
       {
-        "id": "obs_u",
-        "x": 80,
-        "y": 460,
-        "w": 160,
-        "h": 80,
-        "style": "ode-observer",
-        "label": "观测 控制量 u",
-        "icon": "u"
+        "id": "goto_Y",
+        "x": 600,
+        "y": 740,
+        "w": 120,
+        "h": 40,
+        "label": "Goto Y"
+      },
+      {
+        "id": "from_R_obs",
+        "x": 20,
+        "y": 920,
+        "w": 120,
+        "h": 40,
+        "label": "From R"
       },
       {
         "id": "obs_r",
-        "x": 440,
-        "y": 460,
-        "w": 160,
+        "x": 280,
+        "y": 900,
+        "w": 180,
         "h": 80,
         "style": "ode-observer",
         "label": "观测 参考 r",
         "icon": "r"
       },
       {
+        "id": "from_U_obs",
+        "x": 20,
+        "y": 1020,
+        "w": 120,
+        "h": 40,
+        "label": "From U"
+      },
+      {
+        "id": "obs_u",
+        "x": 280,
+        "y": 1000,
+        "w": 180,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测 控制量 u",
+        "icon": "u"
+      },
+      {
+        "id": "from_Y_obs",
+        "x": 20,
+        "y": 1120,
+        "w": 120,
+        "h": 40,
+        "label": "From Y"
+      },
+      {
         "id": "obs_y",
-        "x": 640,
-        "y": 460,
-        "w": 160,
+        "x": 280,
+        "y": 1100,
+        "w": 180,
         "h": 80,
         "style": "ode-observer",
         "label": "观测 输出 y",
         "icon": "y"
-      },
-      {
-        "id": "step_hold",
-        "x": 650,
-        "y": 40,
-        "w": 180,
-        "h": 80,
-        "style": "ode-zoh",
-        "label": "指令采样保持 ZOH",
-        "icon": "ZOH"
       }
     ],
     "edges": [],
@@ -587,25 +884,25 @@
         "nodes": [
           {
             "id": "ctrl_in_r",
-            "x": 0,
+            "x": 20,
             "y": 80,
-            "w": 110,
-            "h": 80,
+            "w": 120,
+            "h": 40,
             "label": "输入 r",
             "portLabelsVisible": true
           },
           {
             "id": "ctrl_in_y",
-            "x": 0,
+            "x": 20,
             "y": 200,
-            "w": 110,
-            "h": 80,
+            "w": 120,
+            "h": 40,
             "label": "输入 y",
             "portLabelsVisible": true
           },
           {
             "id": "ctrl_err",
-            "x": 150,
+            "x": 280,
             "y": 120,
             "w": 160,
             "h": 80,
@@ -615,10 +912,18 @@
             "portLabelsVisible": true
           },
           {
+            "id": "from_i",
+            "x": 260,
+            "y": 320,
+            "w": 120,
+            "h": 40,
+            "label": "From I"
+          },
+          {
             "id": "ctrl_pi_integral",
-            "x": 370,
-            "y": 280,
-            "w": 180,
+            "x": 520,
+            "y": 300,
+            "w": 200,
             "h": 80,
             "style": "ode-compute",
             "label": "I[k] = I[k−1] + Ki·Ts·e",
@@ -627,8 +932,8 @@
           },
           {
             "id": "ctrl_hold_i",
-            "x": 150,
-            "y": 280,
+            "x": 800,
+            "y": 300,
             "w": 160,
             "h": 80,
             "style": "ode-zoh",
@@ -636,10 +941,18 @@
             "icon": "ZOH"
           },
           {
+            "id": "goto_I",
+            "x": 1040,
+            "y": 320,
+            "w": 120,
+            "h": 40,
+            "label": "Goto I"
+          },
+          {
             "id": "ctrl_pi_output",
-            "x": 390,
+            "x": 800,
             "y": 120,
-            "w": 160,
+            "w": 180,
             "h": 80,
             "style": "ode-compute",
             "label": "u[k] = Kp·e + I[k]",
@@ -648,7 +961,7 @@
           },
           {
             "id": "ctrl_hold_u",
-            "x": 610,
+            "x": 1080,
             "y": 120,
             "w": 160,
             "h": 80,
@@ -658,10 +971,10 @@
           },
           {
             "id": "ctrl_out_u",
-            "x": 820,
-            "y": 120,
-            "w": 110,
-            "h": 80,
+            "x": 1320,
+            "y": 140,
+            "w": 120,
+            "h": 40,
             "label": "输出 u",
             "portLabelsVisible": true
           }
@@ -672,19 +985,35 @@
         "nodes": [
           {
             "id": "plant_in_u",
-            "x": 0,
-            "y": 120,
-            "w": 110,
-            "h": 80,
+            "x": 20,
+            "y": 140,
+            "w": 120,
+            "h": 40,
             "label": "输入 u",
             "portLabelsVisible": true
           },
           {
+            "id": "from_v",
+            "x": 20,
+            "y": 280,
+            "w": 120,
+            "h": 40,
+            "label": "From V"
+          },
+          {
+            "id": "from_x",
+            "x": 20,
+            "y": 380,
+            "w": 120,
+            "h": 40,
+            "label": "From X"
+          },
+          {
             "id": "plant_dyn",
-            "x": 150,
-            "y": 120,
-            "w": 220,
-            "h": 80,
+            "x": 280,
+            "y": 140,
+            "w": 260,
+            "h": 100,
             "style": "ode-compute",
             "label": "y″ = ωn²(u−y) − 2ζωn·v",
             "icon": "ƒ",
@@ -692,30 +1021,46 @@
           },
           {
             "id": "plant_i_v",
-            "x": 400,
-            "y": 240,
-            "w": 150,
+            "x": 640,
+            "y": 280,
+            "w": 160,
             "h": 80,
             "style": "ode-integrator",
             "label": "速度 v",
             "icon": "1/s"
           },
           {
+            "id": "goto_V",
+            "x": 900,
+            "y": 300,
+            "w": 120,
+            "h": 40,
+            "label": "Goto V"
+          },
+          {
             "id": "plant_i_x",
-            "x": 600,
-            "y": 120,
-            "w": 150,
+            "x": 640,
+            "y": 440,
+            "w": 160,
             "h": 80,
             "style": "ode-integrator",
             "label": "位置 y",
             "icon": "1/s"
           },
           {
+            "id": "goto_X",
+            "x": 900,
+            "y": 460,
+            "w": 120,
+            "h": 40,
+            "label": "Goto X"
+          },
+          {
             "id": "plant_out_y",
-            "x": 800,
-            "y": 120,
-            "w": 110,
-            "h": 80,
+            "x": 1100,
+            "y": 460,
+            "w": 120,
+            "h": 40,
             "label": "输出 y",
             "portLabelsVisible": true
           }

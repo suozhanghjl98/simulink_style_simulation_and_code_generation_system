@@ -37,7 +37,7 @@ describe('注册表查询 API', () => {
     }
     expect(getBlockSpec('NotABlock')).toBeUndefined();
     expect(hasBlockSpec('NotABlock')).toBe(false);
-    expect(listBlockSpecs()).toHaveLength(5);
+    expect(listBlockSpecs()).toHaveLength(8);
     expect(listBlockSpecs().map((s) => s.id)).toEqual([...BLOCK_SPEC_IDS]);
   });
 

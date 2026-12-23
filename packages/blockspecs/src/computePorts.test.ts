@@ -18,6 +18,18 @@ describe('computePortsFromBody：Python 函数定义 → 输入/输出端口', (
     expect(computePortsFromBody('y = u + 1')).toBeUndefined();
   });
 
+  it('零输入发生器：inputs 为空，单/多输出按 return 派生', () => {
+    expect(computePortsFromBody('def f():\n    return 3')).toEqual({ inputs: [], outputs: ['y'] });
+    expect(computePortsFromBody('def f(): return 2')).toEqual({ inputs: [], outputs: ['y'] });
+    expect(computePortsFromBody('def f():\n    return const.kp')).toEqual({ inputs: [], outputs: ['y'] });
+    expect(computePortsFromBody('def g():\n    return 1, 2')).toEqual({ inputs: [], outputs: ['y1', 'y2'] });
+    expect(computePortsFromBody('def g():\n    return (1, 2)')).toEqual({ inputs: [], outputs: ['y1', 'y2'] });
+    expect(computePortsFromBody('def g():\n    a = 1\n    b = 2\n    return a, b')).toEqual({
+      inputs: [],
+      outputs: ['a', 'b'],
+    });
+  });
+
   it('assignOutputNames 确定性去重，不与输入端口冲突', () => {
     expect(assignOutputNames(['a', 'a', undefined], ['x'])).toEqual(['a', 'y2', 'y3']);
     expect(assignOutputNames([undefined], ['y'])).toEqual(['y_1']);

@@ -93,7 +93,20 @@ describe('块库由 BlockSpec 生成', () => {
       expect(item.icon).toBe(defaultIconFor(item.spec));
       expect(item.icon.length).toBeGreaterThan(0);
     }
-    expect(groupPaletteItems(items).map((g) => g.group)).toEqual(['状态元件', '计算块', '观测']);
+    expect(groupPaletteItems(items).map((g) => g.group)).toEqual([
+      '状态元件',
+      '计算块',
+      '常量与源',
+      '观测',
+      '连接别名',
+    ]);
+    // Simulink 风格图标：常量 'C'，Goto/From 语义箭头，普通 Compute 保持 'ƒ'
+    const iconOf = (id: string): string | undefined =>
+      items.find((item) => item.id === id)?.icon;
+    expect(iconOf('Constant')).toBe('C');
+    expect(iconOf('Goto')).toBe('→');
+    expect(iconOf('From')).toBe('←');
+    expect(iconOf('Compute')).toBe('ƒ');
   });
 
   it('Palette 渲染出每个类型名与端口名，且快照稳定', () => {

@@ -147,6 +147,23 @@
         font-size: 12px; font-weight: 650; line-height: 1; color: #24324c;
         white-space: nowrap; pointer-events: none;
       }
+      /* 主符号旁的小字细节（常量标记 / Goto/From 标签 / 源模式提示） */
+      .ode-block-detail {
+        margin-left: 4px; font-size: 10px; font-weight: 600; color: #52617d;
+      }
+      /* 紧凑节点（默认高度 2 个网格单位 = 40px）：常量 / 别名 / 无输入源模式 */
+      .ode-block[data-compact="true"] .ode-block-type {
+        transform: translate(-50%, -50%);
+        max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis;
+        font-size: 13px; letter-spacing: .2px;
+      }
+      .ode-block[data-compact="true"] .ode-block-detail { font-size: 10px; }
+      .ode-block[data-compact="true"] .ode-block-label {
+        bottom: 1px; font-size: 9px; line-height: 1; opacity: .72;
+      }
+      .ode-block[data-compact="true"] .ode-port-label {
+        font-size: 10px; padding: 0 2px;
+      }
       /* 模块名称统一显示在最下方：衬线体、比正文小一号，过长省略避免溢出 */
       .ode-block-label {
         position: absolute; left: 6px; right: 6px; bottom: 2px;
@@ -165,6 +182,10 @@
       .ode-block[data-block-type="UnitDelay"] { background: #f0ecff; border-color: #8b6fd6; }
       .ode-block[data-block-type="ZOH"] { background: #fff4e6; border-color: #dda24b; }
       .ode-block[data-block-type="Compute"] { background: #eafaf3; border-color: #4aa987; }
+      /* 常量 / 别名块（Simulink 风格区分；形状仍为严格矩形） */
+      .ode-block[data-block-type="Constant"] { background: #fff9db; border-color: #d4a72c; }
+      .ode-block[data-block-type="Goto"] { background: #f3f0ff; border-color: #7c5cd6; }
+      .ode-block[data-block-type="From"] { background: #f3f0ff; border-color: #7c5cd6; }
       .react-flow__node.selected .ode-block { outline: 2px solid var(--accent); outline-offset: 2px; }
       /* 模块缩放手柄：选中模块后四角/四边可拖拽改尺寸 */
       .ode-block .react-flow__resize-control.line { border-color: rgba(75, 131, 214, .65); }
@@ -493,12 +514,12 @@
         color: var(--accent); font-weight: 650;
       }
       .scope-sep { color: #9aa5b8; user-select: none; padding: 0 1px; }
-      /* 子模块结构块的视觉区分：实例（虚线感双线框）与接口标签（浅色底） */
+      /* 子模块结构块的视觉区分：实例（虚线感双线框）与接口标签（圆角矩形、浅色底） */
       .ode-block[data-block-type="Subsystem"] {
         background: #eef2ff; border-color: #5468d4; border-width: 2px;
       }
-      .ode-block[data-block-type="Inport"] { background: #e6fcf5; border-color: #12b886; }
-      .ode-block[data-block-type="Outport"] { background: #fff0f6; border-color: #d6336c; }
+      .ode-block[data-block-type="Inport"] { background: #e6fcf5; border-color: #12b886; border-radius: 8px; }
+      .ode-block[data-block-type="Outport"] { background: #fff0f6; border-color: #d6336c; border-radius: 8px; }
       /* 子模块接口块库分组：仅子模块作用域显示 */
       .palette-group-interface {
         padding-top: 8px; border-top: 1px dashed var(--line);

@@ -614,10 +614,10 @@ function ruleInvariantSupport(): RuleResult {
   const parser = read('packages/compiler/src/body/parser.ts');
   const runtimeTs = read('packages/contracts/src/runtime.ts');
   const blocks = read('packages/blockspecs/src/blocks.ts');
-  const expectedTypes = ['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Goto', 'From', 'Observer'];
+  const expectedTypes = ['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Goto', 'From', 'Observer', 'Subsystem', 'Inport', 'Outport'];
   if (constants !== null) {
     if (quotedArray(constants, 'BLOCK_TYPES').sort().join(',') !== expectedTypes.slice().sort().join(',')) {
-      failures.push('I2 BLOCK_TYPES 不是封闭七类');
+      failures.push('I2 BLOCK_TYPES 不是封闭块类型集合');
     }
     for (const code of ['E_LOOP_NO_STATE', 'E_DISCRETE_SRC', 'E_GOTO_TAG', 'E_COMPUTE_STATE', 'E_RATE', 'W_DYNAMIC_FLOW']) {
       if (constants.indexOf(code) < 0) failures.push('冻结诊断码缺失 ' + code);

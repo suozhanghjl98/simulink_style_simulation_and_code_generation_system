@@ -6,11 +6,15 @@
  * 写进 `ModelDocument.view`（I1 语义/视图分离、1.4.5 维护约束）。
  */
 import type { CanvasNode, PortSpec, Semantic } from '@ode/contracts';
+import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
 
 /** 所有默认几何与量化步长都是 GRID_SIZE 的整数倍 */
 export const GRID_SIZE = 20;
 export const DEFAULT_NODE_WIDTH = 160;
 export const DEFAULT_NODE_HEIGHT = 80;
+/** 紧凑节点（常量 / 别名 / 无输入源模式 / 子模块输入输出标签）默认尺寸：2 个网格单位高、6 个网格单位宽 */
+export const COMPACT_NODE_WIDTH = 120;
+export const COMPACT_NODE_HEIGHT = 40;
 export const GRID_COLUMNS = 4;
 export const GRID_STEP_X = DEFAULT_NODE_WIDTH + GRID_SIZE * 4;
 export const GRID_STEP_Y = DEFAULT_NODE_HEIGHT + GRID_SIZE * 3;
@@ -99,26 +103,69 @@ export function normalizedRect(
 }
 
 /**
+ * 无输入源模式 Compute：函数体可派生端口且 def 无输入参数（如 `def f(): return 1`）。
+ * 端口派生复用 computePortsFromBody（与画布/编译同源），不在此维护端口名清单。
+ */
+function isSourceCompute(params: Readonly<Record<string, unknown>> | undefined): boolean {
+  const body = params?.body;
+  if (typeof body !== 'string') return false;
+  const derived = computePortsFromBody(body);
+  return derived !== undefined && derived.inputs.length === 0 && derived.outputs.length > 0;
+}
+
+/**
+ * 默认节点尺寸（纯函数，不依赖 store / registry）：按块类型与参数派生并量化到网格。
+ * - Constant / Goto / From / Inport / Outport 与无输入源模式 Compute：紧凑尺寸 120×40（2 个网格单位高）；
+ * - 其余块（Integrator / ZOH / UnitDelay / 有输入 Compute / Observer / Subsystem 等）：保持 160×80。
+ * 显式 view 尺寸仍优先于这里的默认值。
+ */
+export function defaultNodeSize(
+  blockType: string,
+  params?: Readonly<Record<string, unknown>> | undefined,
+  grid: number = GRID_SIZE,
+): { readonly w: number; readonly h: number } {
+  const step = gridStep(grid);
+  const type = String(blockType ?? '');
+  const compact =
+    type === 'Constant' ||
+    type === 'Goto' ||
+    type === 'From' ||
+    type === 'Inport' ||
+    type === 'Outport' ||
+    (type === 'Compute' && isSourceCompute(params));
+  return {
+    w: quantizedSize(undefined, compact ? COMPACT_NODE_WIDTH : DEFAULT_NODE_WIDTH, step),
+    h: quantizedSize(undefined, compact ? COMPACT_NODE_HEIGHT : DEFAULT_NODE_HEIGHT, step),
+  };
+}
+
+/**
  * 缺失 `view.nodes` 时按网格布局生成默认几何。
- * 以块 ID 排序后逐行排布，保证与 `view` 是否存在、键顺序无关。
+ * 以块 ID 排序后逐行排布，保证与 `view` 是否存在、键顺序无关；
+ * 每个块使用其类型/参数派生的默认尺寸（紧凑块 120×40，其余 160×80）。
  */
 export function defaultGridLayout(
   semantic: Semantic,
   grid: number = GRID_SIZE,
 ): ReadonlyMap<string, Rect> {
-  const ids = semantic.blocks.map((block) => block.id).sort();
+  const blocks = [...semantic.blocks].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const layout = new Map<string, Rect>();
-  ids.forEach((id, index) => {
+  blocks.forEach((block, index) => {
     const column = index % GRID_COLUMNS;
     const row = Math.floor(index / GRID_COLUMNS);
+    const size = defaultNodeSize(
+      String(block.type),
+      (block.params ?? {}) as Readonly<Record<string, unknown>>,
+      grid,
+    );
     layout.set(
-      id,
+      block.id,
       gridAlignedRect(
         {
           x: GRID_ORIGIN_X + column * GRID_STEP_X,
           y: GRID_ORIGIN_Y + row * GRID_STEP_Y,
-          w: quantizedSize(undefined, DEFAULT_NODE_WIDTH, gridStep(grid)),
-          h: quantizedSize(undefined, DEFAULT_NODE_HEIGHT, gridStep(grid)),
+          w: size.w,
+          h: size.h,
         },
         gridStep(grid),
       ),

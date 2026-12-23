@@ -80,7 +80,11 @@ function sourceExpressionMap(plan: ComputePlan, executable: ExecutablePlan): Map
         map.set(source.slot, `in->${sanitizeIdentifier(source.name ?? source.id)}`);
         break;
       case 'constant': {
-        const value = plan.constants?.[source.id] ?? plan.constants?.[source.name ?? ''] ?? 0;
+        // 与 c99.ts sourceExpression 同口径：优先常量表，其次把数值型 id 当作字面量
+        // （Constant 块 / 按需分配的字面量源以数值字符串为 id，不进入 constants 表）
+        const fromTable = plan.constants?.[source.id] ?? plan.constants?.[source.name ?? ''];
+        const numeric = Number(source.id);
+        const value = fromTable ?? (Number.isFinite(numeric) ? numeric : 0);
         map.set(source.slot, formatRealLiteral(value));
         break;
       }

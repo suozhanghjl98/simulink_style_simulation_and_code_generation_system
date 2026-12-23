@@ -1306,6 +1306,10 @@ export class EulerSolver {
       const name = probe.source.slice('const.'.length);
       return this.plan.continuousPlan.constants[name] ?? this.plan.discretePlan.constants[name] ?? 0;
     }
+    if (probe.source?.startsWith('lit:')) {
+      const value = Number(probe.source.slice('lit:'.length));
+      return Number.isFinite(value) ? value : 0;
+    }
     const tokens = [probe.signal, probe.name, probe.id].filter((x): x is string => x !== undefined);
     for (const token of tokens) {
       const entry = this.index.byId.get(token);

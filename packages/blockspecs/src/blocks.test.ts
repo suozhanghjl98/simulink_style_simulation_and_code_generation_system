@@ -5,6 +5,9 @@ import {
   BLOCK_SPEC_LIST,
   BLOCK_SPECS,
   COMPUTE_SPEC,
+  CONSTANT_SPEC,
+  FROM_SPEC,
+  GOTO_SPEC,
   OBSERVER_SPEC,
   GEOMETRY_COLOR_KEYS,
   INTEGRATOR_SPEC,
@@ -29,25 +32,44 @@ const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
     { name: 'y', direction: 'out', type: 'real' },
   ],
   Compute: [],
+  Constant: [
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
   Observer: [
     { name: 'u', direction: 'in', type: 'real' },
+  ],
+  Goto: [
+    { name: 'u', direction: 'in', type: 'real' },
+  ],
+  From: [
+    { name: 'y', direction: 'out', type: 'real' },
   ],
 };
 
 describe('BlockSpec 注册表数据', () => {
-  it('恰好覆盖五类块且 ID 唯一', () => {
-    expect(BLOCK_SPEC_LIST).toHaveLength(5);
-    expect(BLOCK_SPEC_IDS).toEqual(['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Observer']);
-    expect(new Set(BLOCK_SPEC_IDS).size).toBe(5);
+  it('恰好覆盖八类块且 ID 唯一', () => {
+    expect(BLOCK_SPEC_LIST).toHaveLength(8);
+    expect(BLOCK_SPEC_IDS).toEqual([
+      'Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Observer', 'Goto', 'From',
+    ]);
+    expect(new Set(BLOCK_SPEC_IDS).size).toBe(8);
     expect(Object.keys(BLOCK_SPECS)).toEqual([...BLOCK_SPEC_IDS]);
     for (const id of BLOCK_SPEC_IDS) expect(BLOCK_SPECS[id]).toBe(BLOCK_SPEC_LIST.find((s) => s.id === id));
   });
 
   it.each([...BLOCK_SPEC_LIST])('$id 的端口签名与类别正确', (spec) => {
     expect(spec.ports).toEqual(EXPECTED_PORTS[spec.id]);
-    expect(spec.kind).toBe(
-      spec.id === 'Compute' ? 'compute' : spec.id === 'Observer' ? 'observer' : 'state',
-    );
+    const expectedKind =
+      spec.id === 'Compute'
+        ? 'compute'
+        : spec.id === 'Observer'
+          ? 'observer'
+          : spec.id === 'Constant'
+            ? 'constant'
+            : spec.id === 'Goto' || spec.id === 'From'
+              ? 'alias'
+              : 'state';
+    expect(spec.kind).toBe(expectedKind);
     expect(spec.isStateElement).toBe(spec.id === 'Integrator' || spec.id === 'ZOH' || spec.id === 'UnitDelay');
     expect(spec.stateCount).toBe(spec.isStateElement ? 1 : 0);
     expect(typeof spec.computeKernel).toBe('string');
@@ -78,7 +100,7 @@ describe('BlockSpec 注册表数据', () => {
       expect(spec.params.properties?.ts).toBeDefined();
       expect(spec.params.properties?.ts?.oneOf).toHaveLength(2);
     }
-    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC, OBSERVER_SPEC]) {
+    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC, OBSERVER_SPEC, CONSTANT_SPEC, GOTO_SPEC, FROM_SPEC]) {
       expect(spec.samplePeriod?.defaultAllowed).toBe(false);
       expect(spec.params.properties?.ts).toBeUndefined();
     }
@@ -156,6 +178,40 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u', x: 10 }).valid).toBe(false);
     expect(COMPUTE_SPEC.ports).toEqual([]);
     expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body']);
+  });
+
+  it('Constant 的 value 必填且为有限数值，拒绝额外属性', () => {
+    expect(CONSTANT_SPEC.kind).toBe('constant');
+    expect(CONSTANT_SPEC.displayName).toBe('Constant');
+    expect(CONSTANT_SPEC.isStateElement).toBe(false);
+    expect(CONSTANT_SPEC.samplePeriod?.required).toBe(false);
+    expect(CONSTANT_SPEC.samplePeriod?.defaultAllowed).toBe(false);
+    expect(CONSTANT_SPEC.codegen.enabled).toBe(true);
+    expect(Object.keys(CONSTANT_SPEC.params.properties ?? {})).toEqual(['value']);
+    expect(validateBlockParams(CONSTANT_SPEC, { value: 2 }).valid).toBe(true);
+    expect(validateBlockParams(CONSTANT_SPEC, { value: 0 }).valid).toBe(true);
+    expect(validateBlockParams(CONSTANT_SPEC, { value: -1.5 }).valid).toBe(true);
+    expect(validateBlockParams(CONSTANT_SPEC, {}).valid).toBe(false);
+    expect(validateBlockParams(CONSTANT_SPEC, { value: '2' }).valid).toBe(false);
+    expect(validateBlockParams(CONSTANT_SPEC, { value: 2, color: 'red' }).valid).toBe(false);
+  });
+
+  it.each([
+    ['Goto', GOTO_SPEC],
+    ['From', FROM_SPEC],
+  ] as const)('%s 的 tag 必填非空，type/dimension 可选且拒绝额外属性', (_name, spec) => {
+    expect(spec.kind).toBe('alias');
+    expect(spec.isStateElement).toBe(false);
+    expect(spec.stateCount).toBe(0);
+    expect(spec.codegen.enabled).toBe(false);
+    expect(Object.keys(spec.params.properties ?? {})).toEqual(['tag', 'type', 'dimension']);
+    expect(spec.params.required).toEqual(['tag']);
+    expect(validateBlockParams(spec, { tag: 'T' }).valid).toBe(true);
+    expect(validateBlockParams(spec, { tag: 'T', type: 'real', dimension: 1 }).valid).toBe(true);
+    expect(validateBlockParams(spec, {}).valid).toBe(false);
+    expect(validateBlockParams(spec, { tag: '' }).valid).toBe(false);
+    expect(validateBlockParams(spec, { tag: 1 }).valid).toBe(false);
+    expect(validateBlockParams(spec, { tag: 'T', color: 'red' }).valid).toBe(false);
   });
 
   it('默认模块 displayName：func / ∫ / ZOH / 1/z（不改内部 id）', () => {

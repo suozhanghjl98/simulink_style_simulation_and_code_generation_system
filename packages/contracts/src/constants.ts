@@ -98,6 +98,7 @@ export const BLOCK_TYPES = [
   'ZOH',
   'UnitDelay',
   'Compute',
+  'Constant',
   'Goto',
   'From',
   'Observer',

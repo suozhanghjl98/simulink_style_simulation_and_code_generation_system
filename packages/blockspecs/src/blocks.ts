@@ -175,6 +175,117 @@ export const COMPUTE_SPEC: BlockSpec = {
 };
 
 /**
+ * Constant（常量源）：输出固定数值的常量信号。
+ * 非状态、无采样周期；编译期与代码生成期内联为字面量，不占槽位/状态。
+ */
+export const CONSTANT_SPEC: BlockSpec = {
+  id: 'Constant',
+  displayName: 'Constant',
+  kind: 'constant',
+  ports: [{ name: 'y', direction: 'out', type: 'real' }],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: 'Constant 参数',
+    type: 'object',
+    properties: {
+      value: {
+        title: '常量值',
+        description: '固定数值输出；编译期内联为字面量',
+        type: 'number',
+        default: 1,
+      },
+    },
+    required: ['value'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '非状态常量源：无采样周期，不参与采样节拍调度，编译期内联为字面量',
+  },
+  codegen: {
+    enabled: true,
+    role: 'constant-inline',
+    template: '/* 常量内联为字面量，不占状态与运行时槽位 */',
+  },
+  computeKernel: 'constant-source: y(t) ≡ value，编译期内联为字面量',
+};
+
+/**
+ * Goto / From 别名块：Goto 单入无出，From 无入单出；按 tag 配对，
+ * 展平阶段消除并重连为直接边（不进入执行计划）。
+ */
+const ALIAS_PARAMS: JsonSchema = {
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  title: 'Goto/From 别名参数',
+  type: 'object',
+  properties: {
+    tag: {
+      title: '标签',
+      description: 'Goto 与 From 按 tag 配对；同一 tag 只能有一个 Goto，From 可多个',
+      type: 'string',
+      minLength: 1,
+    },
+    type: {
+      title: '信号类型（可选）',
+      description: '可选：用于 Goto/From 形状一致性检查',
+      type: 'string',
+      enum: ['real', 'vector', 'boolean'],
+    },
+    dimension: {
+      title: '维度（可选）',
+      description: '可选：用于 Goto/From 形状一致性检查',
+      type: 'number',
+      minimum: 1,
+    },
+  },
+  required: ['tag'],
+  additionalProperties: false,
+};
+
+export const GOTO_SPEC: BlockSpec = {
+  id: 'Goto',
+  displayName: 'Goto',
+  kind: 'alias',
+  ports: [{ name: 'u', direction: 'in', type: 'real' }],
+  params: ALIAS_PARAMS,
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '别名块不参与采样周期调度：展平阶段消除，周期由输入源信号决定',
+  },
+  codegen: {
+    enabled: false,
+    role: 'alias',
+  },
+  computeKernel: 'goto: 按 tag 把输入信号绑定到同名 From，展平时消除',
+};
+
+export const FROM_SPEC: BlockSpec = {
+  id: 'From',
+  displayName: 'From',
+  kind: 'alias',
+  ports: [{ name: 'y', direction: 'out', type: 'real' }],
+  params: ALIAS_PARAMS,
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '别名块不参与采样周期调度：展平阶段消除，输出周期与配对 Goto 输入源一致',
+  },
+  codegen: {
+    enabled: false,
+    role: 'alias',
+  },
+  computeKernel: 'from: 输出配对 Goto 的输入源，展平时重连为直接边',
+};
+
+/**
  * Observer（观测器）：单输入采样块，不参与计算、不生成代码。
  * 只有连到 `u` 的信号会被登记为观测曲线：`name` 定义观测名称，
  * `group` 用于结果展示页的分组选择。
@@ -217,13 +328,16 @@ export const OBSERVER_SPEC: BlockSpec = {
   computeKernel: 'observer: 记录连到 u 端口的信号，不进入计算图',
 };
 
-/** 冻结的四类块定义数组（注册表单例的唯一数据源） */
+/** 冻结的八类普通块定义数组（注册表单例的唯一数据源） */
 export const BLOCK_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
   INTEGRATOR_SPEC,
   ZOH_SPEC,
   UNIT_DELAY_SPEC,
   COMPUTE_SPEC,
+  CONSTANT_SPEC,
   OBSERVER_SPEC,
+  GOTO_SPEC,
+  FROM_SPEC,
 ]);
 
 export const BLOCK_SPEC_IDS: readonly string[] = Object.freeze(

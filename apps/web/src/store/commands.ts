@@ -29,6 +29,7 @@ import {
   portLabelName,
 } from '../../../../packages/blockspecs/src/blockPorts';
 import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
+import { defaultNodeSize } from '../adapter/geometry';
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
 
@@ -302,12 +303,23 @@ function endpointKeyOf(endpoint: { block?: string; port?: string } | undefined):
   return `${endpoint?.block ?? ''}\u0000${endpoint?.port ?? ''}`;
 }
 
+/** 块的默认几何（紧凑块 120×40，其余 160×80），与画布 selector 同源；含子模块输入/输出标签 */
+function defaultSizeOf(block: { type?: unknown; params?: unknown } | undefined): {
+  readonly w: number;
+  readonly h: number;
+} {
+  const params = isRecordLike(block?.params) ? block.params : {};
+  return defaultNodeSize(String(block?.type ?? ''), params, GRID);
+}
+
 /**
  * 端口数决定的最小节点高度（与 adapter/geometry.minNodeHeightForPorts 同口径）：
- * 同侧端口按 2 个网格单位（40px）间隔，至少默认高度 80。
+ * 同侧端口按 2 个网格单位（40px）间隔；基础高度取该块默认尺寸高度
+ * （常量/别名/无输入源 Compute 为 40，其余保持 80）。
  */
 function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
   const type = String(block?.type ?? '');
+  const baseHeight = defaultSizeOf(block).h;
   let maxSide = 1;
   if (type === 'Compute') {
     const params = isRecordLike(block.params) ? block.params : {};
@@ -329,7 +341,7 @@ function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
       maxSide = Math.max(1, inputs, outputs);
     }
   }
-  return Math.max(NODE_H, maxSide * 2 * GRID);
+  return Math.max(baseHeight, maxSide * 2 * GRID);
 }
 
 /** 语义/参数变化后按端口数自动扩高节点，并保持底边不动（必要时上移） */
@@ -341,7 +353,7 @@ function growViewNodeForBlock(
 ): void {
   if (!node) return;
   const required = requiredNodeHeight(block, draft.semantic as unknown as Semantic);
-  const oldH = toIntOr(node.h, NODE_H);
+  const oldH = toIntOr(node.h, defaultSizeOf(block).h);
   if (required > oldH) {
     const bottom = toIntOr(node.y, 0) + oldH;
     node.h = required;
@@ -698,7 +710,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const block = scope.blocks.find((entry) => entry.id === id);
           if (block) {
             const required = requiredNodeHeight(block, draft.semantic as unknown as Semantic);
-            const effectiveH = asNumber(node.h) ?? NODE_H;
+            const effectiveH = asNumber(node.h) ?? defaultSizeOf(block).h;
             if (required > effectiveH) node.h = required;
           }
         }
@@ -922,11 +934,12 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         selected.forEach((block, index) => {
           const node = (viewRef.nodes ?? []).find((item) => item.id === block.id);
           const fallbackX = quantize(index * (NODE_W + GRID));
+          const defaultSize = defaultSizeOf(block as unknown as { type?: unknown; params?: unknown });
           const rect: Rect = {
             x: quantize(node ? toIntOr(node.x, fallbackX) : fallbackX),
             y: quantize(node ? toIntOr(node.y, 0) : 0),
-            w: Math.max(GRID, quantize(node ? toIntOr(node.w, NODE_W) : NODE_W)),
-            h: Math.max(GRID, quantize(node ? toIntOr(node.h, NODE_H) : NODE_H)),
+            w: Math.max(GRID, quantize(node ? toIntOr(node.w, defaultSize.w) : defaultSize.w)),
+            h: Math.max(GRID, quantize(node ? toIntOr(node.h, defaultSize.h) : defaultSize.h)),
           };
           rects.set(block.id, rect);
           minX = Math.min(minX, rect.x);
@@ -1016,7 +1029,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             type: 'Inport',
             params: { name, order: index + 1 },
           });
-          inLabelNodes.push({ id: labelId, x: 0, y: 40 + index * 120, w: 140, h: 60 });
+          inLabelNodes.push({ id: labelId, x: 0, y: 40 + index * 120, w: 120, h: 40 });
           for (const target of group.targets) {
             defLines.push({
               id: uniqueLineId(defLineIds, 'line'),
@@ -1044,8 +1057,8 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             id: labelId,
             x: innerMaxRight + 80,
             y: 40 + index * 120,
-            w: 140,
-            h: 60,
+            w: 120,
+            h: 40,
           });
           defLines.push({
             id: uniqueLineId(defLineIds, 'line'),
@@ -1322,12 +1335,13 @@ export function commandRecipe(cmd: Command): CommandRecipe {
               y: quantize(toIntOr(node.y, 0) + dy),
             });
           } else {
+            const defaultSize = defaultSizeOf(block as unknown as { type?: unknown; params?: unknown });
             parentView.nodes!.push({
               id: block.id,
               x: quantize(instX + (index % 4) * (NODE_W + GRID)),
               y: quantize(instY + Math.floor(index / 4) * (NODE_H + GRID)),
-              w: NODE_W,
-              h: NODE_H,
+              w: defaultSize.w,
+              h: defaultSize.h,
             });
           }
         });

@@ -12,15 +12,29 @@ import type { PaletteItem } from './types';
 const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
   state: '▤',
   compute: 'ƒ',
+  constant: 'C',
   alias: '↝',
   observer: '◉',
   subsystem: '▣',
   'port-label': '⇥',
 });
 
+/**
+ * 具体语义块的图标覆盖（Simulink 风格）：只描述符号本身，不含端口名/几何/颜色字段；
+ * 未命中的块继续回退到 `DEFAULT_ICON_BY_KIND[spec.kind]`（按语义类别派生）。
+ * - Constant：常量源 'C'（kind 默认亦为 'C'，显式覆盖保持稳定）；
+ * - Goto：写入标签 →；From：读取标签 ←。
+ */
+const ICON_BY_BLOCK_SEMANTICS: Readonly<Record<string, string>> = Object.freeze({
+  Constant: 'C',
+  Goto: '→',
+  From: '←',
+});
+
 const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
   state: '状态元件',
   compute: '计算块',
+  constant: '常量与源',
   alias: '连接别名',
   observer: '观测',
   subsystem: '子模块',
@@ -28,7 +42,7 @@ const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze
 });
 
 export function defaultIconFor(spec: BlockSpec): string {
-  return DEFAULT_ICON_BY_KIND[spec.kind] ?? '▢';
+  return ICON_BY_BLOCK_SEMANTICS[spec.id] ?? DEFAULT_ICON_BY_KIND[spec.kind] ?? '▢';
 }
 
 export function groupFor(spec: BlockSpec): string {

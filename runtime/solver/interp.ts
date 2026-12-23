@@ -297,7 +297,11 @@ function sourceBindings(plan: ComputePlan, size: number): Array<SourceRef | unde
       case 'constant':
         bindings[src.slot] = {
           kind: 'literal',
-          value: plan.constants?.[label] ?? plan.constants?.[src.id] ?? 0,
+          value: plan.constants?.[label] ??
+            plan.constants?.[src.id] ??
+            asFiniteNumber(label) ??
+            asFiniteNumber(src.id) ??
+            0,
         };
         break;
       case 'input':
