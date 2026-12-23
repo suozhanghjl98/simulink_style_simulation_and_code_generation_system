@@ -105,8 +105,9 @@ const server = await createApiServer({
   host: HOST,
   port: PORT,
   autoLoop: true,
-  frameIntervalMs: 60,
-  batchSteps: 8,
+  // 批量推进：每帧最多推进 512 步，帧间隔 5ms；避免人为限速拖慢仿真
+  frameIntervalMs: 5,
+  batchSteps: 512,
   frameWindow: { maxSignals: 64 },
   // Fastify 启动后不可再添加路由，所有静态与观测接口必须在 listen 前注册
   beforeListen: (app, context) => {
