@@ -59,6 +59,7 @@ const PURE_OPERATORS: Readonly<Record<string, FoldableSpec>> = {
   sin: { arity: 1, eval: (a) => Math.sin(a) },
   cos: { arity: 1, eval: (a) => Math.cos(a) },
   tanh: { arity: 1, eval: (a) => Math.tanh(a) },
+  sign: { arity: 1, eval: (a) => (a < 0 ? -1 : a > 0 ? 1 : 0) },
   pow: { arity: 2, eval: (a, b) => Math.pow(a, b) },
   atan2: { arity: 2, eval: (a, b) => Math.atan2(a, b) },
   min: { arity: 2, eval: (a, b) => Math.min(a, b) },

@@ -128,6 +128,11 @@ const EVAL_CASES: Record<string, EvalCases> = {
     negative: [c(3, -3), c(1.5, -1.5)],
     boundary: [c(0, -0), c(Infinity, -Infinity), c(NaN, NaN)],
   },
+  sign: {
+    positive: [c(1, 3), c(1, 0.25)],
+    negative: [c(-1, -3), c(-1, -0.25)],
+    boundary: [c(0, 0), c(0, -0), c(0, NaN), c(1, Infinity), c(-1, -Infinity)],
+  },
   exp: {
     positive: [c(1, 0), t(Math.E, EPS, 1)],
     negative: [t(Math.exp(-1), EPS, -1), t(0, EPS, -Infinity)],
@@ -213,7 +218,7 @@ describe('FunctionSpec 注册表数据', () => {
     expect(Object.keys(FUNCTION_SPECS)).toEqual([...FUNCTION_SPEC_IDS]);
     for (const op of [
       'add', 'sub', 'mul', 'div', 'pow', 'neg', 'gain', 'min', 'max', 'sat', 'clamp',
-      'sin', 'cos', 'tan', 'atan', 'atan2', 'sqrt', 'abs', 'exp', 'log', 'tanh',
+      'sin', 'cos', 'tan', 'atan', 'atan2', 'sqrt', 'abs', 'exp', 'log', 'tanh', 'sign',
       'mux', 'demux', 'lt', 'le', 'gt', 'ge', 'eq', 'ne', 'identity',
     ]) {
       expect(FUNCTION_SPEC_IDS).toContain(op);
@@ -295,6 +300,9 @@ describe('codegenTemplate / applyCodegenTemplate', () => {
     expect(applyCodegenTemplate(FUNCTION_SPECS.gain, ['v[0]', 'const.kp'])).toBe('((v[0]) * (const.kp))');
     expect(applyCodegenTemplate(FUNCTION_SPECS.sqrt, ['v[0]'])).toBe('sqrt((v[0]))');
     expect(applyCodegenTemplate(FUNCTION_SPECS.atan2, ['a', 'b'])).toBe('atan2((a), (b))');
+    expect(applyCodegenTemplate(FUNCTION_SPECS.sign, ['v[0]'])).toBe(
+      '((v[0]) < 0.0 ? -1.0 : ((v[0]) > 0.0 ? 1.0 : 0.0))',
+    );
   });
 
   it('sat 的重复占位符全部被替换', () => {

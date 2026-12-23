@@ -4,7 +4,7 @@
  * 单一来源：ID、签名、纯函数 eval、C99 codegenTemplate、数值类型规则。
  * 覆盖 02 号 1.2.2 受限函数体语法与 03 号 2.2 节允许的算子：
  *   算术 (+ - * / ^)、min/max、sat/clamp、三角 (sin/cos/tan/atan/atan2)、
- *   sqrt/abs/exp/log/tanh、mux/demux、比较、gain/neg/identity。
+ *   sqrt/abs/exp/log/tanh/sign、mux/demux、比较、gain/neg/identity。
  *
  * 模板占位符约定（供 T10/T13 只读消费）：`{0}`…`{n-1}`，n = signature.arity，
  * 0 基、序号无重复无缺号；同一占位符可在模板中出现多次（如 sat）。
@@ -112,6 +112,16 @@ const DEFINITIONS: readonly FunctionSpec[] = [
   define('exp', ['a'], Math.exp, 'exp(({0}))'),
   define('log', ['a'], Math.log, 'log(({0}))'),
   define('tanh', ['a'], Math.tanh, 'tanh(({0}))'),
+  /**
+   * 非连续符号函数：x < 0 → -1，x > 0 → 1，x == 0 → 0（NaN 按比较语义返回 0）。
+   * C99 模板只用比较与三元表达式，与 eval 逐分支一致，无 <math.h> 依赖。
+   */
+  define(
+    'sign',
+    ['a'],
+    (a) => (a < 0 ? -1 : a > 0 ? 1 : 0),
+    '(({0}) < 0.0 ? -1.0 : (({0}) > 0.0 ? 1.0 : 0.0))',
+  ),
   define(
     'mux',
     ['sel', 'a', 'b'],

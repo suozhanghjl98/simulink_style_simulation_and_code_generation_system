@@ -49,6 +49,7 @@ import type {
   SolverRuntime,
   TickTable,
 } from '@ode/contracts';
+import type { ZeroCrossingEvent, ZeroCrossingOptions } from './zeroCrossing';
 
 /* ------------------------------- 冻结契约镜像 ------------------------------ */
 
@@ -144,10 +145,19 @@ interface FrameBufferLike {
   stats(): { seq: number; emitCount: number; samples: number };
 }
 
+/** 零点检测器的会话侧最小依赖（真实实现由 zeroCrossing.ts 动态装配） */
+interface ZeroCrossingDetectorLike {
+  push(t: number, y: number): unknown;
+  readonly events: readonly ZeroCrossingEvent[];
+  reset(): void;
+}
+
 export interface SolverRuntimeDeps {
   createInterpreter(plan: ComputePlan): InterpreterLike;
   createEulerSolver(plan: ExecutablePlan, options: Record<string, unknown>): SolverLike;
   createFrameBuffer(options: Record<string, unknown>): FrameBufferLike;
+  /** 可选：注入零检测器工厂；缺省时动态加载 ./zeroCrossing.ts 的真实实现 */
+  createZeroCrossingDetector?(options?: ZeroCrossingOptions): ZeroCrossingDetectorLike;
 }
 
 /** 跨平台解析 W2 源码；仅子进程（纯 Node）模式需要，Vitest/Vite 下别名已由配置提供 */
@@ -197,16 +207,21 @@ export function registerTsResolutionHooks(root: string = workspaceRoot()): boole
   return true;
 }
 
+/**
+ * 计算型说明符动态加载 W2 模块：既让纯 Node 子进程解析到源码，
+ * 也让 Vite/Vitest 的动态导入变量插件可静态分析；无需改动冻结的根 tsconfig。
+ */
+function loadRuntimeModule(name: string): Promise<Record<string, unknown>> {
+  return import(/* @vite-ignore */ `./${name}.ts`) as Promise<Record<string, unknown>>;
+}
+
 /** 动态装配真实 W2 实现；不做模型文档解析 */
 export async function loadSolverRuntimeDeps(): Promise<SolverRuntimeDeps> {
-  // 计算型说明符（静态部分含 .ts 扩展）：既让纯 Node 子进程解析到源码，
-  // 也让 Vite/Vitest 的动态导入变量插件可静态分析；无需改动冻结的根 tsconfig
-  const load = (name: string): Promise<Record<string, unknown>> =>
-    import(/* @vite-ignore */ `./${name}.ts`) as Promise<Record<string, unknown>>;
-  const [interp, euler, frame] = await Promise.all([
-    load('interp'),
-    load('euler'),
-    load('frame'),
+  const [interp, euler, frame, zero] = await Promise.all([
+    loadRuntimeModule('interp'),
+    loadRuntimeModule('euler'),
+    loadRuntimeModule('frame'),
+    loadRuntimeModule('zeroCrossing'),
   ]);
   return {
     createInterpreter: interp.createInterpreter as unknown as (plan: ComputePlan) => InterpreterLike,
@@ -217,6 +232,12 @@ export async function loadSolverRuntimeDeps(): Promise<SolverRuntimeDeps> {
     createFrameBuffer: frame.createFrameBuffer as unknown as (
       options: Record<string, unknown>,
     ) => FrameBufferLike,
+    createZeroCrossingDetector: (options?: ZeroCrossingOptions): ZeroCrossingDetectorLike => {
+      const Detector = zero.ZeroCrossingDetector as unknown as new (
+        options?: ZeroCrossingOptions,
+      ) => ZeroCrossingDetectorLike;
+      return new Detector(options);
+    },
   };
 }
 
@@ -258,6 +279,8 @@ export interface SessionInfo {
   applied: readonly AppliedCommand[];
   /** 私有历史缓冲中的探针样本数 */
   historySamples: number;
+  /** 各探针已检测到的过零事件数（流式检测，不写入 Frame） */
+  zeroCrossings: Readonly<Record<string, number>>;
 }
 
 interface Session {
@@ -277,6 +300,10 @@ interface Session {
   probeHistory: Map<string, number[]>;
   /** 运行时探针采样时间列（纯连续自适应步进时 t 非等间隔） */
   probeTimes: number[];
+  /** 运行时私有零检测器：探针 id → 流式检测器（不写入 Frame / ComputePlan） */
+  zeroCrossings: Map<string, ZeroCrossingDetectorLike>;
+  /** 由 deps 注入或动态装配的零检测器工厂 */
+  createZeroDetector?: (options?: ZeroCrossingOptions) => ZeroCrossingDetectorLike;
   /** 运行时私有历史缓冲：帧滚动窗口由 FrameBuffer 持有 */
   inputs: Record<string, number>;
   /** 离散步长；纯连续无离散系统时缺省 */
@@ -295,6 +322,8 @@ export interface SolverRuntimeOptions {
   mode?: 'minmax' | 'sample';
   /** 求解器私有历史缓冲容量 */
   historyCapacity?: number;
+  /** 探针流式零检测选项（死区 / 回差 / 去抖）；缺省仅检测精确符号变化 */
+  zeroCrossing?: ZeroCrossingOptions;
 }
 
 function cloneState(state: SolverStateLike): SolverStateLike {
@@ -388,6 +417,7 @@ export class SolverRuntimeCore implements SolverRuntime {
   private readonly injected?: SolverRuntimeDeps;
   private readonly options: SolverRuntimeOptions;
   private deps?: SolverRuntimeDeps;
+  private zeroCrossingFactory?: (options?: ZeroCrossingOptions) => ZeroCrossingDetectorLike;
   private nextHandle = 0;
 
   constructor(options: SolverRuntimeOptions = {}) {
@@ -399,6 +429,56 @@ export class SolverRuntimeCore implements SolverRuntime {
     if (this.injected) return this.injected;
     if (!this.deps) this.deps = await loadSolverRuntimeDeps();
     return this.deps;
+  }
+
+  /** 零检测器工厂：优先 deps 注入，否则动态加载 ./zeroCrossing.ts（与其它 W2 实现同口径） */
+  private async zeroCrossingFactoryOf(): Promise<(options?: ZeroCrossingOptions) => ZeroCrossingDetectorLike> {
+    if (this.zeroCrossingFactory) return this.zeroCrossingFactory;
+    const mod = await loadRuntimeModule('zeroCrossing') as unknown as {
+      ZeroCrossingDetector: new (options?: ZeroCrossingOptions) => ZeroCrossingDetectorLike;
+    };
+    this.zeroCrossingFactory = (options) => new mod.ZeroCrossingDetector(options);
+    return this.zeroCrossingFactory;
+  }
+
+  /** h 变更后按新时间网格重建各探针的流式零检测状态（与 read_probe 的时间列一致） */
+  private rebuildZeroCrossings(session: Session): void {
+    session.zeroCrossings.clear();
+    const h = session.h;
+    if (h === undefined || !session.createZeroDetector) return;
+    for (const [id, log] of session.probeHistory) {
+      const detector = session.createZeroDetector(this.options.zeroCrossing);
+      for (let i = 0; i < log.length; i += 1) {
+        try {
+          detector.push((i + 1) * h, log[i] as number);
+        } catch {
+          // 历史中已有非有限样本：重建时按忽略处理，不阻断 set_param 生效
+        }
+      }
+      session.zeroCrossings.set(id, detector);
+    }
+  }
+
+  /** 记录一条探针样本，并同步喂给该探针的流式零检测器 */
+  private recordProbeSample(session: Session, id: string, value: number, t: number): void {
+    const log = session.probeHistory.get(id) ?? [];
+    log.push(value);
+    session.probeHistory.set(id, log);
+    let detector = session.zeroCrossings.get(id);
+    if (!detector && session.createZeroDetector) {
+      detector = session.createZeroDetector(this.options.zeroCrossing);
+      session.zeroCrossings.set(id, detector);
+    }
+    if (detector) {
+      try {
+        detector.push(t, value);
+      } catch (error) {
+        throw new SolverFailure(
+          RPC_SOLVER_ERROR,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
   }
 
   private makeSolver(plan: ExecutablePlan, deps: SolverRuntimeDeps): SolverLike {
@@ -500,6 +580,8 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.h = rates.h;
     session.k_min = rates.k_min;
     session.rateGroups = rates.rateGroups;
+    // 时间网格随 h 重算：按新 h 重建流式零检测状态，与 read_probe 的时间列保持一致
+    this.rebuildZeroCrossings(session);
   }
 
   async create(plan: ExecutablePlan, config: SolverConfig): Promise<SolverHandle> {
@@ -555,6 +637,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     }
     const solver = this.makeSolver(normalized, deps);
     const buffer = this.makeBuffer(normalized, deps);
+    const createZeroDetector = deps.createZeroCrossingDetector ?? await this.zeroCrossingFactoryOf();
     const handle = `solver-${++this.nextHandle}`;
     const inputs: Record<string, number> = {};
     for (const [name, def] of Object.entries(normalized.inputSources ?? {})) {
@@ -575,6 +658,8 @@ export class SolverRuntimeCore implements SolverRuntime {
       stepCalls: 0,
       probeHistory: new Map<string, number[]>(),
       probeTimes: [],
+      zeroCrossings: new Map<string, ZeroCrossingDetectorLike>(),
+      createZeroDetector,
       inputs,
       ...(h !== undefined ? { h } : {}),
       k_min,
@@ -590,6 +675,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.buffer.reset();
     session.probeHistory.clear();
     session.probeTimes = [];
+    for (const detector of session.zeroCrossings.values()) detector.reset();
     session.pending.length = 0;
     session.status = 'idle';
     session.stepCalls = 0;
@@ -634,9 +720,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       const t = (result.n + 1) * h;
       session.buffer.push(t, result.probes);
       for (const [id, value] of Object.entries(result.probes)) {
-        const log = session.probeHistory.get(id) ?? [];
-        log.push(value);
-        session.probeHistory.set(id, log);
+        this.recordProbeSample(session, id, value, t);
       }
     }
     session.frameCount += 1;
@@ -669,9 +753,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       session.buffer.push(endT, result.probes);
       session.probeTimes.push(endT);
       for (const [id, value] of Object.entries(result.probes)) {
-        const log = session.probeHistory.get(id) ?? [];
-        log.push(value);
-        session.probeHistory.set(id, log);
+        this.recordProbeSample(session, id, value, endT);
       }
       if (!hasExplicitSteps && untilT !== undefined && endT >= untilT - TOL) break;
     }
@@ -738,6 +820,16 @@ export class SolverRuntimeCore implements SolverRuntime {
     return { id, values, t, min: [...values], max: [...values] };
   }
 
+  /**
+   * 会话侧零点事件查询：返回某探针在已推进步中检测到的全部过零事件。
+   * 检测在探针采样入历史时流式完成，不修改 Frame / 探针值 / 求解状态。
+   */
+  readZeroCrossings(handle: SolverHandle, id: string): ZeroCrossingEvent[] {
+    const session = this.sessionOf(handle);
+    const detector = session.zeroCrossings.get(id);
+    return detector ? [...detector.events] : [];
+  }
+
   pause(handle: SolverHandle): void {
     this.queue(this.sessionOf(handle), 'pause');
   }
@@ -753,6 +845,8 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.buffer.clearHistory();
     session.probeHistory.clear();
     session.probeTimes = [];
+    for (const detector of session.zeroCrossings.values()) detector.reset();
+    session.zeroCrossings.clear();
     session.pending.length = 0;
     session.status = 'closed';
     this.sessions.delete(handle);
@@ -763,6 +857,8 @@ export class SolverRuntimeCore implements SolverRuntime {
     const s = this.sessionOf(handle);
     let historySamples = 0;
     for (const log of s.probeHistory.values()) historySamples += log.length;
+    const zeroCrossings: Record<string, number> = {};
+    for (const [id, detector] of s.zeroCrossings) zeroCrossings[id] = detector.events.length;
     return {
       handle: s.handle,
       status: s.status,
@@ -778,6 +874,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       pending: s.pending.map((c) => ({ ...c })),
       applied: s.applied.map((c) => ({ ...c })),
       historySamples,
+      zeroCrossings,
     };
   }
 
