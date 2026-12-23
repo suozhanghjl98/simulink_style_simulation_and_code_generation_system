@@ -15,8 +15,7 @@ echo ============================================================
 where node >nul 2>nul
 if errorlevel 1 (
   echo [ERROR] Node.js not found. Please install Node.js 22 and try again.
-  pause
-  exit /b 1
+  goto :fail
 )
 
 where pnpm >nul 2>nul
@@ -26,8 +25,7 @@ if errorlevel 1 (
   where pnpm >nul 2>nul
   if errorlevel 1 (
     echo [ERROR] pnpm not found and corepack enable failed.
-    pause
-    exit /b 1
+    goto :fail
   )
 )
 
@@ -48,12 +46,14 @@ echo Server will be available at http://%DEMO_HOST%:%DEMO_PORT%/
 echo Press Ctrl+C to stop the server.
 echo.
 
-rem Open the browser in a separate window after a short delay
-start "" cmd /c "ping -n 4 127.0.0.1 >nul & start http://%DEMO_HOST%:%DEMO_PORT%/"
+rem Open the default browser after a short delay in a hidden helper (no extra cmd window).
+start "" powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 4; Start-Process 'http://%DEMO_HOST%:%DEMO_PORT%/'"
 
 call pnpm run demo
-if errorlevel 1 goto :fail
-exit /b 0
+set "ODE_EXIT=%ERRORLEVEL%"
+echo.
+echo Server stopped. You can close this window.
+exit /b %ODE_EXIT%
 
 :fail
 echo.
