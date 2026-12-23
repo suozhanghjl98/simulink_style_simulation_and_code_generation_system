@@ -109,6 +109,9 @@
       .react-flow__attribution { display: none; }
       .react-flow__edge-path { stroke: #6b83ad; stroke-width: 1.6; }
       .react-flow__edge.selected .react-flow__edge-path { stroke: var(--accent); stroke-width: 2.4; }
+      /* 同一信号分支点的实心小圆点（不同信号汇合不画） */
+      .ode-edge-junction { fill: #6b83ad; stroke: none; pointer-events: none; }
+      .react-flow__edge.selected .ode-edge-junction { fill: var(--accent); }
       /* 端口：明显的黑色小三角（尖端向右：入口指内部、出口指外部），无圆角无白底蓝框 */
       .react-flow__handle {
         width: 12px; height: 12px; border: 0; border-radius: 0; background: #111;

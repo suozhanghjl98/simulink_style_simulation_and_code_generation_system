@@ -53,7 +53,7 @@ import {
   quantizeToGrid,
 } from './geometry';
 import type { Point } from './geometry';
-import { isRoutingFeasible } from './routing';
+import { isRoutingFeasible, sameSignalJunctionPoints } from './routing';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
 export interface FlowNodeData extends Record<string, unknown> {
@@ -83,6 +83,8 @@ export interface FlowEdgeData extends Record<string, unknown> {
   /** 首尾精确端口锚点（节点几何 + portAnchors 派生，与自动路由同源），避免库的 handle 外沿测量偏移 */
   sourcePoint?: [number, number];
   targetPoint?: [number, number];
+  /** 本边承载绘制的同信号分支圆点位置（绝对画布坐标） */
+  junctionPoints?: Array<[number, number]>;
 }
 
 export type FlowNode = Node<FlowNodeData, 'ode-block'>;
@@ -182,6 +184,8 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
 }
 
 const NODE_TYPES: NodeTypes = { 'ode-block': OdeBlockNode };
+/** 同信号分支圆点半径（px，flow 坐标） */
+const JUNCTION_RADIUS = 4;
 
 /**
  * 自定义边：中间折点由 selector 的网格化正交路由派生（绝对画布坐标），
@@ -206,7 +210,25 @@ function OdeEdge(props: EdgeProps<FlowEdge>): ReactElement {
     push(next);
   }
   const path = points.map(([x, y], index) => `${index === 0 ? 'M' : 'L'} ${x} ${y}`).join(' ');
-  return createElement(BaseEdge, { id, path });
+  const junctionPoints = (data?.junctionPoints ?? []) as Array<[number, number]>;
+  const children: ReactElement[] = [createElement(BaseEdge, { key: 'base', id, path })];
+  for (let index = 0; index < junctionPoints.length; index += 1) {
+    const [x, y] = junctionPoints[index];
+    children.push(
+      createElement('circle', {
+        key: `junction:${index}`,
+        className: 'ode-edge-junction',
+        cx: x,
+        cy: y,
+        r: JUNCTION_RADIUS,
+        'data-edge-id': id,
+        'data-junction-x': x,
+        'data-junction-y': y,
+        'aria-hidden': 'true',
+      }),
+    );
+  }
+  return createElement('g', { className: 'ode-edge-root' }, ...children);
 }
 
 const EDGE_TYPES: EdgeTypes = { 'ode-edge': OdeEdge };
@@ -304,6 +326,8 @@ function edgeAnchorPoint(node: CanvasNode, handle: string | undefined, isOut: bo
 export function toFlowEdges(canvas: CanvasModel, selection: CanvasSelection): FlowEdge[] {
   const selected = new Set(selection.edgeIds);
   const nodesById = new Map(canvas.nodes.map((node) => [node.id, node]));
+  // 同信号分支点圆点：只在同一信号组真正分叉（T 形）处标记，按边分配避免重复
+  const junctions = sameSignalJunctionPoints(canvas.nodes, canvas.edges);
   return canvas.edges.map((edge): FlowEdge => {
     const sourceNode = nodesById.get(edge.source);
     const targetNode = nodesById.get(edge.target);
@@ -317,6 +341,9 @@ export function toFlowEdges(canvas: CanvasModel, selection: CanvasSelection): Fl
       selected: selected.has(edge.id),
       data: {
         points: edge.points ?? [],
+        ...(junctions.get(edge.id)?.length
+          ? { junctionPoints: junctions.get(edge.id)! }
+          : {}),
         ...(sourceNode
           ? { sourcePoint: edgeAnchorPoint(sourceNode, edge.sourceHandle, true) }
           : {}),

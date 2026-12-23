@@ -520,6 +520,102 @@ function stubColumns(ctx: GridContext, baseIx: number, outward: number): number[
 }
 
 /**
+ * 同一信号组内已路由边的「直穿」网格顶点：在某个顶点上，已有边沿某轴
+ * 直穿而过（左+右=水平直穿，上+下=垂直直穿）。新边若在该顶点沿另一轴
+ * 直穿，就会与同信号分支形成 X 形自我交叉；共线重叠（共用主干）或 T 形
+ * 分叉不受影响。
+ */
+interface GroupStraight {
+  h: Set<number>;
+  v: Set<number>;
+}
+
+function straightVertexPenalty(
+  straight: GroupStraight | undefined,
+  index: number,
+  axis: Dir,
+  penalty: number,
+): number {
+  if (!straight || penalty <= 0) return 0;
+  if (axis === 1) return straight.v.has(index) ? penalty : 0;
+  if (axis === 2) return straight.h.has(index) ? penalty : 0;
+  return 0;
+}
+
+/** 桩线内部格点穿过同组已有直穿段（垂直方向）时的代价 */
+function stubCrossPenalty(
+  ctx: GridContext,
+  stub: Stub,
+  straight: GroupStraight | undefined,
+  penalty: number,
+): number {
+  if (!straight || penalty <= 0) return 0;
+  const { grid } = ctx;
+  let total = 0;
+  const checkH = (y: number, x0: number, x1: number): void => {
+    if (Math.abs(y / grid - Math.round(y / grid)) > EPS) return;
+    const iy = Math.round(y / grid);
+    const lo = Math.ceil(Math.min(x0, x1) / grid + EPS);
+    const hi = Math.floor(Math.max(x0, x1) / grid - EPS);
+    for (let ix = lo; ix <= hi; ix += 1) {
+      if (ix < ctx.loX || ix > ctx.hiX || iy < ctx.loY || iy > ctx.hiY) continue;
+      const idx = indexOf(ix, iy, ctx);
+      if (straight.v.has(idx)) total += penalty;
+    }
+  };
+  const checkV = (x: number, y0: number, y1: number): void => {
+    if (Math.abs(x / grid - Math.round(x / grid)) > EPS) return;
+    const ix = Math.round(x / grid);
+    const lo = Math.ceil(Math.min(y0, y1) / grid + EPS);
+    const hi = Math.floor(Math.max(y0, y1) / grid - EPS);
+    for (let iy = lo; iy <= hi; iy += 1) {
+      if (ix < ctx.loX || ix > ctx.hiX || iy < ctx.loY || iy > ctx.hiY) continue;
+      const idx = indexOf(ix, iy, ctx);
+      if (straight.h.has(idx)) total += penalty;
+    }
+  };
+  for (let i = 1; i < stub.points.length; i += 1) {
+    const a = stub.points[i - 1];
+    const b = stub.points[i];
+    if (Math.abs(a[1] - b[1]) <= EPS) checkH(a[1], a[0], b[0]);
+    else if (Math.abs(a[0] - b[0]) <= EPS) checkV(a[0], a[1], b[1]);
+  }
+  return total;
+}
+
+/** 登记一条已路由折线中所有「直穿」网格顶点，供同组后续边避让 */
+function recordStraightVertices(
+  straight: GroupStraight,
+  points: readonly Pt[],
+  ctx: GridContext,
+): void {
+  const { grid } = ctx;
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1];
+    const b = points[i];
+    if (Math.abs(a[1] - b[1]) <= EPS) {
+      if (Math.abs(a[1] / grid - Math.round(a[1] / grid)) > EPS) continue;
+      const iy = Math.round(a[1] / grid);
+      const lo = Math.ceil(Math.min(a[0], b[0]) / grid + EPS);
+      const hi = Math.floor(Math.max(a[0], b[0]) / grid - EPS);
+      for (let ix = lo; ix <= hi; ix += 1) {
+        if (ix < ctx.loX || ix > ctx.hiX || iy < ctx.loY || iy > ctx.hiY) continue;
+        straight.h.add(indexOf(ix, iy, ctx));
+      }
+    } else if (Math.abs(a[0] - b[0]) <= EPS) {
+      if (Math.abs(a[0] / grid - Math.round(a[0] / grid)) > EPS) continue;
+      const ix = Math.round(a[0] / grid);
+      const lo = Math.ceil(Math.min(a[1], b[1]) / grid + EPS);
+      const hi = Math.floor(Math.max(a[1], b[1]) / grid - EPS);
+      for (let iy = lo; iy <= hi; iy += 1) {
+        if (ix < ctx.loX || ix > ctx.hiX || iy < ctx.loY || iy > ctx.hiY) continue;
+        straight.v.add(indexOf(ix, iy, ctx));
+      }
+    }
+  }
+}
+
+/**
  * 在 (格点 × 来向) 状态图上跑 A*：
  *  - 桩线作为多源起点 / 虚拟终点的接入成本；
  *  - 单位网格段成本 = 1 + 占用惩罚 + 转弯惩罚 + 净距软惩罚；
@@ -532,6 +628,7 @@ function searchPath(
   obstacles: EdgeObstacles,
   strict: boolean,
   group: number,
+  straight?: GroupStraight,
 ): SearchResult | null {
   const { grid, W, H, loX, hiX, loY, hiY } = ctx;
   const startIx = clampIx(Math.round(start[0] / grid), ctx);
@@ -553,6 +650,8 @@ function searchPath(
   const { blockedH, blockedV } = strict
     ? blockedSegments(ctx, obstacles.gridRects)
     : { blockedH: new Uint8Array(0), blockedV: new Uint8Array(0) };
+  // 同信号分支 X 形自我交叉：远大于绕行成本，优先选可避免交叉的路径
+  const crossingPenalty = ctx.overlapPenalty;
 
   const startCandidates = new Map<number, { stub: Stub; penalty: number }>();
   for (const columnIx of stubColumns(ctx, startIx, START_OUTWARD)) {
@@ -563,7 +662,10 @@ function searchPath(
       if (!startCandidates.has(index)) {
         startCandidates.set(index, {
           stub,
-          penalty: stubOverlapPenalty(ctx, stub, group, start) + stubEdgePenalty(ctx, stub),
+          penalty:
+            stubOverlapPenalty(ctx, stub, group, start) +
+            stubEdgePenalty(ctx, stub) +
+            stubCrossPenalty(ctx, stub, straight, crossingPenalty),
         });
       }
     }
@@ -577,7 +679,10 @@ function searchPath(
       if (!endCandidates.has(index)) {
         endCandidates.set(index, {
           stub,
-          penalty: stubOverlapPenalty(ctx, stub, group, end) + stubEdgePenalty(ctx, stub),
+          penalty:
+            stubOverlapPenalty(ctx, stub, group, end) +
+            stubEdgePenalty(ctx, stub) +
+            stubCrossPenalty(ctx, stub, straight, crossingPenalty),
         });
       }
     }
@@ -640,7 +745,13 @@ function searchPath(
 
     const terminal = endCandidates.get(index);
     if (terminal) {
-      const ng = g + terminal.stub.cost + terminal.penalty + bend(dir, terminal.stub.dir);
+      // 网格段直行进入同方向出口桩线：在终点格点直穿同组垂直走向的已有边
+      const exitCross =
+        dir !== 0 && dir === terminal.stub.dir
+          ? straightVertexPenalty(straight, index, dir, crossingPenalty)
+          : 0;
+      const ng =
+        g + terminal.stub.cost + terminal.penalty + bend(dir, terminal.stub.dir) + exitCross;
       if (ng < dist[goal] - 1e-12) {
         dist[goal] = ng;
         prev[goal] = state;
@@ -681,7 +792,12 @@ function searchPath(
         obstacles.softRects.some((rect) => segmentIntersectsRect(
           [ix * grid, iy * grid], [nIx * grid, nIy * grid], rect,
         )) ? ctx.nearOwnPenalty : 0;
-      const ng = g + 1 + overlap + bend(dir, stepDir) + near;
+      // 沿同轴直行穿过当前格点：若该格点是同组已有边的垂直直穿点，则形成 X 交叉
+      const cross =
+        dir !== 0 && dir === stepDir
+          ? straightVertexPenalty(straight, index, dir, crossingPenalty)
+          : 0;
+      const ng = g + 1 + overlap + bend(dir, stepDir) + near + cross;
       const nIndex = indexOf(nIx, nIy, ctx);
       const nState = nIndex * 3 + stepDir;
       if (ng < dist[nState] - 1e-12) {
@@ -875,6 +991,125 @@ function signalGroups(
   return groups;
 }
 
+/** 同一信号组中，各分支离开共用主干的分支点（同组连线 T 形分叉处） */
+function pathContainsPoint(points: readonly Pt[], point: Pt): boolean {
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1];
+    const b = points[i];
+    if (Math.abs(a[1] - b[1]) <= EPS) {
+      if (Math.abs(point[1] - a[1]) > EPS) continue;
+      const lo = Math.min(a[0], b[0]);
+      const hi = Math.max(a[0], b[0]);
+      if (point[0] >= lo - EPS && point[0] <= hi + EPS) return true;
+    } else if (Math.abs(a[0] - b[0]) <= EPS) {
+      if (Math.abs(point[0] - a[0]) > EPS) continue;
+      const lo = Math.min(a[1], b[1]);
+      const hi = Math.max(a[1], b[1]);
+      if (point[1] >= lo - EPS && point[1] <= hi + EPS) return true;
+    }
+  }
+  return false;
+}
+
+/** 同组所有路径在指定点处向外延伸的单位方向集合（L/R/U/D），用于判定分支点 */
+function incidentDirections(paths: readonly (readonly Pt[])[], point: Pt): Set<string> {
+  const dirs = new Set<string>();
+  for (const points of paths) {
+    for (let i = 1; i < points.length; i += 1) {
+      const a = points[i - 1];
+      const b = points[i];
+      if (Math.abs(a[1] - b[1]) <= EPS) {
+        if (Math.abs(point[1] - a[1]) > EPS) continue;
+        const lo = Math.min(a[0], b[0]);
+        const hi = Math.max(a[0], b[0]);
+        if (point[0] < lo - EPS || point[0] > hi + EPS) continue;
+        if (point[0] > lo + EPS) dirs.add('L');
+        if (point[0] < hi - EPS) dirs.add('R');
+      } else if (Math.abs(a[0] - b[0]) <= EPS) {
+        if (Math.abs(point[0] - a[0]) > EPS) continue;
+        const lo = Math.min(a[1], b[1]);
+        const hi = Math.max(a[1], b[1]);
+        if (point[1] < lo - EPS || point[1] > hi + EPS) continue;
+        if (point[1] > lo + EPS) dirs.add('U');
+        if (point[1] < hi - EPS) dirs.add('D');
+      }
+    }
+  }
+  return dirs;
+}
+
+/**
+ * 同一信号（同源输出端口或相同 signal 名）分支点的圆点位置，按承载渲染的边 id 分组。
+ * 仅当至少两条同组边都经过某点、且该点在并集路径上的入射方向数 >= 3（T 形分叉，
+ * 共用主干 + 至少一条分支离开）时才算分支点；共线重叠的直线段内部、不同信号之间的
+ * 汇合点、单纯端点都不产生圆点。每个分支点只归属同组中 id 最小的经过边，避免重复绘制。
+ * 入参 edges 为画布边：`points` 为不含首尾锚点的中间折点（同 buildCanvasModel 的输出）。
+ */
+export function sameSignalJunctionPoints(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+): Map<string, Array<[number, number]>> {
+  const byId = new Map<string, CanvasNode>();
+  for (const node of nodes) byId.set(node.id, node);
+  const ordered = [...edges].sort((a, b) => compareId(a.id, b.id));
+  const groups = signalGroups(ordered, byId);
+  const fullPaths = new Map<string, Pt[]>();
+  for (const edge of ordered) {
+    const source = byId.get(edge.source);
+    const target = byId.get(edge.target);
+    const start = resolveAnchor(source, edge.sourceHandle, true);
+    const end = resolveAnchor(target, edge.targetHandle, false);
+    const path: Pt[] = [start];
+    for (const point of edge.points ?? []) {
+      const last = path[path.length - 1];
+      if (Math.abs(last[0] - point[0]) > EPS || Math.abs(last[1] - point[1]) > EPS) {
+        path.push(point);
+      }
+    }
+    const last = path[path.length - 1];
+    if (Math.abs(last[0] - end[0]) > EPS || Math.abs(last[1] - end[1]) > EPS) path.push(end);
+    fullPaths.set(edge.id, path);
+  }
+
+  const groupMembers = new Map<number, CanvasEdge[]>();
+  for (const edge of ordered) {
+    const group = groups.get(edge.id) ?? 0;
+    const list = groupMembers.get(group);
+    if (list) list.push(edge);
+    else groupMembers.set(group, [edge]);
+  }
+
+  const result = new Map<string, Array<[number, number]>>();
+  for (const members of groupMembers.values()) {
+    if (members.length < 2) continue;
+    const paths = members.map((edge) => fullPaths.get(edge.id)!);
+    const candidates: Array<[number, number]> = [];
+    const seen = new Set<string>();
+    for (const points of paths) {
+      for (const point of points) {
+        const key = `${point[0]},${point[1]}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push([point[0], point[1]]);
+      }
+    }
+    for (const point of candidates) {
+      const containing = members.filter((edge) => pathContainsPoint(fullPaths.get(edge.id)!, point));
+      if (containing.length < 2) continue;
+      const dirs = incidentDirections(paths, point);
+      if (dirs.size < 3) continue;
+      const owner = containing[0].id;
+      const list = result.get(owner);
+      if (list) list.push(point);
+      else result.set(owner, [point]);
+    }
+  }
+  for (const list of result.values()) {
+    list.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  }
+  return result;
+}
+
 export interface RoutingResult {
   /** 与输入边一一对应的路由结果（边按 id 排序） */
   edges: RoutedEdge[];
@@ -903,6 +1138,15 @@ export function evaluateOrthogonalRouting(
   const ctx = makeContext(nodes, edges.length, grid, clearance, margin);
   const ordered = [...edges].sort((a, b) => compareId(a.id, b.id));
   const groups = signalGroups(ordered, byId);
+  const straightByGroup = new Map<number, GroupStraight>();
+  const groupStraight = (group: number): GroupStraight => {
+    let straight = straightByGroup.get(group);
+    if (!straight) {
+      straight = { h: new Set<number>(), v: new Set<number>() };
+      straightByGroup.set(group, straight);
+    }
+    return straight;
+  };
   let feasible = true;
 
   const routed = ordered.map((edge) => {
@@ -913,8 +1157,9 @@ export function evaluateOrthogonalRouting(
     const end = resolveAnchor(target, edge.targetHandle, false);
     const obstacles = edgeObstacles(ctx, edge.source, edge.target);
 
-    const strict = searchPath(ctx, start, end, obstacles, true, group);
-    const found = strict ?? searchPath(ctx, start, end, obstacles, false, group);
+    const straight = straightByGroup.get(group);
+    const strict = searchPath(ctx, start, end, obstacles, true, group, straight);
+    const found = strict ?? searchPath(ctx, start, end, obstacles, false, group, straight);
     if (!strict) feasible = false;
     let points: Array<[number, number]>;
     let usedFound = false;
@@ -934,6 +1179,8 @@ export function evaluateOrthogonalRouting(
       points = degradedPath(start, end, grid, margin);
     }
     if (usedFound) registerOccupancy(ctx, found!, group);
+    // 登记本边所有直穿顶点，供同信号后续分支避免 X 形自我交叉
+    recordStraightVertices(groupStraight(group), points, ctx);
     return { id: edge.id, points };
   });
   return { edges: routed, feasible };

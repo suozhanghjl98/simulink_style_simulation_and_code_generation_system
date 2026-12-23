@@ -222,6 +222,15 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
     expect(probeLine.signal).toBe('theta');
     expect(canvas.edges.find((edge) => edge.id === probeLine.id)?.signal).toBe('theta');
     expect(canvas.edges.find((edge) => edge.id === 'L1')?.signal).toBeUndefined();
+    // 同信号分支点圆点：默认布局三处 T 形分叉（sin_theta、i_omega 输出、theta 反馈）
+    const edgeById = new Map(edges.map((edge) => [edge.id, edge]));
+    expect(edgeById.get('L0')!.data!.junctionPoints).toEqual([[220, 240]]);
+    expect(edgeById.get('L2')!.data!.junctionPoints).toEqual([[660, 240]]);
+    expect(edgeById.get('L3')!.data!.junctionPoints).toEqual([[680, 160]]);
+    expect(edgeById.get('L1')!.data!.junctionPoints).toBeUndefined();
+    expect(edgeById.get('L4')!.data!.junctionPoints).toBeUndefined();
+    expect(edgeById.get('L5')!.data!.junctionPoints).toBeUndefined();
+    expect(edgeById.get('L6')!.data!.junctionPoints).toBeUndefined();
     // 自定义边首尾使用与路由同源的精确端口锚点：所有端点/折点落在 20px 网格上
     const probeEdge = edges.find((edge) => edge.id === probeLine.id)!;
     const sourceNode = canvas.nodes.find((node) => node.id === probeLine.from.block)!;
@@ -305,6 +314,10 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toContain('background: rgba(217, 48, 37, .36)');
     expect(css).toContain('pointer-events: none');
     expect(source).toContain("'data-drag-invalid': 'true'");
+    // 同信号分支圆点样式与渲染元素
+    expect(css).toContain('.ode-edge-junction');
+    expect(source).toContain("className: 'ode-edge-junction'");
+    expect(source).toContain('JUNCTION_RADIUS');
   });
 
   it('组件：端口类名/data-port-name/文字全由 flow.ports 派生，锚点 inline top/left 不变', () => {

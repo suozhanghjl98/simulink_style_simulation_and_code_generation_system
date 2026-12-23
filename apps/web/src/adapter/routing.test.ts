@@ -6,6 +6,7 @@ import {
   isRoutingFeasible,
   pathIntersectsRect,
   routeOrthogonalEdges,
+  sameSignalJunctionPoints,
   segmentsOverlap,
 } from './routing';
 import type { RoutedEdge } from './routing';
@@ -253,6 +254,81 @@ describe('routeOrthogonalEdges', () => {
     assertOrthogonal(result[0].points);
     assertGridInterior(result[0].points);
     assertLeadExtensions(result[0].points);
+  });
+
+  it('同一信号扇出分支不得 X 形自我交叉：sin_th 输出分为 gain_k 与 obs_sin 两支时共用主干后再分叉', () => {
+    // 复现上传布局：sin_th (40,160) 输出同时接 gain_k (260,200) 与 obs_sin (280,320)。
+    // 旧路由 L0 在 (220,240) 进入 gain_k，L6 沿 x=240 下行，两分支在 (240,240) 十字交叉。
+    const sin = node('sin_th', 40, 160);
+    const gain = node('gain_k', 260, 200);
+    const obs = node('obs_sin', 280, 320);
+    const result = routeOrthogonalEdges(
+      [sin, gain, obs],
+      [edge('L0', 'sin_th', 'gain_k'), edge('L6', 'sin_th', 'obs_sin')],
+    );
+    for (const routed of result) {
+      assertOrthogonal(routed.points);
+      assertGridInterior(routed.points);
+      assertLeadExtensions(routed.points);
+    }
+    const crossings: string[] = [];
+    for (const [a, b] of segments(result[0].points)) {
+      for (const [c, d] of segments(result[1].points)) {
+        const aH = Math.abs(a[1] - b[1]) < 1e-9;
+        const cH = Math.abs(c[1] - d[1]) < 1e-9;
+        if (aH === cH) continue;
+        const h = aH ? [a, b] as const : [c, d] as const;
+        const v = aH ? [c, d] as const : [a, b] as const;
+        const x = v[0][0];
+        const y = h[0][1];
+        const hLo = Math.min(h[0][0], h[1][0]);
+        const hHi = Math.max(h[0][0], h[1][0]);
+        const vLo = Math.min(v[0][1], v[1][1]);
+        const vHi = Math.max(v[0][1], v[1][1]);
+        if (x > hLo + 1e-9 && x < hHi - 1e-9 && y > vLo + 1e-9 && y < vHi - 1e-9) {
+          crossings.push(`(${x},${y})`);
+        }
+      }
+    }
+    expect(crossings).toEqual([]);
+    // 同信号分支仍应共用主干（L6 沿 L0 的输出引线/竖段重叠后继续下行），不是完全不沾边
+    expect(
+      segments(result[0].points).some(([a, b]) =>
+        segments(result[1].points).some(([c, d]) => segmentsOverlap(a, b, c, d))),
+    ).toBe(true);
+    expect(isRoutingFeasible([sin, gain, obs], [
+      edge('L0', 'sin_th', 'gain_k'),
+      edge('L6', 'sin_th', 'obs_sin'),
+    ])).toBe(true);
+  });
+
+  it('同信号分支点：仅同源分叉处给出圆点，不同信号汇入同一端口不产生圆点', () => {
+    const sin = node('sin_th', 40, 200);
+    const gain = node('gain_k', 260, 200);
+    const obs = node('obs_sin', 40, 320);
+    const edges = [edge('L0', 'sin_th', 'gain_k'), edge('L6', 'sin_th', 'obs_sin')];
+    const routes = routeOrthogonalEdges([sin, gain, obs], edges);
+    const withPoints = edges.map((item, index) => ({
+      ...item,
+      points: routes[index].points.slice(1, -1),
+    }));
+    const junctions = sameSignalJunctionPoints([sin, gain, obs], withPoints);
+    // L0/L6 同源 sin_th.y：共用输出主干后在 (220,240) 分叉，归属 id 较小的 L0
+    expect(junctions.get('L0')).toEqual([[220, 240]]);
+    expect(junctions.get('L6')).toBeUndefined();
+
+    // 不同信号（不同源端口）即使汇入同一目标端口，也不画分支圆点
+    const a1 = node('a1', 40, 80);
+    const a2 = node('a2', 40, 280);
+    const c = node('c', 600, 180);
+    const diffEdges = [edge('e1', 'a1', 'c'), edge('e2', 'a2', 'c')];
+    const diffRoutes = routeOrthogonalEdges([a1, a2, c], diffEdges);
+    const diffWithPoints = diffEdges.map((item, index) => ({
+      ...item,
+      points: diffRoutes[index].points.slice(1, -1),
+    }));
+    const diffJunctions = sameSignalJunctionPoints([a1, a2, c], diffWithPoints);
+    expect([...diffJunctions.entries()]).toEqual([]);
   });
 
   it('同一信号（同源端口）的两条边：不互相排斥，允许共线重叠', () => {
