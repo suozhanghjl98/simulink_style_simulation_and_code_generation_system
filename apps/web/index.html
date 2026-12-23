@@ -153,6 +153,11 @@
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         pointer-events: none;
       }
+      /* 非法拖动/缩放位置预览：半透明红色覆盖移动中的模块（不拦截指针） */
+      .ode-block-drag-invalid {
+        position: absolute; inset: 0; z-index: 4; pointer-events: none;
+        background: rgba(217, 48, 37, .36);
+      }
       .ode-block[data-block-type="Integrator"] { background: #eaf3ff; border-color: #4b83d6; }
       .ode-block[data-block-type="UnitDelay"] { background: #f0ecff; border-color: #8b6fd6; }
       .ode-block[data-block-type="ZOH"] { background: #fff4e6; border-color: #dda24b; }

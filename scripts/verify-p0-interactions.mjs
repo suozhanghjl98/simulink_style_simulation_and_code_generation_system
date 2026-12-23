@@ -407,16 +407,56 @@ await scenario('拖块：非法位置拒绝、合法拖动网格吸附/重路由
   );
   const cx = rect.x + rect.w / 2;
   const cy = rect.y + rect.h / 2;
-  // 向下拖向观测器：y>=240 会与观测器冲突/线路塞不下，必须被拒绝并停在上一个可行格点 y=220
-  await drag(cx, cy, cx, cy + 120 * zoom, 14);
+  // 向下拖向观测器：y=220 仍合法，继续拖到 y>=240 时进入非法预览
+  // （模块跟随指针显示半透明红色覆盖、连线冻结在最后合法位置、不写 store、不弹提示）
+  await mouse('mouseMoved', cx, cy, { buttons: 0 });
+  await mouse('mousePressed', cx, cy);
+  for (let i = 1; i <= 14; i += 1) {
+    await mouse('mouseMoved', cx, cy + (120 * zoom * i) / 14, { buttons: 1 });
+    await WAIT(14);
+  }
+  await WAIT(350);
+  const held = await getState();
+  const heldNode = held.views.find((item) => item.id === 'i_omega');
+  assert(heldNode.x === 480 && heldNode.y === 220, `非法预览期间 store 应保留最后合法位置 (480,220)，实际 (${heldNode.x},${heldNode.y})`);
+  assert(held.undo - before.undo === 1, `受阻拖动只应产生 1 条历史，实际 +${held.undo - before.undo}`);
+  const noticeDuringDrag = await evaluate(`document.querySelector('[data-testid="canvas-notice"]')?.textContent || ''`);
+  assert(noticeDuringDrag.length === 0, '非法拖动位置不应弹出提示');
+  const previewInfo = JSON.parse(
+    await evaluate(`JSON.stringify((() => {
+      const block = document.querySelector('.react-flow__node[data-id="i_omega"] .ode-block');
+      const overlay = block?.querySelector('.ode-block-drag-invalid');
+      const cs = overlay ? getComputedStyle(overlay) : null;
+      return {
+        flag: block?.getAttribute('data-drag-invalid') || '',
+        hasOverlay: Boolean(overlay),
+        bg: cs?.backgroundColor || '',
+        pointerEvents: cs?.pointerEvents || '',
+      };
+    })())`),
+  );
+  assert(previewInfo.flag === 'true' && previewInfo.hasOverlay, '非法移动模块应带 data-drag-invalid 与红色覆盖层');
+  assert(previewInfo.bg.includes('rgba(217, 48, 37'), `红色覆盖应为半透明红色，实际 ${previewInfo.bg}`);
+  assert(previewInfo.pointerEvents === 'none', '红色覆盖层不应拦截指针事件');
+  const previewRect = await nodeRect('i_omega');
+  assert(previewRect.y >= rect.y + 100 * zoom, '非法移动模块应继续跟随指针显示在非法位置');
+  const frozenEdges = await edgeGeometry();
+  await mouse('mouseReleased', cx, cy + 120 * zoom, { buttons: 0 });
   await WAIT(500);
   const blocked = await getState();
   const blockedNode = blocked.views.find((item) => item.id === 'i_omega');
-  assert(blockedNode.x === 480 && blockedNode.y === 220, `线路塞不下时应拒绝越界位置并停在 (480,220)，实际 (${blockedNode.x},${blockedNode.y})`);
+  assert(blockedNode.x === 480 && blockedNode.y === 220, `松手应回到最后合法位置 (480,220)，实际 (${blockedNode.x},${blockedNode.y})`);
   assert(blocked.hash === before.hash, '被拒绝的拖动不应改变语义哈希');
   assert(blocked.undo - before.undo === 1, `受阻拖动只应产生 1 条历史，实际 +${blocked.undo - before.undo}`);
-  const notice = await evaluate(`document.querySelector('[data-testid="canvas-notice"]')?.textContent || ''`);
-  assert(notice.length > 0, '拒绝拖动时应显示提示');
+  const afterInvalid = JSON.parse(
+    await evaluate(`JSON.stringify((() => {
+      const block = document.querySelector('.react-flow__node[data-id="i_omega"] .ode-block');
+      return { flag: block?.getAttribute('data-drag-invalid') || '', overlay: Boolean(block?.querySelector('.ode-block-drag-invalid')) };
+    })())`),
+  );
+  assert(afterInvalid.flag === '' && !afterInvalid.overlay, '松手回到合法位置后应清除红色非法覆盖');
+  assert((await evaluate(`document.querySelector('[data-testid="canvas-notice"]')?.textContent || ''`)).length === 0, '松手后也不应出现提示');
+  assert(JSON.stringify(await edgeGeometry()) === JSON.stringify(frozenEdges), '非法预览期间连线应冻结在最后合法位置不变');
   assertEdgesGridOrthogonal(await edgeGeometry(), '受阻拖动后');
   await evaluate(`document.querySelector('[data-testid="undo-button"]').click()`);
   await WAIT(400);

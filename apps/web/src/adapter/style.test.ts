@@ -23,7 +23,7 @@ import {
 import type { Rect } from './geometry';
 import { buildCanvasModel } from './selector';
 import { isValidConnection } from './events';
-import { toFlowEdges, toFlowNodes } from './xyflow';
+import { applyFlowDragPreview, toFlowEdges, toFlowNodes } from './xyflow';
 
 const DEMO_PATH = fileURLToPath(new URL('../../../../examples/demo-model.json', import.meta.url));
 const HTML_PATH = fileURLToPath(new URL('../../index.html', import.meta.url));
@@ -278,6 +278,33 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(source).toMatch(/isVisible:\s*selected === true/);
     expect(source).toMatch(/minWidth:\s*RESIZE_MIN_WIDTH/);
     expect(source).toMatch(/minHeight:\s*RESIZE_MIN_HEIGHT/);
+  });
+
+  it('非法拖动预览：仅本地改节点几何与 dragInvalid 标记，不清空原模型与连线', () => {
+    const canvas = buildCanvasModel(demo.semantic, demo.view, blockRegistry);
+    const selection = { nodeIds: [], edgeIds: [] };
+    const nodes = toFlowNodes(canvas, selection);
+    const edges = toFlowEdges(canvas, selection);
+    const preview = applyFlowDragPreview(nodes, [{ id: 'sin_th', x: 300, y: 260 }]);
+    const target = preview.find((node) => node.id === 'sin_th')!;
+    expect(target.position).toEqual({ x: 300, y: 260 });
+    expect(target.data.dragInvalid).toBe(true);
+    expect(target.data.anchors).toEqual(
+      portAnchors(target.data.ports, target.data.width, target.data.height),
+    );
+    expect(nodes.find((node) => node.id === 'sin_th')!.data.dragInvalid).toBeUndefined();
+    expect(toFlowEdges(canvas, selection)).toEqual(edges);
+    expect(applyFlowDragPreview(nodes, undefined).every((node) => node.data.dragInvalid === undefined)).toBe(true);
+    // 缩放预览同步更新锚点与尺寸
+    const resized = applyFlowDragPreview(nodes, [{ id: 'obs_theta', w: 220, h: 120 }]);
+    const grown = resized.find((node) => node.id === 'obs_theta')!;
+    expect(grown.width).toBe(220);
+    expect(grown.height).toBe(120);
+    expect(grown.data.anchors).toEqual(portAnchors(grown.data.ports, 220, 120));
+    expect(css).toContain('.ode-block-drag-invalid');
+    expect(css).toContain('background: rgba(217, 48, 37, .36)');
+    expect(css).toContain('pointer-events: none');
+    expect(source).toContain("'data-drag-invalid': 'true'");
   });
 
   it('组件：端口类名/data-port-name/文字全由 flow.ports 派生，锚点 inline top/left 不变', () => {

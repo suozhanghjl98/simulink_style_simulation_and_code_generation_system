@@ -73,6 +73,8 @@ export interface FlowNodeData extends Record<string, unknown> {
   focused?: boolean;
   /** 聚焦端口名（与 port.name 匹配）：Handle/label 输出聚焦标记 */
   focusedPort?: string;
+  /** 拖动/缩放到非法位置时的预览标记：节点渲染半透明红色覆盖层，不写入 store */
+  dragInvalid?: boolean;
 }
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -103,6 +105,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
   const ports = flow.ports ?? [];
   const focused = flow.focused === true;
   const focusedPort = focused ? flow.focusedPort : undefined;
+  const dragInvalid = flow.dragInvalid === true;
   // selector 给出的相对锚点为准，缺失时用同一纯函数从端口签名补齐
   const anchors: Record<string, Point> = {
     ...portAnchors(ports, flow.width, flow.height),
@@ -120,6 +123,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       },
       'data-block-type': flow.blockType,
       ...(focused ? { 'data-node-focused': 'true' } : {}),
+      ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
     },
     // 选中模块后显示缩放控制点；拖拽产生的尺寸/位置变化经 onNodesChange 写回 view
     createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
@@ -164,6 +168,15 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
         }),
       ];
     }),
+    ...(dragInvalid
+      ? [
+          createElement('span', {
+            key: 'drag-invalid-overlay',
+            className: 'ode-block-drag-invalid',
+            'aria-hidden': 'true',
+          }),
+        ]
+      : []),
   );
 }
 
@@ -422,7 +435,6 @@ export interface FlowBridge {
 }
 
 const INVALID_CONNECTION_NOTICE = '只能从输出端口连接到输入端口';
-const MOVE_REJECTED_NOTICE = '线路空间不足，无法调整到该位置';
 
 /** 两节点矩形是否重叠或相距不足一个网格净距（与新增模块落位规则一致） */
 function rectsConflict(
@@ -481,6 +493,51 @@ export function isCanvasMoveFeasible(
 }
 
 /**
+ * 非法拖动/缩放的本地预览：只改节点渲染位置/尺寸并标记 `dragInvalid`，
+ * 不触碰 store、不重算连线（边仍由调用方的最近合法 canvas 派生，保持冻结）。
+ * 位置/尺寸按与 toFlowNodes 相同的网格规则量化，保证预览也落在格点上。
+ */
+export function applyFlowDragPreview(
+  nodes: readonly FlowNode[],
+  patches: readonly NodeGeometryPatch[] | undefined,
+  grid: number = GRID_SIZE,
+): FlowNode[] {
+  if (!patches || patches.length === 0) return [...nodes];
+  const byId = new Map<string, NodeGeometryPatch>();
+  for (const patch of patches) byId.set(patch.id, patch);
+  return nodes.map((node) => {
+    const patch = byId.get(node.id);
+    if (!patch) return node;
+    const nodeData = node.data;
+    const baseW = nodeData.width ?? DEFAULT_NODE_WIDTH;
+    const baseH = nodeData.height ?? DEFAULT_NODE_HEIGHT;
+    const rect = gridAlignedRect(
+      {
+        x: finite(patch.x) ? patch.x : node.position.x,
+        y: finite(patch.y) ? patch.y : node.position.y,
+        w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
+        h: finite(patch.h) ? Math.max(grid, patch.h) : baseH,
+      },
+      grid,
+    );
+    return {
+      ...node,
+      position: { x: rect.x, y: rect.y },
+      width: rect.w,
+      height: rect.h,
+      measured: { width: rect.w, height: rect.h },
+      data: {
+        ...nodeData,
+        width: rect.w,
+        height: rect.h,
+        anchors: portAnchors(nodeData.ports, rect.w, rect.h),
+        dragInvalid: true,
+      },
+    };
+  });
+}
+
+/**
  * 创建库桥接。非 DOM 容器或缺 ResizeObserver 的环境（如 node 环境单测）
  * 自动退化为 headless：事件折叠与 selector 派生照常工作，只是不挂 React 树。
  *
@@ -505,6 +562,8 @@ export function createFlowBridge(
   let reconnecting = false;
   let resizing = false;
   let handledConnectionState: unknown;
+  /** 当前非法拖动/缩放候选的本地预览；为空表示跟随最新合法 canvas */
+  let dragPreviewPatches: NodeGeometryPatch[] | undefined;
 
   const notify = (message: string): void => {
     if (!onNotice) return;
@@ -551,10 +610,13 @@ export function createFlowBridge(
       }
     }
     let emitted: typeof changes | undefined = changes;
+    let invalidPreview: NodeGeometryPatch[] | undefined;
     if (patchesById.size > 0) {
       const patches = [...patchesById.values()];
       if (!isCanvasMoveFeasible(latestCanvas, patches)) {
-        notify(MOVE_REJECTED_NOTICE);
+        // 非法候选：不写 store、不重算连线；仅本地预览红色半透明节点，
+        // 几何变更丢弃，松手后由 dragStop/resizeEnd 清除预览回到最近合法位置。
+        invalidPreview = patches;
         const remaining = list.filter((change) => {
           if (change.type === 'position' && change.position != null) return false;
           if (change.type === 'dimensions' && change.dimensions != null) return false;
@@ -564,12 +626,19 @@ export function createFlowBridge(
           remaining.length > 0 ? new NodeChangeset<FlowNode>(remaining) : undefined;
       }
     }
+    const hadPreview = dragPreviewPatches !== undefined;
+    dragPreviewPatches = invalidPreview;
     if (emitted !== undefined) {
       for (const event of flowEventsFromNodeChanges(emitted, activeDragToken)) onEvent(event);
     }
+    if (invalidPreview !== undefined || hadPreview) renderFlow();
     if (resizeEnded && resizing) {
       resizing = false;
       activeDragToken = undefined;
+      if (dragPreviewPatches !== undefined) {
+        dragPreviewPatches = undefined;
+        renderFlow();
+      }
     }
   };
 
@@ -684,6 +753,11 @@ export function createFlowBridge(
   const handleNodeDragStop: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeDragStop']> =
     () => {
       activeDragToken = undefined;
+      if (dragPreviewPatches !== undefined) {
+        // 松手回到最近合法位置：丢弃非法预览，重新渲染最新合法 canvas（连线已冻结在该处）
+        dragPreviewPatches = undefined;
+        renderFlow();
+      }
     };
 
   const handleInit: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onInit']> = (next) => {
@@ -726,7 +800,9 @@ export function createFlowBridge(
 
   const renderFlow = (): void => {
     if (!root) return;
-    const nodes = toFlowNodes(latestCanvas, latestSelection, latestFocus);
+    const baseNodes = toFlowNodes(latestCanvas, latestSelection, latestFocus);
+    const nodes = applyFlowDragPreview(baseNodes, dragPreviewPatches);
+    // 边始终按最新合法 canvas 派生：非法拖动预览期间连接线保持冻结不更新
     const edges = toFlowEdges(latestCanvas, latestSelection);
     root.render(
       createElement(Flow, {
@@ -773,6 +849,7 @@ export function createFlowBridge(
       latestCanvas = canvas;
       latestSelection = selection;
       latestFocus = focus;
+      dragPreviewPatches = undefined;
       renderFlow();
     },
     toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined {
@@ -812,6 +889,7 @@ export function createFlowBridge(
       resizing = false;
       reconnecting = false;
       handledConnectionState = undefined;
+      dragPreviewPatches = undefined;
     },
     isMounted(): boolean {
       return root !== undefined;
