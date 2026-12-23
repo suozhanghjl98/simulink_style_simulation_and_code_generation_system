@@ -8,8 +8,8 @@
  *
  * 端口锚点通过 `Handle` 的 style 以节点内相对坐标给出，端口 id/name
  * 只来自 `BlockSpec.ports`（由 `CanvasNode.data.anchors` 传入）。
- * 背景点阵用库的 `Background` 组件绘制：由 viewport 变换驱动，与实际
- * `GRID_SIZE` flow 网格同源，缩放/平移时同步跟随（不再用固定 CSS 点阵）。
+ * 浅色网格线用库的 `Background` 组件绘制：由 viewport 变换驱动，与实际
+ * `GRID_SIZE` flow 网格同源，缩放/平移时同步跟随（不再用固定 CSS 点阵/网格）。
  * 冻结根 tsconfig 未开启 jsx，故用 createElement 而非 JSX。
  */
 import { createElement, type ReactElement } from 'react';
@@ -36,7 +36,7 @@ import {
   type ReactFlowProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { CanvasModel, PortSpec } from '@ode/contracts';
+import type { CanvasModel, CanvasNode, PortSpec } from '@ode/contracts';
 import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
@@ -63,6 +63,9 @@ export interface FlowNodeData extends Record<string, unknown> {
 
 export interface FlowEdgeData extends Record<string, unknown> {
   points: Array<[number, number]>;
+  /** 首尾精确端口锚点（节点几何 + portAnchors 派生，与自动路由同源），避免库的 handle 外沿测量偏移 */
+  sourcePoint?: [number, number];
+  targetPoint?: [number, number];
 }
 
 export type FlowNode = Node<FlowNodeData, 'ode-block'>;
@@ -137,13 +140,16 @@ const NODE_TYPES: NodeTypes = { 'ode-block': OdeBlockNode };
 
 /**
  * 自定义边：中间折点由 selector 的网格化正交路由派生（绝对画布坐标），
- * 首尾由 React Flow 给出的真实 handle 坐标补齐，因此节点尺寸/位置变化无需改写 view。
+ * 首尾优先使用 selector 按节点几何 + `portAnchors` 派生的精确锚点（与路由输入同源），
+ * 使整条路径落在网格坐标上；旧调用方未带端点时才回退到库的 handle 坐标。
  * 相邻两点若同时改变 x 与 y，插入一个拐点保证整条线严格正交。
  */
 function OdeEdge(props: EdgeProps<FlowEdge>): ReactElement {
   const { id, data, sourceX, sourceY, targetX, targetY } = props;
   const bends = (data?.points ?? []) as Array<[number, number]>;
-  const chain: Array<[number, number]> = [[sourceX, sourceY], ...bends, [targetX, targetY]];
+  const start: [number, number] = data?.sourcePoint ?? [sourceX, sourceY];
+  const end: [number, number] = data?.targetPoint ?? [targetX, targetY];
+  const chain: Array<[number, number]> = [start, ...bends, end];
   const points: Array<[number, number]> = [chain[0]];
   const push = (point: [number, number]): void => {
     const last = points[points.length - 1];
@@ -164,16 +170,21 @@ const Flow = ReactFlow as unknown as FlowComponent;
 
 /**
  * 与 snapGrid / gridAlignedRect 同用 `GRID_SIZE`（flow 单位）。
- * `Background` 内部 `scaledOffset = offset*zoom + gap*zoom/2`，
- * 取 offset = -GRID_SIZE/2 使 patternTransform 为 translate(0,0)，
- * pattern 原点（transform[0..1] % gap*zoom）恰好落在 flow 网格点上。
+ * Lines 变体下 `patternDimensions = scaledGap = gap*zoom`，故
+ * `scaledOffset = offset*zoom + scaledGap/2`，`patternTransform = translate(-scaledOffset)`；
+ * 线身在 pattern 内的坐标为 `g/2`（`Mg/2 0 Vg M0 g/2 Hg`）。
+ * 要让线身落在 `patternOrigin - scaledOffset + g/2 ≡ patternOrigin (mod g)`，
+ * 需 `scaledOffset = g/2`，即 `offset = 0`（默认值，此处显式写出便于断言）。
+ * pattern 原点为 `transform[0..1] % g`，因此竖/横网格线恰好穿过
+ * 屏幕上 `transform[0..1] + k*g` 的 flow 网格点（节点四角），并随缩放/平移同步。
+ * 浅蓝灰色在 `#fbfcff` 底色上可见但不抢眼（比旧的 `#dbe3f0` 更浅）。
  */
 const GRID_BACKGROUND = createElement(Background, {
-  variant: BackgroundVariant.Dots,
+  variant: BackgroundVariant.Lines,
   gap: GRID_SIZE,
-  size: 1,
-  offset: -GRID_SIZE / 2,
-  color: '#dbe3f0',
+  offset: 0,
+  lineWidth: 1,
+  color: '#e6ecf7',
 });
 
 /** CanvasModel → 受控 Node[]；不产生任何库内部状态 */
@@ -213,19 +224,45 @@ export function toFlowNodes(canvas: CanvasModel, selection: CanvasSelection): Fl
   });
 }
 
+/** 端口锚点的绝对坐标：与路由 resolveAnchor 使用同一节点几何与 portAnchors 派生规则 */
+function edgeAnchorPoint(node: CanvasNode, handle: string | undefined, isOut: boolean): [number, number] {
+  const w = node.w ?? DEFAULT_NODE_WIDTH;
+  const h = node.h ?? DEFAULT_NODE_HEIGHT;
+  const anchors = portAnchors(node.ports, w, h);
+  const name = handle ?? node.ports.find((port) => port.direction === (isOut ? 'out' : 'in'))?.name;
+  const relative = name !== undefined ? anchors[name] : undefined;
+  return [
+    node.x + (relative?.x ?? (isOut ? w : 0)),
+    node.y + (relative?.y ?? h / 2),
+  ];
+}
+
 /** CanvasModel → 受控 Edge[]；句柄名严格来自 Semantic.lines */
 export function toFlowEdges(canvas: CanvasModel, selection: CanvasSelection): FlowEdge[] {
   const selected = new Set(selection.edgeIds);
-  return canvas.edges.map((edge): FlowEdge => ({
-    id: edge.id,
-    type: 'ode-edge',
-    source: edge.source,
-    target: edge.target,
-    sourceHandle: edge.sourceHandle ?? null,
-    targetHandle: edge.targetHandle ?? null,
-    selected: selected.has(edge.id),
-    data: { points: edge.points ?? [] },
-  }));
+  const nodesById = new Map(canvas.nodes.map((node) => [node.id, node]));
+  return canvas.edges.map((edge): FlowEdge => {
+    const sourceNode = nodesById.get(edge.source);
+    const targetNode = nodesById.get(edge.target);
+    return {
+      id: edge.id,
+      type: 'ode-edge',
+      source: edge.source,
+      target: edge.target,
+      sourceHandle: edge.sourceHandle ?? null,
+      targetHandle: edge.targetHandle ?? null,
+      selected: selected.has(edge.id),
+      data: {
+        points: edge.points ?? [],
+        ...(sourceNode
+          ? { sourcePoint: edgeAnchorPoint(sourceNode, edge.sourceHandle, true) }
+          : {}),
+        ...(targetNode
+          ? { targetPoint: edgeAnchorPoint(targetNode, edge.targetHandle, false) }
+          : {}),
+      },
+    };
+  });
 }
 
 function isDomContainer(container: unknown): container is Element {

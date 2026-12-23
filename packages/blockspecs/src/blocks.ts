@@ -33,13 +33,13 @@ const INITIAL_STATE_PROPERTY: JsonSchema = {
   default: 0,
 };
 
-/** Integrator (1/s)：入 dx、出 y，1 个连续状态；仅仿真侧，不生成目标代码 */
+/** Integrator (1/s)：入 dx/dt、出 x，1 个连续状态；仅仿真侧，不生成目标代码 */
 export const INTEGRATOR_SPEC: BlockSpec = {
   id: 'Integrator',
   kind: 'state',
   ports: [
-    { name: 'dx', direction: 'in', type: 'real' },
-    { name: 'y', direction: 'out', type: 'real' },
+    { name: 'dx/dt', direction: 'in', type: 'real' },
+    { name: 'x', direction: 'out', type: 'real' },
   ],
   params: {
     $schema: 'http://json-schema.org/draft-07/schema#',

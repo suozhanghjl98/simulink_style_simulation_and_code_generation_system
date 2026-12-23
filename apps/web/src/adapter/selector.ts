@@ -30,10 +30,13 @@ import {
 } from './geometry';
 import type { Point } from './geometry';
 import { routeOrthogonalEdges } from './routing';
+import type { RoutingOptions } from './routing';
 
 export interface SelectorOptions {
   /** 网格步长，默认 GRID_SIZE */
   grid?: number;
+  /** 模块四周净距带宽度，默认由路由器取 grid；不传即走默认值 */
+  margin?: number;
 }
 
 /** data 中的锚点、标签等只用于显示；相对坐标，不进入语义哈希 */
@@ -140,12 +143,19 @@ export function buildCanvasModel(
       target: line.to.block,
       targetHandle: line.to.port,
       ...(points ? { points } : {}),
+      ...(line.signal !== undefined ? { signal: line.signal } : {}),
     });
   }
   // 自动正交路由：折点由节点几何 + 边集合派生，节点移动后每次重绘自动重算；
   // view.edges[].points 若存在则作为用户手工折点的覆盖（仍是纯显示数据，不参与语义哈希）。
+  // 只把显式给出的选项传给路由器：margin 未指定时由 routeOrthogonalEdges 取默认 grid，
+  // 既有 grid 传参语义完全不变。
+  const routingOptions: RoutingOptions = {
+    ...(grid !== undefined ? { grid } : {}),
+    ...(options.margin !== undefined ? { margin: options.margin } : {}),
+  };
   const routed = new Map(
-    routeOrthogonalEdges(nodes, edges, grid !== undefined ? { grid } : {})
+    routeOrthogonalEdges(nodes, edges, routingOptions)
       // 路由结果含首尾端口锚点；CanvasEdge.points 与 ViewEdge.points 只存中间折点，
       // 端点由渲染层用真实 handle 坐标补齐，节点尺寸变化时无需改写 view。
       .map((item) => [item.id, item.points.slice(1, -1)]),

@@ -45,20 +45,41 @@ import type {
 
 type AliasTable = Map<string, string>;
 
-/** 拆出 "B1:u" / "B1.u" / "B1/u" / "B1#u" 的 (base, port) */
+/** 拆出带前缀引用 "B1:u" / "B1.u" / "B1/u" / "B1#u" 的 (base, port)；port 可含 '/'（如 dx/dt） */
 function splitRef(s: string): [string, string] | undefined {
-  const m = /^(.*?)[:./#]([^:./#]+)$/.exec(s);
+  const colon = s.indexOf(':');
+  if (colon > 0) return [s.slice(0, colon), s.slice(colon + 1)];
+  const m = /^(.*?)[./#](.+)$/.exec(s);
   return m ? [m[1], m[2]] : undefined;
 }
 
-function tailOf(s: string): string {
-  return splitRef(s)?.[1] ?? s;
+/** 去掉已带的本块前缀（":" / "." / "/" / "#"），端口名其余部分原样保留（可含 '/'） */
+function stripOwnPrefix(blockId: string, ref: string): string | undefined {
+  for (const sep of [':', '.', '/', '#']) {
+    const prefix = `${blockId}${sep}`;
+    if (ref.startsWith(prefix) && ref.length > prefix.length) return ref.slice(prefix.length);
+  }
+  return undefined;
 }
 
-function portKey(blockId: string, ref: string): string {
+/** 块上下文里的端口名：本块前缀剥离，其余（含 dx/dt）原样保留，不交给 splitRef 误拆 */
+function portNameOf(blockId: string, ref: string): string {
+  return stripOwnPrefix(blockId, ref) ?? ref;
+}
+
+/**
+ * 把块上下文里的端口引用规范化成 `blockId:port`：
+ * - 本块前缀（i1:dx/dt / i1.dx/dt / i1/dx/dt / i1#dx/dt）→ i1:dx/dt；
+ * - knownPorts 中的裸端口名（dx/dt）优先按端口名处理 → i1:dx/dt；
+ * - 其它块前缀（B1:u / B1.u / B1/u / B1#u）→ 该块的规范 key，避免拼出 A:B:port。
+ */
+function portKey(blockId: string, ref: string, knownPorts?: readonly string[]): string {
+  const own = stripOwnPrefix(blockId, ref);
+  if (own !== undefined) return `${blockId}:${own}`;
+  if (knownPorts?.includes(ref)) return `${blockId}:${ref}`;
   const split = splitRef(ref);
-  if (split && split[0] === blockId) return `${blockId}:${split[1]}`;
-  return `${blockId}:${tailOf(ref)}`;
+  if (split) return `${split[0]}:${split[1]}`;
+  return `${blockId}:${ref}`;
 }
 
 function register(aliases: AliasTable, forms: string[], key: string): void {
@@ -73,6 +94,11 @@ function endpointKey(ep: GraphEndpoint): string {
 function toEndpoint(key: string): GraphEndpoint {
   const i = key.indexOf(':');
   return i < 0 ? { id: key } : { id: key.slice(0, i), port: key.slice(i + 1) };
+}
+
+function keyPort(key: string): string {
+  const i = key.indexOf(':');
+  return i < 0 ? key : key.slice(i + 1);
 }
 
 /** origin 总能唯一定位到块/端口；边界元素用 nodeId + port 定位 */
@@ -191,7 +217,11 @@ function defaultDiscretePeriod(ctx: Ctx): Period {
 
 function statePeriod(ctx: Ctx, node: FlattenedNode, kind: StateNode['kind']): Period {
   if (node.period !== undefined) return node.period;
-  const explicit = periodFor(ctx, [node.id, portKey(node.id, node.outputs[0] ?? 'y')], '');
+  const explicit = periodFor(
+    ctx,
+    [node.id, portKey(node.id, node.outputs[0] ?? 'y', node.outputs)],
+    '',
+  );
   if (explicit) return explicit;
   const p = node.params as Record<string, unknown>;
   for (const name of ['samplePeriod', 'ts', 'T', 'T_i', 'period', 'sampleTime']) {
@@ -217,10 +247,15 @@ function buildAliases(ctx: Ctx): void {
   // 1) 块的端口优先，保证 "u"/"y" 这类短名不会被边界元素抢走
   for (const node of flat.nodes) {
     register(ctx.aliases, [node.id], node.id);
-    for (const ref of [...node.inputs, ...node.outputs]) {
-      const key = portKey(node.id, ref);
-      const p = tailOf(ref);
-      register(ctx.aliases, [ref, key, `${node.id}:${p}`, `${node.id}.${p}`, `${node.id}/${p}`], key);
+    const ports = [...node.inputs, ...node.outputs];
+    for (const ref of ports) {
+      const p = portNameOf(node.id, ref);
+      const key = portKey(node.id, ref, ports);
+      register(
+        ctx.aliases,
+        [p, ref, key, `${node.id}:${p}`, `${node.id}.${p}`, `${node.id}/${p}`, `${node.id}#${p}`],
+        key,
+      );
     }
   }
   // 2) 外部输入
@@ -307,15 +342,21 @@ function buildStateNodes(ctx: Ctx): void {
     if (!kind) continue;
     const period = statePeriod(ctx, node, kind);
     for (const ref of node.outputs) {
-      const key = portKey(node.id, ref);
-      ctx.S.set(key, { id: key, kind, blockId: node.id, port: tailOf(ref), period });
+      const key = portKey(node.id, ref, node.outputs);
+      ctx.S.set(key, {
+        id: key,
+        kind,
+        blockId: node.id,
+        port: portNameOf(node.id, ref),
+        period,
+      });
     }
     for (const ref of node.inputs) {
-      const key = portKey(node.id, ref);
+      const key = portKey(node.id, ref, node.inputs);
       ctx.stateInputs.set(key, kind);
       for (const out of node.outputs) {
-        addEdge(ctx, key, portKey(node.id, out), {
-          id: `state:${node.id}:${tailOf(ref)}->${tailOf(out)}`,
+        addEdge(ctx, key, portKey(node.id, out, node.outputs), {
+          id: `state:${node.id}:${portNameOf(node.id, ref)}->${portNameOf(node.id, out)}`,
           period,
           kind: 'state',
         });
@@ -329,10 +370,11 @@ function buildAliasBlocks(ctx: Ctx): void {
   for (const node of ctx.flat.nodes) {
     if (node.type !== 'Goto' && node.type !== 'From') continue;
     const period = node.period ?? periodFor(ctx, [node.id], 'continuous');
+    const ports = [...node.inputs, ...node.outputs];
     for (const input of node.inputs) {
       for (const output of node.outputs) {
-        addEdge(ctx, portKey(node.id, input), portKey(node.id, output), {
-          id: `alias:${node.id}:${tailOf(input)}->${tailOf(output)}`,
+        addEdge(ctx, portKey(node.id, input, ports), portKey(node.id, output, ports), {
+          id: `alias:${node.id}:${portNameOf(node.id, input)}->${portNameOf(node.id, output)}`,
           period,
           kind: 'alias',
         });
@@ -441,14 +483,17 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
 /** 无函数体 IR 的 Compute 块：退化为一个 statement 节点，保留输入/输出连通性 */
 function buildOpaqueCompute(ctx: Ctx, node: FlattenedNode): void {
   const id = `${node.id}:compute`;
-  const ins = node.inputs.map((p) => portKey(node.id, p));
+  const ins = node.inputs.map((p) => portKey(node.id, p, node.inputs));
   const period = node.period ?? periodFor(ctx, [node.id, ...ins], defaultDiscretePeriod(ctx));
   addF(ctx, { id, op: 'compute', in: ins, out: id, blockId: node.id, period, kind: 'statement' });
   for (const src of ins) {
-    addEdge(ctx, src, id, { id: `gen:${node.id}:in:${tailOf(src)}`, period });
+    addEdge(ctx, src, id, { id: `gen:${node.id}:in:${keyPort(src)}`, period });
   }
   for (const out of node.outputs) {
-    addEdge(ctx, id, portKey(node.id, out), { id: `gen:${node.id}:out:${tailOf(out)}`, period });
+    addEdge(ctx, id, portKey(node.id, out, node.outputs), {
+      id: `gen:${node.id}:out:${portNameOf(node.id, out)}`,
+      period,
+    });
   }
 }
 

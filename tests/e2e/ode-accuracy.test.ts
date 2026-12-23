@@ -12,7 +12,7 @@ function analytic(t: number): number {
   return Math.exp(-t / 4) * (Math.cos(W * t) + (0.25 / W) * Math.sin(W * t));
 }
 
-/** 位置状态来自 real solver 的连续状态布局第二项（i2:y） */
+/** 位置状态来自 real solver 的连续状态布局第二项（i2:x） */
 function positionAt(h: number, stop: number): number {
   const c = withStep(fixture('second-order-ode'), h);
   const solver = solverOf(c);
@@ -24,8 +24,8 @@ describe('T24-A01 二阶 ODE 与解析解（口径 1 / 1.4.7 二阶 ODE）', () 
   it('T24-A01 Euler 结果与解析解在约定容差内一致，且反馈环必经状态元件', () => {
     const c = compiled(fixture('second-order-ode'));
     expect(c.result.ok).toBe(true);
-    expect(c.executable.stateLayout.continuous.map((s) => s.id)).toEqual(['i1:y', 'i2:y']);
-    expect(c.executable.initialValues).toEqual({ 'i1:y': 0, 'i2:y': 1 });
+    expect(c.executable.stateLayout.continuous.map((s) => s.id)).toEqual(['i1:x', 'i2:x']);
+    expect(c.executable.initialValues).toEqual({ 'i1:x': 0, 'i2:x': 1 });
     // C2：导数链（Compute）终止于 Integrator 输出，不含无状态组合环
     expect(c.executable.continuousPlan.sources.some((s) => s.kind === 'integrator-state')).toBe(true);
     expect(c.executable.continuousPlan.sinks).toEqual([]);

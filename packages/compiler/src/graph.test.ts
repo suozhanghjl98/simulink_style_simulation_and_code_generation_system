@@ -492,3 +492,86 @@ describe('T06：Partition 合法源与诊断定位', () => {
     expect(r.graph!.diagnostics).toEqual(r.diagnostics);
   });
 });
+
+describe('T06 回归：含 / 的 Integrator 端口 dx/dt', () => {
+  const integrator = (id = 'I1'): FlattenedNode =>
+    node(id, 'Integrator', ['dx/dt'], ['x'], { x0: 0 }, 'continuous');
+
+  it('state 节点/边、扁平边端点与 C3 origin.port 均保留 dx/dt 与 x', () => {
+    const flat = model(
+      [integrator(), node('C', 'Compute'), node('D1', 'UnitDelay')],
+      [
+        edge('e1', ['I1', 'x'], ['C', 'u'], 'continuous'),
+        edge('e2', ['C', 'y'], ['I1', 'dx/dt'], 'continuous'),
+        edge('e3', ['C', 'y'], ['D1', 'u']),
+      ],
+    );
+    const r = buildGraph(flat, { C: simpleBody('C', ['u'], ['y']) }, rate());
+    expect(codes(r.diagnostics)).toEqual([DIAGNOSTIC_CODES.E_DISCRETE_SRC]);
+    const d = r.diagnostics.find((x) => x.code === DIAGNOSTIC_CODES.E_DISCRETE_SRC)!;
+    expect(d.origin?.blockId).toBe('I1');
+    expect(d.origin?.port).toBe('x');
+    expect(d.origin?.nodeId).toBe('I1:x');
+
+    const g = r.graph!;
+    expect(g.S.map((s) => s.id)).toEqual(['D1:y', 'I1:x']);
+    expect(g.S.find((s) => s.id === 'I1:x')).toMatchObject({
+      id: 'I1:x',
+      kind: 'integrator',
+      blockId: 'I1',
+      port: 'x',
+      period: 'continuous',
+    });
+    expect(g.S.some((s) => s.id === 'I1:dt' || s.port === 'dt')).toBe(false);
+
+    const stateEdges = g.E.filter((e) => e.kind === 'state' && e.from.id === 'I1');
+    expect(stateEdges).toHaveLength(1);
+    expect(stateEdges[0].id).toBe('state:I1:dx/dt->x');
+    expect(stateEdges[0].from).toEqual({ id: 'I1', port: 'dx/dt' });
+    expect(stateEdges[0].to).toEqual({ id: 'I1', port: 'x' });
+
+    expect(g.E.find((e) => e.id === 'e1')?.from).toEqual({ id: 'I1', port: 'x' });
+    expect(g.E.find((e) => e.id === 'e2')?.to).toEqual({ id: 'I1', port: 'dx/dt' });
+  });
+
+  it('别名解析：I1:dx/dt / I1.dx/dt / I1/dx/dt / I1#dx/dt / 裸 dx/dt 均落到 I1:dx/dt', () => {
+    const baseNodes = [integrator(), node('C', 'Compute', ['u'], ['y'])];
+    const body: BodyIRMap = { C: simpleBody('C', ['u'], ['y']) };
+    for (const form of ['I1:dx/dt', 'I1.dx/dt', 'I1/dx/dt', 'I1#dx/dt', 'dx/dt']) {
+      const flat = model(baseNodes, [
+        edge('e1', ['I1', 'x'], ['C', 'u'], 'continuous'),
+        { ...edge('e2', ['C', 'y'], ['I1', 'dx/dt'], 'continuous'), to: form as unknown as Edge['to'] },
+      ]);
+      const r = buildGraph(flat, body, rate());
+      expect(r.ok, form).toBe(true);
+      expect(codes(r.diagnostics), form).toEqual([]);
+      const g = r.graph!;
+      expect(g.E.find((e) => e.id === 'e2')?.to, form).toEqual({ id: 'I1', port: 'dx/dt' });
+      expect(
+        g.E.some(
+          (e) =>
+            e.from.id === 'dx' ||
+            e.to.id === 'dx' ||
+            e.from.port === 'dt' ||
+            e.to.port === 'dt',
+        ),
+        form,
+      ).toBe(false);
+    }
+  });
+
+  it('多个 Integrator 共用 dx/dt 端口时不产生歧义诊断，状态边各自独立', () => {
+    const flat = model([integrator('I1'), integrator('I2')], []);
+    const r = buildGraph(flat, {}, rate());
+    expect(r.ok).toBe(true);
+    expect(codes(r.diagnostics)).toEqual([]);
+    const g = r.graph!;
+    expect(g.S.map((s) => s.id)).toEqual(['I1:x', 'I2:x']);
+    expect(
+      g.E.filter((e) => e.kind === 'state')
+        .map((e) => e.id)
+        .sort(),
+    ).toEqual(['state:I1:dx/dt->x', 'state:I2:dx/dt->x']);
+    expect(g.E.every((e) => e.from.port === 'dx/dt' && e.to.port === 'x')).toBe(true);
+  });
+});

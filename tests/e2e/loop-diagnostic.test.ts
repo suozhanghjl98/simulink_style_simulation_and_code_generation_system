@@ -50,7 +50,7 @@ describe('T24-A04 组合环报错并定位（口径 4）', () => {
     const errors = rejected('discrete-references-continuous', 'E_DISCRETE_SRC');
     const target = errors.find((d) => d.code === 'E_DISCRETE_SRC')!;
     expect(JSON.stringify(target.origin)).toMatch(/blockId|port|signal/);
-    expect(target.origin).toMatchObject({ blockId: 'i1', port: 'y', partition: 'discrete' });
+    expect(target.origin).toMatchObject({ blockId: 'i1', port: 'x', partition: 'discrete' });
     expect(target.path).toBe('/graph/E/e2/from');
     expect(target.message).toContain('Integrator');
   });

@@ -51,7 +51,7 @@
           "id": "l0",
           "from": {
             "block": "i1",
-            "port": "y"
+            "port": "x"
           },
           "to": {
             "block": "c1",
@@ -62,7 +62,7 @@
           "id": "l1",
           "from": {
             "block": "i2",
-            "port": "y"
+            "port": "x"
           },
           "to": {
             "block": "c1",
@@ -77,18 +77,18 @@
           },
           "to": {
             "block": "i1",
-            "port": "dx"
+            "port": "dx/dt"
           }
         },
         {
           "id": "l3",
           "from": {
             "block": "i1",
-            "port": "y"
+            "port": "x"
           },
           "to": {
             "block": "i2",
-            "port": "dx"
+            "port": "dx/dt"
           }
         }
       ],
@@ -194,9 +194,9 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "fd544737ab47f48e05a75c56e093bc8cf60d775ec846f95cdd7da89a62380e34",
+    "semanticHash": "fcf069961c0e876fc35d4a5e8d20137a25ed07294d76525ac908649f7e927e66",
     "computePlanHash": "d1ff626406e89b250a00d55c8faabd62c5d1dec62f900251b5b06c5e204cfcc7",
-    "executablePlanHash": "001774bb97b68d65656263ee19b59e0c2735f28046c6778e7ea977ca140999d9",
+    "executablePlanHash": "146fca7efe7531264465413a1d280fb27e9b5195096f87b21e11c0a879bc6abb",
     "compilerVersion": "1.0.0-stage1",
     "acceptanceIds": [
       "A1"

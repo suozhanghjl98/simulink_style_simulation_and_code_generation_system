@@ -189,6 +189,8 @@ export interface CanvasEdge {
   target: string;
   targetHandle?: string;
   points?: Array<[number, number]>;
+  /** 可选信号名（来自语义连线）；同源端口或同名信号在路由中允许共线重叠 */
+  signal?: string;
 }
 export interface CanvasModel {
   nodes: CanvasNode[];

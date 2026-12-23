@@ -139,6 +139,20 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
     expect(new Set(edges.map((edge) => edge.sourceHandle))).toEqual(
       new Set(demo.semantic.lines.map((line) => line.from.port)),
     );
+    // 语义线显式 signal 名（如探针绑定的 feedback）透传到画布边，供路由按信号分组
+    expect(canvas.edges.find((edge) => edge.id === 'L6')?.signal).toBe('feedback');
+    expect(canvas.edges.find((edge) => edge.id === 'L0')?.signal).toBeUndefined();
+    // 自定义边首尾使用与路由同源的精确端口锚点：所有端点/折点落在 20px 网格上
+    const l6 = edges.find((edge) => edge.id === 'L6')!;
+    expect(l6.data!.sourcePoint).toEqual([1300, 240]);
+    expect(l6.data!.targetPoint).toEqual([700, 240]);
+    for (const edge of edges) {
+      const data = edge.data!;
+      for (const point of [data.sourcePoint!, data.targetPoint!, ...data.points]) {
+        expect(Math.abs(point[0] % GRID_SIZE)).toBe(0);
+        expect(Math.abs(point[1] % GRID_SIZE)).toBe(0);
+      }
+    }
   });
 });
 
@@ -175,22 +189,30 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
   });
 });
 
-/** 复刻 `Background` 的 pattern 几何：纯函数，用于断言相位与间距 */
+/**
+ * 复刻 `Background` Lines 变体的 pattern 几何：纯函数，用于断言网格线相位与间距。
+ * Lines: patternDimensions = scaledGap，LinePattern 路径 `Mg/2 0 Vg M0 g/2 Hg`，
+ * 故竖线在 pattern 局部 x=g/2、横线在 y=g/2。
+ */
 function backgroundPattern(
   translate: readonly [number, number],
   zoom: number,
   gap: number = GRID_SIZE,
-  offset: number = -gap / 2,
-): { origin: [number, number]; size: [number, number]; transform: [number, number] } {
+  offset: number = 0,
+): { origin: [number, number]; size: [number, number]; transform: [number, number]; line: [number, number] } {
   const scaledGap: [number, number] = [gap * zoom, gap * zoom];
   const scaledOffset: [number, number] = [
     offset * zoom + scaledGap[0] / 2,
     offset * zoom + scaledGap[1] / 2,
   ];
+  const transform: [number, number] = [-scaledOffset[0], -scaledOffset[1]];
+  const origin: [number, number] = [translate[0] % scaledGap[0], translate[1] % scaledGap[1]];
   return {
-    origin: [translate[0] % scaledGap[0], translate[1] % scaledGap[1]],
+    origin,
     size: scaledGap,
-    transform: [-scaledOffset[0], -scaledOffset[1]],
+    transform,
+    // pattern 原点经 patternTransform 平移后，线身再偏移半个 pattern 尺寸
+    line: [origin[0] + transform[0] + scaledGap[0] / 2, origin[1] + transform[1] + scaledGap[1] / 2],
   };
 }
 
@@ -199,22 +221,32 @@ function congruent(a: number, b: number, modulus: number): boolean {
   return residue < 1e-9 || Math.abs(residue - modulus) < 1e-9;
 }
 
-describe('背景点阵：由 viewport 变换驱动，与实际 flow 网格同相位', () => {
+/** RGB 平均值，用于断言网格线颜色足够浅 */
+function brightness(hex: string): number {
+  return [1, 3, 5].reduce((sum, i) => sum + parseInt(hex.slice(i, i + 2), 16), 0) / 3;
+}
+
+describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 网格点', () => {
   const css = readFileSync(HTML_PATH, 'utf8');
   const source = readFileSync(XYFLOW_PATH, 'utf8');
 
-  it('结构：使用库的 Background/Dots，参数与 GRID_SIZE 同源', () => {
+  it('结构：使用库的 Background/Lines，参数与 GRID_SIZE 同源且颜色浅', () => {
     expect(source).toMatch(/createElement\(Background,\s*\{/);
-    expect(source).toContain('BackgroundVariant.Dots');
+    expect(source).toContain('BackgroundVariant.Lines');
+    expect(source).not.toContain('BackgroundVariant.Dots');
     expect(source).toMatch(/gap:\s*GRID_SIZE\b/);
-    expect(source).toMatch(/offset:\s*-GRID_SIZE\s*\/\s*2\b/);
-    expect(source).toMatch(/size:\s*1\b/);
+    expect(source).toMatch(/offset:\s*0\b/);
+    expect(source).toMatch(/lineWidth:\s*1\b/);
+    expect(source).not.toMatch(/size:\s*1\b/);
+    const color = source.match(/color:\s*'(#[0-9a-fA-F]{6})'/)?.[1] ?? '';
+    expect(color).not.toBe('');
+    expect(brightness(color)).toBeGreaterThan(brightness('#dbe3f0'));
     expect(source).toMatch(/snapGrid:\s*\[GRID_SIZE,\s*GRID_SIZE\]/);
     expect(source).toMatch(/fitViewOptions: \{ padding: 0\.12, maxZoom: 1 \}/);
   });
 
-  it('CSS：固定 CSS 点阵已移除，底色/边框/圆角/overflow 保留', () => {
-    expect(css).not.toMatch(/background-image:\s*radial-gradient/);
+  it('CSS：固定 CSS 点阵/网格已移除，底色/边框/圆角/overflow 保留', () => {
+    expect(css).not.toMatch(/background-image:\s*(?:radial|linear|repeating-linear)-gradient/);
     expect(css).not.toMatch(/background-size:\s*20px/);
     const block = css.match(/\.editor-canvas\s*\{[^}]*\}/)?.[0] ?? '';
     expect(block).toContain('background: #fbfcff');
@@ -223,8 +255,8 @@ describe('背景点阵：由 viewport 变换驱动，与实际 flow 网格同相
     expect(block).toContain('overflow: hidden');
   });
 
-  it('对齐公式：pattern 原点与 flow 网格点同余，且 offset*zoom 抵消半格', () => {
-    const offset = -GRID_SIZE / 2;
+  it('对齐公式：offset=0 → scaledOffset=g/2 → 线身与 flow 网格点同余', () => {
+    const offset = 0;
     const zooms = [1, 0.788889, 0.5, 1.5];
     const translates: Array<readonly [number, number]> = [
       [0, 0],
@@ -233,25 +265,27 @@ describe('背景点阵：由 viewport 变换驱动，与实际 flow 网格同相
       [1000.25, -1000.25],
     ];
     for (const zoom of zooms) {
-      const scaledGap = GRID_SIZE * zoom;
-      expect(offset * zoom + scaledGap / 2).toBe(0);
+      const g = GRID_SIZE * zoom;
+      // patternDimensions = scaledGap，故 scaledOffset = offset*zoom + g/2 = g/2
+      expect(offset * zoom + g / 2).toBe(g / 2);
       for (const translate of translates) {
         const pattern = backgroundPattern(translate, zoom);
-        // patternTransform = translate(-scaledOffset) 为 0，pattern 原点不再偏半格
-        expect(pattern.transform[0]).toBeCloseTo(0, 12);
-        expect(pattern.transform[1]).toBeCloseTo(0, 12);
-        expect(pattern.size).toEqual([scaledGap, scaledGap]);
+        // patternTransform = translate(-g/2, -g/2)
+        expect(pattern.transform[0]).toBeCloseTo(-g / 2, 12);
+        expect(pattern.transform[1]).toBeCloseTo(-g / 2, 12);
+        expect(pattern.size).toEqual([g, g]);
+        // 线身 = origin - g/2 + g/2 = origin ≡ transform[0..1] (mod g)
+        expect(pattern.line[0]).toBeCloseTo(pattern.origin[0], 12);
+        expect(pattern.line[1]).toBeCloseTo(pattern.origin[1], 12);
         for (const k of [-7, -3, -1, 0, 1, 2, 7]) {
           // flow 网格点 k*GRID_SIZE 在屏幕上的坐标 = translate + k*GRID_SIZE*zoom
           const gridX = translate[0] + k * GRID_SIZE * zoom;
           const gridY = translate[1] + k * GRID_SIZE * zoom;
-          expect(congruent(pattern.origin[0], gridX, scaledGap)).toBe(true);
-          expect(congruent(pattern.origin[1], gridY, scaledGap)).toBe(true);
+          expect(congruent(pattern.line[0], gridX, g)).toBe(true);
+          expect(congruent(pattern.line[1], gridY, g)).toBe(true);
         }
       }
-      // 圆点圆心相对网格点仅偏 size*zoom/2，肉眼不可见；且间距随缩放变化
-      expect(1 * zoom / 2).toBeLessThan(1);
-      if (zoom !== 1) expect(scaledGap).not.toBe(GRID_SIZE);
+      if (zoom !== 1) expect(g).not.toBe(GRID_SIZE);
     }
   });
 });

@@ -16,8 +16,8 @@ import {
 
 const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
   Integrator: [
-    { name: 'dx', direction: 'in', type: 'real' },
-    { name: 'y', direction: 'out', type: 'real' },
+    { name: 'dx/dt', direction: 'in', type: 'real' },
+    { name: 'x', direction: 'out', type: 'real' },
   ],
   ZOH: [
     { name: 'u', direction: 'in', type: 'real' },

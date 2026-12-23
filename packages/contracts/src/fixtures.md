@@ -55,8 +55,8 @@
       { "id": "b2", "type": "Compute", "params": { "expr": "-a * x1 - b * x0 + u" } }
     ],
     "lines": [
-      { "id": "l1", "from": { "block": "b1", "port": "y" }, "to": { "block": "b2", "port": "x0" } },
-      { "id": "l2", "from": { "block": "b2", "port": "y" }, "to": { "block": "b1", "port": "dx" } }
+      { "id": "l1", "from": { "block": "b1", "port": "x" }, "to": { "block": "b2", "port": "x0" } },
+      { "id": "l2", "from": { "block": "b2", "port": "y" }, "to": { "block": "b1", "port": "dx/dt" } }
     ],
     "boundaries": {
       "inputs": [{ "name": "u", "type": "real" }],
