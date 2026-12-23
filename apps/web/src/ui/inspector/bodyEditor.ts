@@ -1,7 +1,7 @@
 /**
  * 受限函数体轻量文本编辑器（原生 textarea）。
  *
- * 每次修改：① 发纯语义 Command（params.body）；② 请求后端权威编译诊断并回显。
+ * 每次修改：① 发 set-function-body Command（target=both，params.body + view 自动扩高）；② 请求后端权威编译诊断并回显。
  * 前端不解析函数体、不判断语法/类型、不生成诊断；诊断完全来自 DiagnosticSource。
  */
 import type { CharacterRange, Diagnostic } from '@ode/contracts';
@@ -72,7 +72,7 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
     const body = textarea.value;
     options.dispatch({
       kind: 'set-function-body',
-      target: 'semantic',
+      target: 'both',
       payload: { blockId: options.blockId, body },
     });
     requestDiagnostics(body);

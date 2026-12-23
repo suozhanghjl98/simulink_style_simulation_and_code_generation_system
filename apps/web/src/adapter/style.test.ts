@@ -23,7 +23,7 @@ import {
 import type { Rect } from './geometry';
 import { buildCanvasModel } from './selector';
 import { isValidConnection } from './events';
-import { applyFlowDragPreview, toFlowEdges, toFlowNodes } from './xyflow';
+import { applyFlowDragPreview, isCanvasMoveFeasible, toFlowEdges, toFlowNodes } from './xyflow';
 
 const DEMO_PATH = fileURLToPath(new URL('../../../../examples/demo-model.json', import.meta.url));
 const HTML_PATH = fileURLToPath(new URL('../../index.html', import.meta.url));
@@ -277,7 +277,7 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(source).toMatch(/NodeResizer/);
     expect(source).toMatch(/isVisible:\s*selected === true/);
     expect(source).toMatch(/minWidth:\s*RESIZE_MIN_WIDTH/);
-    expect(source).toMatch(/minHeight:\s*RESIZE_MIN_HEIGHT/);
+    expect(source).toContain('minHeight: Math.max(RESIZE_MIN_HEIGHT, minNodeHeightForPorts(ports))');
   });
 
   it('非法拖动预览：仅本地改节点几何与 dragInvalid 标记，不清空原模型与连线', () => {
@@ -419,5 +419,25 @@ describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 
       }
       if (zoom !== 1) expect(g).not.toBe(GRID_SIZE);
     }
+  });
+});
+
+describe('多端口节点自动扩大尺寸', () => {
+  it('Compute 输入变多时按 40px 间隔自动向上扩高（底边不动），端口在格点且仍可拖动', () => {
+    const doc = structuredClone(demo);
+    const block = doc.semantic.blocks.find((item) => item.id === 'sin_th')!;
+    block.params = { body: 'def f(u, v, w, z):\n    return sin(u)' };
+    const canvas = buildCanvasModel(doc.semantic, doc.view, blockRegistry);
+    const node = canvas.nodes.find((item) => item.id === 'sin_th')!;
+    // 4 输入 × 40px = 160 高；原底边 y=280 保持，顶边从 200 上移到 120
+    expect(node.h).toBe(160);
+    expect(node.y).toBe(120);
+    expect(node.y + (node.h ?? 0)).toBe(280);
+    const anchors = portAnchors(node.ports, node.w!, node.h!);
+    expect(
+      node.ports.filter((port) => port.direction === 'in').map((port) => anchors[port.name].y),
+    ).toEqual([20, 60, 100, 140]);
+    expect(Object.values(anchors).every((anchor) => anchor.y % GRID_SIZE === 0)).toBe(true);
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'sin_th', x: 60, y: 120 }])).toBe(true);
   });
 });

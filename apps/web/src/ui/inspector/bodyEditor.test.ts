@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-/** T20 函数体编辑器：params.body → 纯语义 Command + 后端权威诊断回显 */
+/** T20 函数体编辑器：params.body → set-function-body（target=both，自动同步节点扩高）+ 后端权威诊断回显 */
 import { makeDiagnostic, type Command, type Diagnostic } from '@ode/contracts';
 import { createBodyEditor } from './bodyEditor';
 import { createMockDiagnosticSource } from './mocks';
@@ -29,7 +29,7 @@ describe('createBodyEditor', () => {
     const body = 'y = add(u, 2);\nstate = 3;';
     fireInput(editor, body);
     expect(commands).toEqual([
-      { kind: 'set-function-body', target: 'semantic', payload: { blockId: 'c1', body } },
+      { kind: 'set-function-body', target: 'both', payload: { blockId: 'c1', body } },
     ]);
     expect(backend.requests).toEqual([{ blockId: 'c1', body }]);
     await vi.waitFor(() => expect(echoed).toHaveLength(1));

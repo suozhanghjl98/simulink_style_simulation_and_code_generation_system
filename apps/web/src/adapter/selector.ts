@@ -24,6 +24,7 @@ import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   defaultGridLayout,
+  minNodeHeightForPorts,
   normalizedRect,
   portAnchors,
   quantizePoints,
@@ -109,7 +110,17 @@ export function buildCanvasModel(
       h: DEFAULT_NODE_HEIGHT,
     };
     const viewNode = nodesById.get(block.id);
-    const rect = normalizedRect(viewNode, fallback, grid);
+    const normalized = normalizedRect(viewNode, fallback, grid);
+    // 端口变多时按 2 格间隔需要更高节点：自动向上扩展（底边不动，保持与下方模块净距）
+    const requiredH = minNodeHeightForPorts(ports);
+    const rect =
+      normalized.h < requiredH
+        ? {
+            ...normalized,
+            y: normalized.y - (requiredH - normalized.h),
+            h: requiredH,
+          }
+        : normalized;
     const spec = registry?.get(String(block.type));
     const data: CanvasNodeData = {
       type: String(block.type),

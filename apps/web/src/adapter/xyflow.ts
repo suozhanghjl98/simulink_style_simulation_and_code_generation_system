@@ -48,6 +48,7 @@ import {
   DEFAULT_NODE_WIDTH,
   GRID_SIZE,
   gridAlignedRect,
+  minNodeHeightForPorts,
   portAnchors,
   quantizeToGrid,
 } from './geometry';
@@ -129,7 +130,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
     createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
       isVisible: selected === true,
       minWidth: RESIZE_MIN_WIDTH,
-      minHeight: RESIZE_MIN_HEIGHT,
+      minHeight: Math.max(RESIZE_MIN_HEIGHT, minNodeHeightForPorts(ports)),
       keepAspectRatio: false,
       handleClassName: 'ode-resize-handle',
       lineClassName: 'ode-resize-line',
@@ -474,12 +475,15 @@ export function isCanvasMoveFeasible(
     const patch = byId.get(node.id);
     if (!patch) return node;
     moved.add(node.id);
+    const minHeight = minNodeHeightForPorts(node.ports);
+    const baseH = finite(node.h) ? node.h : DEFAULT_NODE_HEIGHT;
+    const nextH = finite(patch.h) ? Math.max(grid, quantizeToGrid(patch.h, grid)) : baseH;
     return {
       ...node,
       ...(finite(patch.x) ? { x: quantizeToGrid(patch.x, grid) } : {}),
       ...(finite(patch.y) ? { y: quantizeToGrid(patch.y, grid) } : {}),
       ...(finite(patch.w) ? { w: Math.max(grid, quantizeToGrid(patch.w, grid)) } : {}),
-      ...(finite(patch.h) ? { h: Math.max(grid, quantizeToGrid(patch.h, grid)) } : {}),
+      h: Math.max(minHeight, nextH),
     };
   });
   for (const node of nodes) {
@@ -511,12 +515,16 @@ export function applyFlowDragPreview(
     const nodeData = node.data;
     const baseW = nodeData.width ?? DEFAULT_NODE_WIDTH;
     const baseH = nodeData.height ?? DEFAULT_NODE_HEIGHT;
+    const minHeight = minNodeHeightForPorts(nodeData.ports);
     const rect = gridAlignedRect(
       {
         x: finite(patch.x) ? patch.x : node.position.x,
         y: finite(patch.y) ? patch.y : node.position.y,
         w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
-        h: finite(patch.h) ? Math.max(grid, patch.h) : baseH,
+        h: Math.max(
+          minHeight,
+          finite(patch.h) ? Math.max(grid, patch.h) : baseH,
+        ),
       },
       grid,
     );

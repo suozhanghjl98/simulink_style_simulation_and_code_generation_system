@@ -10,6 +10,35 @@
  */
 import type { Command, CommandTarget, ModelDocument, View } from '@ode/contracts';
 import type { Draft, Patch } from 'immer';
+import { DEFAULT_NODE_HEIGHT, minNodeHeightForPorts } from '../adapter/geometry';
+import {
+  computePortsFromBody,
+  computePortSpecs,
+} from '../../../../packages/blockspecs/src/computePorts';
+
+/** Compute 函数体派生的端口所需最小节点高度（用于输入/输出变多时自动扩高） */
+function computeMinHeight(block: unknown): number | undefined {
+  const rec = asRecord(block);
+  if (!rec || asString(rec.type) !== 'Compute') return undefined;
+  const params = asRecord(rec.params);
+  const body = params ? asString(params.body) : undefined;
+  if (body === undefined) return undefined;
+  const derived = computePortsFromBody(body);
+  if (!derived) return undefined;
+  return minNodeHeightForPorts(computePortSpecs(derived));
+}
+
+/** 仅当现有高度不足时向上扩展节点（底边保持不动，避免压到下方模块）；同步写入 view */
+function fitViewNodeToMinHeight(node: unknown, minHeight: number | undefined): void {
+  if (minHeight === undefined) return;
+  const rec = node as { h?: number; y?: number } | undefined;
+  if (!rec) return;
+  const oldH = typeof rec.h === 'number' && Number.isFinite(rec.h) ? rec.h : DEFAULT_NODE_HEIGHT;
+  if (minHeight <= oldH) return;
+  const oldY = typeof rec.y === 'number' && Number.isFinite(rec.y) ? rec.y : 0;
+  rec.h = minHeight;
+  rec.y = oldY - (minHeight - oldH);
+}
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
 
@@ -199,6 +228,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(asString(node.icon) ? { icon: asString(node.icon) } : {}),
             ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
           });
+          fitViewNodeToMinHeight(v.nodes![v.nodes!.length - 1], computeMinHeight(block));
         }
         break;
       }
@@ -245,6 +275,12 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const index = findViewNodeIndex(v, id);
           if (index < 0) continue;
           const node = v.nodes![index];
+          const beforeH =
+            typeof node.h === 'number' && Number.isFinite(node.h)
+              ? node.h
+              : DEFAULT_NODE_HEIGHT;
+          const beforeY =
+            typeof node.y === 'number' && Number.isFinite(node.y) ? node.y : 0;
           const x = asNumber(item.x);
           const y = asNumber(item.y);
           if (x !== undefined) node.x = x;
@@ -253,6 +289,17 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const h = asNumber(item.h);
           if (w !== undefined) node.w = w;
           if (h !== undefined) node.h = h;
+          // 端口变多而 view.h 尚未同步的旧节点：首次拖动/缩放时把高度扩到最小需求，
+          // 并把来自画布显示坐标的 y 对齐，避免选择器向上扩展导致拖动跳变。
+          const blockIndex = findBlockIndex(draft, id);
+          const minH =
+            blockIndex >= 0 ? computeMinHeight(draft.semantic.blocks[blockIndex]) : undefined;
+          if (minH !== undefined && (beforeH < minH || (h !== undefined && h < minH))) {
+            const oldDisplayY = beforeY - Math.max(0, minH - beforeH);
+            const displayY = y !== undefined ? y : oldDisplayY;
+            node.h = Math.max(minH, h ?? beforeH);
+            node.y = displayY;
+          }
         }
         if (points && stringField(payload, 'id', 'edgeId')) {
           const edgeId = stringField(payload, 'id', 'edgeId')!;
@@ -344,6 +391,13 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         if (cmd.kind === 'set-function-body' && payload.body !== undefined && key === undefined) {
           asWritableRecord(block.params).body = payload.body;
+        }
+        if (view) {
+          const v = ensureView(draft);
+          const viewIndex = findViewNodeIndex(v, id);
+          if (viewIndex >= 0) {
+            fitViewNodeToMinHeight(v.nodes![viewIndex], computeMinHeight(block));
+          }
         }
         break;
       }

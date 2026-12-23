@@ -180,7 +180,7 @@ describe('createInspector / 诊断定位', () => {
     });
     expect(commands.at(-1)).toEqual({
       kind: 'set-function-body',
-      target: 'semantic',
+      target: 'both',
       payload: { blockId: 'c1', body },
     });
     expect(backend.requests.at(-1)).toEqual({ blockId: 'c1', body });

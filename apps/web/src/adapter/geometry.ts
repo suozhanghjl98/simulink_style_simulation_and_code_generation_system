@@ -167,6 +167,24 @@ function sidePortYs(count: number, h: number): number[] {
 }
 
 /**
+ * 端口布局所需的最小节点高度：同侧端口按 2 个网格单位（40px）间隔并在上下各留
+ * 一格内边距，即 max(默认高度 80, 同侧最大端口数 × 40)。输入/输出变多时节点可据此自动长高。
+ */
+export function minNodeHeightForPorts(
+  ports: readonly PortSpec[],
+  baseHeight: number = DEFAULT_NODE_HEIGHT,
+): number {
+  let inCount = 0;
+  let outCount = 0;
+  for (const port of ports) {
+    if (port.direction === 'in') inCount += 1;
+    else if (port.direction === 'out') outCount += 1;
+  }
+  const maxSide = Math.max(1, inCount, outCount);
+  return Math.max(baseHeight, maxSide * 2 * GRID_SIZE);
+}
+
+/**
  * 端口锚点：`BlockSpec.ports` 的单一来源，绝不自定义端口名。
  * 入口在左边界 (x=0)、出口在右边界 (x=w)，纵向坐标全部落在网格点上；
  * 多输入/多输出同侧端口按 2 个网格单位（40px）间隔居中排布，

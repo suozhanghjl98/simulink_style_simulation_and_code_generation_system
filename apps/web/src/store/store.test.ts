@@ -687,3 +687,38 @@ describe('add-block 视图字段复制', () => {
     expect(store.getView()!.nodes!.find((item) => item.id === 'b9')?.icon).toBe('★');
   });
 });
+
+describe('Compute 端口变多时自动扩大节点尺寸', () => {
+  it('set-function-body（target=both）自动扩高并上移保持底边，一次撤销可复原', () => {
+    const store = createAppStore(mockDocument());
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'set-function-body',
+      target: 'both',
+      payload: { blockId: 'b2', body: 'def f(u, v, w):\n    return u' },
+    });
+    const node = store.getView()!.nodes!.find((item) => item.id === 'b2')!;
+    // 3 输入按 40px 间隔需要 120 高；原高 80、底边 280 保持不动 → 顶边上移到 160
+    expect(node.h).toBe(120);
+    expect(node.y).toBe(160);
+    expect(store.getHistory().undo).toHaveLength(1);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+  });
+
+  it('旧视图高度不足时 move-node 拖动把高度同步到最小需求，并按显示坐标落位', () => {
+    const doc = mockDocument();
+    doc.semantic.blocks.find((item) => item.id === 'b2')!.params = {
+      body: 'def f(u, v, w):\n    return u',
+    };
+    const store = createAppStore(doc);
+    store.dispatch({
+      kind: 'move-node',
+      target: 'view',
+      payload: { nodes: [{ id: 'b2', x: 120, y: 140 }] },
+    });
+    const node = store.getView()!.nodes!.find((item) => item.id === 'b2')!;
+    expect(node.h).toBe(120);
+    expect(node.y).toBe(140);
+  });
+});
