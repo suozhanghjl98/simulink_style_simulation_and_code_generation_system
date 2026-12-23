@@ -100,6 +100,37 @@ describe('parseBody：Python 函数定义 → 冻结 IR 结构', () => {
     expect(second.kind === 'binary' && second.op).toBe('||');
   });
 
+  it('Python 运算符：优先级、幂右结合、链式比较、not 与比较、// 非注释', () => {
+    const exprOf = (source: string) => {
+      const r = parseBody(source, makeCtx());
+      expect(r.violations).toEqual([]);
+      return (r.statements[0] as Extract<IRStatement, { kind: 'local_assign' }>).expr;
+    };
+    const negPow = exprOf('def f(u):\n    a = -u ** 2\n    return a');
+    expect(negPow).toMatchObject({ kind: 'unary', op: '-' });
+    expect((negPow as Extract<typeof negPow, { kind: 'unary' }>).arg).toMatchObject({ kind: 'binary', op: '^' });
+
+    const powPow = exprOf('def f():\n    a = 2 ** 3 ** 2\n    return a');
+    expect(powPow).toMatchObject({
+      kind: 'binary', op: '^',
+      right: { kind: 'binary', op: '^' },
+    });
+
+    const chain = exprOf('def f(u):\n    a = 0 < u < 1\n    return a');
+    expect(chain).toMatchObject({
+      kind: 'binary', op: '&&',
+      left: { kind: 'binary', op: '<' },
+      right: { kind: 'binary', op: '<' },
+    });
+
+    const notEq = exprOf('def f(u):\n    a = not u == 0\n    return a');
+    expect(notEq).toMatchObject({ kind: 'unary', op: '!', arg: { kind: 'binary', op: '==' } });
+
+    expect(exprOf('def f(u):\n    a = u % 3\n    return a')).toMatchObject({ kind: 'binary', op: '%' });
+    expect(exprOf('def f(u):\n    a = u//3\n    return a')).toMatchObject({ kind: 'binary', op: '//' });
+    expect(exprOf('def f(u):\n    a = u // 3\n    return a')).toMatchObject({ kind: 'binary', op: '//' });
+  });
+
   it('if/elif/else 与 for ... in range(...) 解析为冻结 IRStatement', () => {
     const r = parseBody(
       [

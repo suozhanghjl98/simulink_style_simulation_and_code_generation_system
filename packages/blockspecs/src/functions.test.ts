@@ -58,6 +58,16 @@ const EVAL_CASES: Record<string, EvalCases> = {
     negative: [c(-3, -12, 4), c(3, -12, -4)],
     boundary: [c(Infinity, 1, 0), c(-Infinity, -1, 0), c(NaN, 0, 0), c(0, 0, 3)],
   },
+  floordiv: {
+    positive: [c(2, 7, 3), c(3, 9, 3)],
+    negative: [c(-3, -7, 3), c(-4, 7, -2), c(2, -7, -3)],
+    boundary: [c(Infinity, 1, 0), c(-Infinity, -1, 0), c(NaN, 0, 0), c(0, 0, 3)],
+  },
+  mod: {
+    positive: [c(1, 7, 3), c(0, 9, 3)],
+    negative: [c(2, -7, 3), c(-1, -7, -3), c(-2, 7, -3)],
+    boundary: [c(NaN, 5, 0), c(NaN, 0, 0), c(NaN, Infinity, 2), c(0, -0, 3)],
+  },
   pow: {
     positive: [c(8, 2, 3), c(1, 7, 0)],
     negative: [c(0.25, 2, -2), c(-8, -2, 3)],
@@ -67,6 +77,21 @@ const EVAL_CASES: Record<string, EvalCases> = {
     positive: [c(-3, 3), c(-0.25, 0.25)],
     negative: [c(3, -3), c(1.5, -1.5)],
     boundary: [c(-0, 0), c(-Infinity, Infinity), c(NaN, NaN)],
+  },
+  and: {
+    positive: [c(3, 2, 3), c(2, 1, 2)],
+    negative: [c(-3, -2, -3), c(0, -2, 0), c(-5, 1, -5)],
+    boundary: [c(2, NaN, 2), c(0, 0, 5), c(-0, -0, 5), c(3, Infinity, 3)],
+  },
+  or: {
+    positive: [c(2, 2, 3), c(3, 0, 3)],
+    negative: [c(-2, -2, 3), c(-5, 0, -5), c(-2, -2, -3)],
+    boundary: [c(NaN, NaN, 5), c(5, -0, 5), c(Infinity, Infinity, 0)],
+  },
+  not: {
+    positive: [c(0, 3), c(0, 0.25)],
+    negative: [c(0, -3), c(0, -0.25)],
+    boundary: [c(1, 0), c(1, -0), c(0, NaN), c(0, Infinity), c(0, -Infinity)],
   },
   gain: {
     positive: [c(12, 3, 4), c(6, 3, 2)],
@@ -217,9 +242,9 @@ describe('FunctionSpec 注册表数据', () => {
     expect(new Set(FUNCTION_SPEC_IDS).size).toBe(FUNCTION_SPEC_IDS.length);
     expect(Object.keys(FUNCTION_SPECS)).toEqual([...FUNCTION_SPEC_IDS]);
     for (const op of [
-      'add', 'sub', 'mul', 'div', 'pow', 'neg', 'gain', 'min', 'max', 'sat', 'clamp',
+      'add', 'sub', 'mul', 'div', 'floordiv', 'mod', 'pow', 'neg', 'gain', 'min', 'max', 'sat', 'clamp',
       'sin', 'cos', 'tan', 'atan', 'atan2', 'sqrt', 'abs', 'exp', 'log', 'tanh', 'sign',
-      'mux', 'demux', 'lt', 'le', 'gt', 'ge', 'eq', 'ne', 'identity',
+      'mux', 'demux', 'lt', 'le', 'gt', 'ge', 'eq', 'ne', 'and', 'or', 'not', 'identity',
     ]) {
       expect(FUNCTION_SPEC_IDS).toContain(op);
     }

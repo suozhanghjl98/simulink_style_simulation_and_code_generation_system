@@ -71,7 +71,8 @@ function applyBinary(op: string, l: number, r: number): number | undefined {
     case '-': return l - r;
     case '*': return l * r;
     case '/': return r === 0 ? undefined : l / r;
-    case '%': return r === 0 ? undefined : l % r;
+    case '//': return r === 0 ? undefined : Math.floor(l / r);
+    case '%': return r === 0 ? undefined : l - r * Math.floor(l / r);
     case '^': return Math.pow(l, r);
     case '==': return l === r ? 1 : 0;
     case '!=': return l !== r ? 1 : 0;
@@ -79,8 +80,8 @@ function applyBinary(op: string, l: number, r: number): number | undefined {
     case '<=': return l <= r ? 1 : 0;
     case '>': return l > r ? 1 : 0;
     case '>=': return l >= r ? 1 : 0;
-    case '&&': return l !== 0 && r !== 0 ? 1 : 0;
-    case '||': return l !== 0 || r !== 0 ? 1 : 0;
+    case '&&': return l !== 0 ? r : l;
+    case '||': return l !== 0 ? l : r;
     default: return undefined;
   }
 }

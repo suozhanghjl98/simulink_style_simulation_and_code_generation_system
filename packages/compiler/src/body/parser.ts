@@ -15,6 +15,10 @@
  * 输入端口 = def 参数名；输出端口 = return 值列表（标识符返回名优先，否则 y / y1..）。
  * 内部依然只允许编译器常量、输入端口、局部临时变量与注册算子；禁止持久变量、
  * 递归、I/O、副作用与隐式时间访问。算子调用按 FunctionSpec 签名校验。
+ *
+ * 运算符按 Python 语义解析：+ - * / // % **（右结合、优先于一元负号）、
+ * 比较 == != < <= > >=（支持 a < b < c 链式）、and/or/not（not 低于比较）、
+ * 一元 + -；运算符符号到 FunctionSpec.id 的映射见 operators.ts。
  */
 import type { FunctionRegistry, IRExpr, IRStatement, ValueType } from '@ode/contracts';
 import { assignOutputNames } from '../../../blockspecs/src/computePorts';
@@ -96,16 +100,21 @@ const SIDE_EFFECT_NAMES = new Set([
 /** 疑似自递归的调用名 */
 const RECURSION_NAMES = new Set(['self', 'recurse', 'recursive', 'call']);
 
+const PREC_COMPARISON = 3;
+/** 二元运算符优先级（与 Python 对齐：or < and < 比较 < 加减 < 乘除余；** 由 parsePower 右结合处理） */
 const BINARY_PRECEDENCE: Readonly<Record<string, number>> = {
   '||': 1, 'or': 1,
   '&&': 2, 'and': 2,
   '==': 3, '!=': 3,
-  '<': 4, '<=': 4, '>': 4, '>=': 4,
+  '<': 3, '<=': 3, '>': 3, '>=': 3,
   '+': 5, '-': 5,
-  '*': 6, '/': 6, '%': 6,
-  '^': 7, '**': 7,
+  '*': 6, '/': 6, '//': 6, '%': 6,
 };
 
+/** 可链式书写（Python `a < b < c`）的比较运算符 */
+const CHAINED_COMPARISON_OPS = new Set(['==', '!=', '<', '<=', '>', '>=']);
+
+/** 参与比较结果的类型推断（含逻辑运算） */
 const COMPARISON_OPS = new Set(['==', '!=', '<', '<=', '>', '>=', '&&', '||']);
 
 /** 仅用于签名类型检查的静态类型推断；无类型信息时按 real 处理，避免误报 */
@@ -678,29 +687,59 @@ class Parser {
       const op = token.text;
       const prec = BINARY_PRECEDENCE[op];
       if (prec === undefined || prec < minPrec) break;
+      if (prec === PREC_COMPARISON && CHAINED_COMPARISON_OPS.has(op)) {
+        // Python 链式比较：a < b < c 等价于 (a < b) and (b < c)
+        left = this.parseComparisonChain(left);
+        continue;
+      }
       this.take();
       const right = this.parseExpr(prec + 1);
       let mapped = op;
       if (op === 'and') mapped = '&&';
       else if (op === 'or') mapped = '||';
-      else if (op === '**') mapped = '^';
       left = { kind: 'binary', op: mapped, left, right };
     }
     return left;
   }
 
+  private parseComparisonChain(first: IRExpr): IRExpr {
+    let previous = first;
+    let combined: IRExpr | undefined;
+    while (CHAINED_COMPARISON_OPS.has(this.peek().text)) {
+      const op = this.take().text;
+      const right = this.parseExpr(PREC_COMPARISON + 1);
+      const compare: IRExpr = { kind: 'binary', op, left: previous, right };
+      combined = combined === undefined
+        ? compare
+        : { kind: 'binary', op: '&&', left: combined, right: compare };
+      previous = right;
+    }
+    return combined ?? first;
+  }
+
   private parseUnary(): IRExpr {
     const t = this.peek();
     if (t.text === 'not') {
-      // Python 优先级：not 低于比较、高于 and/or
+      // Python 优先级：not 低于比较、高于 and/or；`not a == b` 即 not (a == b)
       this.take();
-      return { kind: 'unary', op: '!', arg: this.parseExpr(4) };
+      return { kind: 'unary', op: '!', arg: this.parseExpr(PREC_COMPARISON) };
     }
     if (t.text === '-' || t.text === '+' || t.text === '!') {
       this.take();
       return { kind: 'unary', op: t.text, arg: this.parseUnary() };
     }
-    return this.parsePrimary();
+    return this.parsePower();
+  }
+
+  /** 幂运算：右结合且优先级高于一元负号（`-2 ** 2 == -4`，`2 ** -1 == 0.5`） */
+  private parsePower(): IRExpr {
+    const base = this.parsePrimary();
+    if (this.at('**') || this.at('^')) {
+      this.take();
+      const exponent = this.parseUnary();
+      return { kind: 'binary', op: '^', left: base, right: exponent };
+    }
+    return base;
   }
 
   private parsePrimary(): IRExpr {

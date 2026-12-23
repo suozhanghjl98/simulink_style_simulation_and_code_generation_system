@@ -12,31 +12,10 @@
  *   input / constant —— 叶节点，不参与 slot 复用
  */
 import type { FunctionRegistry, IRExpr, IRStatement, OpNode, Period } from '@ode/contracts';
+import { resolveBinaryOperatorId, resolveUnaryOperatorId } from './operators';
 
 /** 速率推断（T05）之前的占位周期；T06/T08 会用真实 rateInfo 覆盖 */
 export const DEFAULT_BODY_PERIOD: Period = 'T_min';
-
-const BINARY_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  '+': ['add', 'plus'],
-  '-': ['sub', 'subtract', 'minus'],
-  '*': ['mul', 'multiply', 'times'],
-  '/': ['div', 'divide'],
-  '%': ['mod', 'rem', 'modulo'],
-  '^': ['pow', 'power'],
-  '==': ['eq'],
-  '!=': ['ne'],
-  '<': ['lt'],
-  '<=': ['le'],
-  '>': ['gt'],
-  '>=': ['ge'],
-  '&&': ['and'],
-  '||': ['or'],
-};
-const UNARY_ALIASES: Readonly<Record<string, readonly string[]>> = {
-  '-': ['neg', 'negate'],
-  '+': ['pos'],
-  '!': ['not'],
-};
 
 export interface NodeEmitContext {
   blockId: string;
@@ -108,17 +87,17 @@ export function emitOpNodes(
         return locals.get(expr.name) ?? `local.${expr.name}`;
       case 'unary': {
         const arg = exprRef(expr.arg);
-        const alias = (UNARY_ALIASES[expr.op] ?? []).find((a) => ctx.registry.has(a));
-        return alias
-          ? emit(alias, 'operator', [arg], 'unary')
+        const id = resolveUnaryOperatorId(expr.op, ctx.registry);
+        return id !== undefined
+          ? emit(id, 'operator', [arg], 'unary')
           : emit(`unary:${expr.op}`, 'statement', [arg], 'unary');
       }
       case 'binary': {
         const left = exprRef(expr.left);
         const right = exprRef(expr.right);
-        const alias = (BINARY_ALIASES[expr.op] ?? []).find((a) => ctx.registry.has(a));
-        return alias
-          ? emit(alias, 'operator', [left, right], 'binary')
+        const id = resolveBinaryOperatorId(expr.op, ctx.registry);
+        return id !== undefined
+          ? emit(id, 'operator', [left, right], 'binary')
           : emit(`binary:${expr.op}`, 'statement', [left, right], 'binary');
       }
       case 'call': {

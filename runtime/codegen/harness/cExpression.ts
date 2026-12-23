@@ -5,7 +5,7 @@
  *   real_t 数字字面量、v[N] / s->x_d[N] / s->zoh[N] / s->n / in->field / out->field、
  *   一元 +-!、二元 + - * / < > <= >= == != && ||、三元 ?:、括号，
  *   以及 FunctionSpec.codegenTemplate 用到的 <math.h> 函数
- *   (fmin/fmax/fabs/pow/sin/cos/tan/atan/atan2/sqrt/exp/log/tanh)。
+ *   (fmin/fmax/fabs/pow/floor/sin/cos/tan/atan/atan2/sqrt/exp/log/tanh)。
  *
  * 全部按 JS number（IEEE-754 binary64）求值，与 -ffp-contract=off -O0 -fno-fast-math
  * 的 C double 严格口径一致：不做 FMA 收缩、不做常量重排。
@@ -93,6 +93,7 @@ const MATH_FUNCTIONS: Record<string, (...args: number[]) => number> = {
   fmax: cFmax,
   fabs: Math.abs,
   pow: Math.pow,
+  floor: Math.floor,
   sin: Math.sin,
   cos: Math.cos,
   tan: Math.tan,

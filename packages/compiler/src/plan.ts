@@ -49,6 +49,7 @@ import type {
   TickTable,
 } from '@ode/contracts';
 import { FUNCTION_SPECS, FUNCTION_SPEC_IDS } from '../../blockspecs/src/functions';
+import { resolveBinaryOperatorId, resolveUnaryOperatorId } from './body/operators';
 
 /* ------------------------------------------------------------------ *
  * 图附加信息：Elaborated 未冻结的字段以可选结构读取，缺失时全部有确定性回退。
@@ -95,9 +96,6 @@ export function executionSequence(plan: ComputePlan): PlanExecutionPhase[] {
 
 /** 30 个 FunctionSpec.id；`nodes[].op` 只允许这些算子（statement 节点除外） */
 const REGISTERED_OPS: ReadonlySet<string> = new Set(FUNCTION_SPEC_IDS);
-const OP_ALIASES: Readonly<Record<string, string>> = Object.freeze({
-  '+': 'add', '*': 'mul', '/': 'div', '^': 'pow', '-': 'sub',
-});
 
 function operatorArity(op: string): number | undefined {
   return FUNCTION_SPECS[op]?.signature.arity;
@@ -175,8 +173,12 @@ function isPseudoNode(node: WorkNode): boolean {
 function normalizeNodeOp(node: WorkNode): { op: string; tokens: Operand[]; statement: boolean } {
   if (node.kind === 'statement') return { op: node.op, tokens: node.in, statement: true };
   let op = node.op;
-  if (op === '-' && node.in.length === 1) op = 'neg';
-  else if (OP_ALIASES[op] !== undefined) op = OP_ALIASES[op];
+  if (!REGISTERED_OPS.has(op)) {
+    const mapped = node.in.length === 1
+      ? resolveUnaryOperatorId(op)
+      : resolveBinaryOperatorId(op);
+    if (mapped !== undefined) op = mapped;
+  }
   if (!REGISTERED_OPS.has(op)) {
     // 非法 / 未知算子不发射为 op 节点语义：退化为 identity 保留值链，绝不污染注册表口径
     return { op: 'identity', tokens: node.in.slice(0, 1), statement: false };

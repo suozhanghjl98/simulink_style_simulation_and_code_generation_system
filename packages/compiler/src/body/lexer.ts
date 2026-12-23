@@ -77,7 +77,7 @@ export const BODY_KEYWORDS: ReadonlySet<string> = new Set([
   'throw',
 ]);
 
-const MULTI_CHAR_SYMBOLS = ['**', '<=', '>=', '==', '!='];
+const MULTI_CHAR_SYMBOLS = ['**', '//', '<=', '>=', '==', '!='];
 const PUNCTUATION = new Set([
   '(', ')', '[', ']', '{', '}', ';', ',', '.', ':',
   '+', '-', '*', '/', '%', '^', '!', '=', '<', '>', '&', '|', '~', '?',
@@ -173,12 +173,7 @@ export function tokenize(source: string): Token[] {
       }
       continue;
     }
-    // 行注释与块注释兼容：// 行注释、/* ... */ 块注释
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < n && source[i] !== '\n' && source[i] !== '\r') i += 1;
-      continue;
-    }
+    // 兼容旧式块注释 /* ... */；行注释统一使用 Python 风格 #，`//` 为整除运算符
     if (ch === '/' && source[i + 1] === '*') {
       const start = i;
       i += 2;

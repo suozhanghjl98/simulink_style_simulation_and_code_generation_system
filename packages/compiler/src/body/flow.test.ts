@@ -92,7 +92,7 @@ describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编�
   });
 
   it('条件含输入端口时生成通用分支并告警', () => {
-    const p = parse('def f(u):\n    if u > 0:\n        a = u\n    else://n        b = 1\n    return 0');
+    const p = parse('def f(u):\n    if u > 0:\n        a = u\n    else:  # n\n        b = 1\n    return 0');
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);
     expect(flow.unrolled).toBe(false);
     expect(flow.warningSeeds).toHaveLength(1);
@@ -115,7 +115,7 @@ describe('不可静态确定流程：W_DYNAMIC_FLOW 不阻断，IR 可继续编�
   });
 
   it('循环体槽位需求按分支取两条路径的最大值', () => {
-    const p = parse('def f(u):\n    for i in range(u):\n        if u > 0:\n            a = add(u, 1)\n            b = mul(a, 2)\n        else://n            c = u');
+    const p = parse('def f(u):\n    for i in range(u):\n        if u > 0:\n            a = add(u, 1)\n            b = mul(a, 2)\n        else:  # n\n            c = u');
     const loop = forOf(p.statements);
     expect(loopBodySlotDemand(loop.body)).toBe(5); // 条件 1 + max(4, 1)
     const flow = analyzeFlow(p.statements, ctx, p.nonStandardFor);

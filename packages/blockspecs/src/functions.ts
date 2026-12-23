@@ -3,8 +3,10 @@
  *
  * 单一来源：ID、签名、纯函数 eval、C99 codegenTemplate、数值类型规则。
  * 覆盖 02 号 1.2.2 受限函数体语法与 03 号 2.2 节允许的算子：
- *   算术 (+ - * / ^)、min/max、sat/clamp、三角 (sin/cos/tan/atan/atan2)、
- *   sqrt/abs/exp/log/tanh/sign、mux/demux、比较、gain/neg/identity。
+ *   算术 (+ - * / // % ^)、min/max、sat/clamp、三角 (sin/cos/tan/atan/atan2)、
+ *   sqrt/abs/exp/log/tanh/sign、mux/demux、比较 (eq/ne/lt/le/gt/ge)、
+ *   逻辑 (and/or/not，Python 真值语义)、gain/neg/identity。
+ *   运算符语义与 Python 对齐：`%` 为地板模（结果符号随除数）、`//` 为地板除。
  *
  * 模板占位符约定（供 T10/T13 只读消费）：`{0}`…`{n-1}`，n = signature.arity，
  * 0 基、序号无重复无缺号；同一占位符可在模板中出现多次（如 sat）。
@@ -70,6 +72,31 @@ function saturate(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x > hi ? hi : x;
 }
 
+/** Python 地板除：floor(a / b)；b == 0 时随 IEEE-754 产生 ±Infinity / NaN */
+function pyFloorDiv(a: number, b: number): number {
+  return Math.floor(a / b);
+}
+
+/** Python 取模：a - b * floor(a / b)，结果符号随除数；与 C 模板逐位一致 */
+function pyMod(a: number, b: number): number {
+  return a - b * Math.floor(a / b);
+}
+
+/** Python and：按真值短路语义返回操作数（左侧为假返回左侧，否则返回右侧） */
+function pyAnd(a: number, b: number): number {
+  return a !== 0 ? b : a;
+}
+
+/** Python or：按真值短路语义返回操作数（左侧为真返回左侧，否则返回右侧） */
+function pyOr(a: number, b: number): number {
+  return a !== 0 ? a : b;
+}
+
+/** Python not：真值取反，返回 0/1 */
+function pyNot(a: number): number {
+  return a !== 0 ? 0 : 1;
+}
+
 const BOOLEAN_OUTPUT: DefineOptions = {
   returns: 'boolean',
   promotion: 'real -> boolean (C int 0/1)，再隐式提升为 real_t',
@@ -82,8 +109,13 @@ const DEFINITIONS: readonly FunctionSpec[] = [
   define('sub', ['a', 'b'], (a, b) => a - b, '(({0}) - ({1}))'),
   define('mul', ['a', 'b'], (a, b) => a * b, '(({0}) * ({1}))'),
   define('div', ['a', 'b'], (a, b) => a / b, '(({0}) / ({1}))'),
+  define('floordiv', ['a', 'b'], pyFloorDiv, 'floor(({0}) / ({1}))'),
+  define('mod', ['a', 'b'], pyMod, '(({0}) - ({1}) * floor(({0}) / ({1})))'),
   define('pow', ['a', 'b'], (a, b) => Math.pow(a, b), 'pow(({0}), ({1}))'),
   define('neg', ['a'], (a) => -a, '(-({0}))'),
+  define('and', ['a', 'b'], pyAnd, '(({0}) != 0.0 ? ({1}) : ({0}))'),
+  define('or', ['a', 'b'], pyOr, '(({0}) != 0.0 ? ({0}) : ({1}))'),
+  define('not', ['a'], pyNot, '(({0}) != 0.0 ? 0.0 : 1.0)', BOOLEAN_OUTPUT),
   /** 1.2.4 示例中的 gain：第一操作数为信号，第二为编译器常量或输入 */
   define('gain', ['x', 'k'], (x, k) => x * k, '(({0}) * ({1}))'),
   define('min', ['a', 'b'], cFmin, 'fmin(({0}), ({1}))'),
