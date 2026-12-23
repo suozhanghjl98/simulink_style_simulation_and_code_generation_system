@@ -24,13 +24,18 @@ import type {
   BlockSpec,
   Command,
   Diagnostic,
+  Line,
   ModelDocument,
+  Semantic,
+  SemanticBlock,
   SolverConfig,
+  View,
 } from '@ode/contracts';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import {
   buildCanvasModel,
   createEditorAdapter,
+  defaultPortLabelsVisible,
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_COLUMNS,
@@ -44,9 +49,14 @@ import {
 } from './adapter';
 import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
 import {
+  createScopeStore,
   getAppStore,
   selectionStore,
+  validatePortLabelName,
   type AppStoreHandle,
+  type ScopeFrame,
+  type ScopeState,
+  type ScopeStore,
   type SelectionState,
 } from './store';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
@@ -64,6 +74,7 @@ import {
 import {
   RunController,
   createRunControlPanel,
+  solverSupportsAdaptiveRollback,
   type AckResult,
   type RunControlPanel,
 } from './ui/controls';
@@ -101,6 +112,20 @@ export interface AppServices {
   readonly route: RouteStore;
   readonly holder: AppHolder;
   readonly modelUi: ModelUiStore;
+  /** 子模块作用域导航（临时 UI 状态，不写入 ModelDocument） */
+  readonly navigation: ScopeStore;
+  /** 当前作用域栈（根为空数组） */
+  getScopeStack(): readonly ScopeFrame[];
+  /** 进入子模块实例（父级当前作用域中的 Subsystem 块） */
+  enterSubsystem(instanceId: string): boolean;
+  /** 面包屑切换：0 为根，n 为保留前 n 层子模块 */
+  jumpScope(depth: number): void;
+  /** 将选中普通块打包为子模块（原子命令，一次撤销） */
+  packSelection(): boolean;
+  /** 解包子模块实例（原子命令，一次撤销） */
+  unpackSubsystem(instanceId?: string): boolean;
+  /** 重命名当前子模块内的接口标签；非法/重名返回 false 并给出可读提示 */
+  renamePortLabel(blockId: string, rawName: string): boolean;
   addBlock(spec: BlockSpec): void;
   addBlockAt(spec: BlockSpec, position: { x: number; y: number }): string;
   duplicateBlock(id: string): string | undefined;
@@ -118,6 +143,139 @@ export interface AppServices {
   /** 读取并加载用户选择的工程文件；失败时保留当前文档并提示，返回是否成功 */
   loadProjectFile(file: Blob): Promise<boolean>;
   dispose(): void;
+}
+
+/* --------------------------- 子模块作用域辅助（纯函数） --------------------------- */
+
+interface ScopeProjection {
+  readonly definitionId?: string;
+  readonly blocks: SemanticBlock[];
+  readonly lines: Line[];
+  readonly view: View | undefined;
+  /** 以当前作用域为 blocks/lines 的文档投影（用于画布/布局/检查器） */
+  readonly projected: ModelDocument;
+}
+
+/** 文档 + 当前作用域定义 ID → 作用域投影（根作用域原样返回） */
+function scopeProjection(document: ModelDocument, definitionId: string | undefined): ScopeProjection {
+  if (!definitionId) {
+    return {
+      blocks: document.semantic.blocks,
+      lines: document.semantic.lines,
+      view: document.view,
+      projected: document,
+    };
+  }
+  const def = document.semantic.subsystems?.[definitionId];
+  if (!def) {
+    return {
+      blocks: document.semantic.blocks,
+      lines: document.semantic.lines,
+      view: document.view,
+      projected: document,
+    };
+  }
+  const semantic: Semantic = { ...document.semantic, blocks: def.blocks, lines: def.lines };
+  const view = document.view?.subsystems?.[definitionId];
+  return {
+    definitionId,
+    blocks: def.blocks,
+    lines: def.lines,
+    view,
+    projected: { ...document, semantic, view },
+  };
+}
+
+function stackDefinitionId(stack: readonly ScopeFrame[]): string | undefined {
+  return stack.length > 0 ? stack[stack.length - 1]?.definitionId : undefined;
+}
+
+/** 校验作用域栈：定义存在且实例链一致；返回可用的最长前缀 */
+function validScopePrefix(document: ModelDocument, stack: readonly ScopeFrame[]): ScopeFrame[] {
+  const valid: ScopeFrame[] = [];
+  let blocks = document.semantic.blocks;
+  for (const frame of stack) {
+    const def = document.semantic.subsystems?.[frame.definitionId];
+    if (!def) break;
+    const instance = blocks.find((block) => block.id === frame.instanceId);
+    if (!instance || instance.type !== 'Subsystem') break;
+    const params = instance.params as Record<string, unknown> | undefined;
+    if (String(params?.definition ?? '') !== frame.definitionId) break;
+    valid.push(frame);
+    blocks = def.blocks;
+  }
+  return valid;
+}
+
+function sameScopeStack(a: readonly ScopeFrame[], b: readonly ScopeFrame[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (frame, index) =>
+        frame.definitionId === b[index]?.definitionId && frame.instanceId === b[index]?.instanceId,
+    )
+  );
+}
+
+/** 定位块/连线所属作用域栈：根返回 []，子模块返回从根到该定义的完整栈 */
+function locateBlockScopeStack(
+  document: ModelDocument,
+  targetId: string,
+): readonly ScopeFrame[] | undefined {
+  if (!targetId) return undefined;
+  const search = (blocks: readonly SemanticBlock[], lines: readonly Line[], stack: ScopeFrame[]): ScopeFrame[] | undefined => {
+    if (lines.some((line) => line.id === targetId)) return stack;
+    for (const block of blocks) {
+      if (block.id === targetId) return stack;
+      if (block.type !== 'Subsystem') continue;
+      const params = block.params as Record<string, unknown> | undefined;
+      const defId = typeof params?.definition === 'string' ? params.definition : '';
+      const def = defId ? document.semantic.subsystems?.[defId] : undefined;
+      if (!def) continue;
+      const found = search(def.blocks, def.lines, [...stack, { definitionId: defId, instanceId: block.id }]);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return search(document.semantic.blocks, document.semantic.lines, []);
+}
+
+/** 当前作用域接口标签默认名称（in1/in2… 或 out1/out2…，在定义内输入输出合计唯一） */
+function nextPortLabelName(blocks: readonly SemanticBlock[], type: string): string {
+  const used = new Set<string>();
+  for (const block of blocks) {
+    if (block.type !== 'Inport' && block.type !== 'Outport') continue;
+    const params = block.params as Record<string, unknown> | undefined;
+    if (typeof params?.name === 'string') used.add(params.name.trim());
+  }
+  const prefix = type === 'Inport' ? 'in' : 'out';
+  let index = 1;
+  while (used.has(`${prefix}${String(index)}`)) index += 1;
+  return `${prefix}${String(index)}`;
+}
+
+/** 当前作用域面包屑：根标签用文档名称/主模型，子级回退实例 view label → 定义名 → 定义/实例 ID */
+function scopeCrumbs(
+  document: ModelDocument,
+  stack: readonly ScopeFrame[],
+): ReadonlyArray<{ readonly label: string; readonly depth: number }> {
+  const rawRootName = (document.name ?? '').trim();
+  const rootName =
+    rawRootName && rawRootName.toLowerCase() !== 'untitled' ? rawRootName : '主模型';
+  const crumbs: Array<{ label: string; depth: number }> = [
+    { label: rootName, depth: 0 },
+  ];
+  stack.forEach((frame, index) => {
+    const def = document.semantic.subsystems?.[frame.definitionId];
+    const parentView =
+      index === 0 ? document.view : document.view?.subsystems?.[stack[index - 1]?.definitionId ?? ''];
+    const node = (parentView?.nodes ?? []).find((item) => item.id === frame.instanceId);
+    const instanceLabel = typeof node?.label === 'string' ? node.label.trim() : '';
+    const defName = typeof def?.name === 'string' ? def.name.trim() : '';
+    const label = instanceLabel || defName || frame.definitionId || frame.instanceId;
+    crumbs.push({ label, depth: index + 1 });
+  });
+  return crumbs;
 }
 
 /** 通道地址由当前页面地址派生，避免内嵌任何主机/端口配置 */
@@ -188,9 +346,18 @@ function occupiedRects(document: ModelDocument, registry: BlockRegistry): RectLi
 
 function usedBlockIds(document: ModelDocument): Set<string> {
   const ids = new Set<string>();
+  // 块 ID 在整份文档（根 + 所有子模块定义）内全局唯一；视图节点 ID 一并避让
   for (const block of document.semantic.blocks) ids.add(block.id);
+  for (const def of Object.values(document.semantic.subsystems ?? {})) {
+    for (const block of def.blocks) ids.add(block.id);
+  }
   for (const node of document.view?.nodes ?? []) {
     if (node && typeof node.id === 'string') ids.add(node.id);
+  }
+  for (const view of Object.values(document.view?.subsystems ?? {})) {
+    for (const node of view?.nodes ?? []) {
+      if (node && typeof node.id === 'string') ids.add(node.id);
+    }
   }
   return ids;
 }
@@ -308,6 +475,7 @@ export function createAppServices(
     lastSyncedBody = body;
   }
   const modelUi = createModelUiStore();
+  const navigation = createScopeStore();
 
   /* --------------------------- 短暂提示（notice） --------------------------- */
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -328,6 +496,146 @@ export function createAppServices(
       noticeTimer = undefined;
       modelUi.clearNotice();
     }, 3000);
+  };
+
+  const currentScopeId = (): string | undefined => stackDefinitionId(navigation.getState().stack);
+  const currentProjection = (document: ModelDocument = store.getDocument()): ScopeProjection =>
+    scopeProjection(document, currentScopeId());
+
+  const clearSelectionAndFocus = (): void => {
+    adapter.setScope?.(currentScopeId());
+    adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+    selectionStore.getState().clear();
+  };
+
+  /** 作用域切换后的统一重绘：更新适配器作用域、清空选择/检查器与激活诊断 */
+  const applyScopeChange = (): void => {
+    adapter.setScope?.(currentScopeId());
+    adapter.render(store.getDocument());
+    adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+    selectionStore.getState().clear();
+    modelUi.setState({ activeDiagnostic: undefined, notice: undefined });
+  };
+
+  /** 文档变更后校验作用域栈：定义/实例被删除（删除、解包、撤销等）时安全回退根作用域 */
+  const reconcileScope = (document: ModelDocument): void => {
+    const stack = navigation.getState().stack;
+    if (stack.length === 0) return;
+    const valid = validScopePrefix(document, stack);
+    if (valid.length !== stack.length) navigation.getState().setStack(valid);
+  };
+
+  /** 进入子模块实例：父级当前作用域中必须是有效 Subsystem 实例 */
+  const enterSubsystem = (instanceId: string): boolean => {
+    if (typeof instanceId !== 'string' || instanceId.length === 0) return false;
+    const document = store.getDocument();
+    const projection = currentProjection(document);
+    const block = projection.blocks.find((item) => item.id === instanceId);
+    if (!block || block.type !== 'Subsystem') return false;
+    const params = block.params as Record<string, unknown> | undefined;
+    const definitionId = typeof params?.definition === 'string' ? params.definition : '';
+    if (!definitionId || !document.semantic.subsystems?.[definitionId]) return false;
+    const before = navigation.getState().stack;
+    navigation.getState().enter(definitionId, instanceId);
+    if (sameScopeStack(before, navigation.getState().stack)) return false;
+    return true;
+  };
+
+  /** 重命名当前子模块内的接口标签：轻量校验 + 原子命令（同步更新父级连线） */
+  const renamePortLabel = (blockId: string, rawName: string): boolean => {
+    const document = store.getDocument();
+    let definitionId: string | undefined;
+    for (const [defId, def] of Object.entries(document.semantic.subsystems ?? {})) {
+      if (def.blocks.some((block) => block.id === blockId)) {
+        definitionId = defId;
+        break;
+      }
+    }
+    if (!definitionId) {
+      showNotice('只能重命名子模块内的输入/输出标签');
+      return false;
+    }
+    const check = validatePortLabelName(document, definitionId, blockId, rawName);
+    if (!check.ok || check.name === undefined) {
+      showNotice(check.message ?? '端口名称非法');
+      return false;
+    }
+    const existing = document.semantic.subsystems?.[definitionId]?.blocks.find((b) => b.id === blockId);
+    const params = existing?.params as Record<string, unknown> | undefined;
+    if (String(params?.name ?? '') === check.name) {
+      clearNotice();
+      return true;
+    }
+    store.dispatch({
+      kind: 'set-port-label',
+      target: 'semantic',
+      scope: definitionId,
+      payload: { blockId, name: check.name },
+    });
+    clearNotice();
+    return true;
+  };
+
+  const packSelection = (): boolean => {
+    const document = store.getDocument();
+    const projection = currentProjection(document);
+    const selectedIds = selectionStore.getState().selectedIds;
+    if (selectedIds.length === 0) {
+      showNotice('请先选择要打包的模块');
+      return false;
+    }
+    const selected = selectedIds
+      .map((id) => projection.blocks.find((block) => block.id === id))
+      .filter((block): block is SemanticBlock => block !== undefined);
+    if (selected.length === 0) {
+      showNotice('请先选择要打包的模块');
+      return false;
+    }
+    if (selected.some((block) => block.type === 'Inport' || block.type === 'Outport')) {
+      showNotice('输入/输出标签不能打包为子模块');
+      return false;
+    }
+    const usedDefs = new Set(Object.keys(document.semantic.subsystems ?? {}));
+    let index = 1;
+    while (usedDefs.has(`sub-${String(index)}`)) index += 1;
+    const definitionId = `sub-${String(index)}`;
+    const instanceId = nextBlockId('Subsystem', document);
+    const defId = projection.definitionId;
+    const payload: Record<string, unknown> = {
+      ids: selected.map((block) => block.id),
+      definitionId,
+      instanceId,
+    };
+    store.dispatch({
+      kind: 'pack-subsystem',
+      target: 'both',
+      payload,
+      ...(defId !== undefined ? { scope: defId } : {}),
+    });
+    syncSelection([instanceId]);
+    clearNotice();
+    return true;
+  };
+
+  const unpackSubsystem = (instanceId?: string): boolean => {
+    const document = store.getDocument();
+    const projection = currentProjection(document);
+    const id = instanceId ?? selectionStore.getState().selectedIds[0];
+    const block = id ? projection.blocks.find((item) => item.id === id) : undefined;
+    if (!block || block.type !== 'Subsystem') {
+      showNotice('请选择一个子模块实例');
+      return false;
+    }
+    const defId = projection.definitionId;
+    store.dispatch({
+      kind: 'unpack-subsystem',
+      target: 'both',
+      payload: { id: block.id },
+      ...(defId !== undefined ? { scope: defId } : {}),
+    });
+    syncSelection([]);
+    clearNotice();
+    return true;
   };
 
   const plotWorkspace = createPlotWorkspaceStore();
@@ -468,7 +776,9 @@ export function createAppServices(
       scope.configure(next.semantic);
       plotWorkspace.syncCatalog(scope.getCatalog());
     }),
-    store.subscribe(() => {
+    store.subscribe((next) => {
+      // 文档变更后校验作用域栈：当前定义/实例被删除（撤销、解包等）时安全回退
+      reconcileScope(next);
       // 任何成功的文档变更（如成功连线/移动/编辑）都清除旧提示
       clearNotice();
       const nextHash = store.getSemanticHash();
@@ -478,6 +788,21 @@ export function createAppServices(
       modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
     }),
   ];
+  // 作用域导航（面包屑/双击/诊断定位）变化：重绘本作用域并清空选择与检查器
+  off.push(
+    navigation.subscribe(() => {
+      applyScopeChange();
+    }),
+  );
+  // 双击子模块实例折成的 enter-subsystem 命令：仅临时 UI 状态，不写文档
+  off.push(
+    adapter.subscribe((cmd) => {
+      if (cmd.kind !== 'enter-subsystem') return;
+      const payload = (cmd.payload ?? {}) as Record<string, unknown>;
+      const id = typeof payload.id === 'string' ? payload.id : '';
+      if (id) enterSubsystem(id);
+    }),
+  );
   let noticeSubscription: (() => void) | undefined;
   const resubscribeAdapterNotice = (): void => {
     noticeSubscription?.();
@@ -510,24 +835,33 @@ export function createAppServices(
   const addBlockAt = (spec: BlockSpec, position: { x: number; y: number }): string => {
     clearNotice();
     const current = store.getDocument();
+    const projection = currentProjection(current);
     const id = nextBlockId(spec.id, current);
-    const occupied = occupiedRects(current, registry);
+    const occupied = occupiedRects(projection.projected, registry);
     const desired = { x: quantizeToGrid(position.x), y: quantizeToGrid(position.y) };
     const slot = nearestFreeSlot(
       desired,
       DEFAULT_NODE_WIDTH,
       DEFAULT_NODE_HEIGHT,
       occupied,
-      () => freeGridSlot(store.getDocument(), registry),
+      () => freeGridSlot(projection.projected, registry),
     );
+    let params: Record<string, unknown> = {};
+    if (spec.id === 'Inport' || spec.id === 'Outport') {
+      // 接口标签默认名称在定义内输入输出合计唯一：in1/in2… 或 out1/out2…
+      const name = nextPortLabelName(projection.blocks, spec.id);
+      params = { name };
+    }
+    const defId = projection.definitionId;
     const cmd: Command = {
       kind: 'add-block',
       target: 'both',
       payload: {
         id,
-        block: { id, type: spec.id, params: {} },
+        block: { id, type: spec.id, params },
         node: { x: slot.x, y: slot.y },
       },
+      ...(defId !== undefined ? { scope: defId } : {}),
     };
     store.dispatch(cmd);
     syncSelection([id]);
@@ -536,13 +870,14 @@ export function createAppServices(
 
   const duplicateBlock = (sourceId: string): string | undefined => {
     const current = store.getDocument();
-    const source = current.semantic.blocks.find((block) => block.id === sourceId);
+    const projection = currentProjection(current);
+    const source = projection.blocks.find((block) => block.id === sourceId);
     if (!source) return undefined;
     const spec = registry.get(String(source.type));
     if (!spec) return undefined;
-    const canvas = buildCanvasModel(current.semantic, current.view, registry);
+    const canvas = buildCanvasModel(projection.projected.semantic, projection.projected.view, registry);
     const sourceNode = canvas.nodes.find((node) => node.id === sourceId);
-    const viewNode = (current.view?.nodes ?? []).find((node) => node.id === sourceId);
+    const viewNode = (projection.view?.nodes ?? []).find((node) => node.id === sourceId);
     const originX = quantizeToGrid(sourceNode?.x ?? viewNode?.x ?? 0);
     const originY = quantizeToGrid(sourceNode?.y ?? viewNode?.y ?? 0);
     const width = Math.max(
@@ -569,11 +904,13 @@ export function createAppServices(
       viewNode?.icon ?? (typeof sourceNode?.data?.icon === 'string' ? sourceNode.data.icon : undefined);
     const collapsedRaw = viewNode?.collapsed ?? sourceNode?.data?.collapsed;
     const collapsed = typeof collapsedRaw === 'boolean' ? collapsedRaw : undefined;
+    const portLabelsVisible =
+      typeof viewNode?.portLabelsVisible === 'boolean' ? viewNode.portLabelsVisible : undefined;
 
     const desired = { x: quantizeToGrid(originX + width + GRID_SIZE), y: originY };
-    const occupied = occupiedRects(current, registry);
+    const occupied = occupiedRects(projection.projected, registry);
     const slot = nearestFreeSlot(desired, width, height, occupied, () =>
-      freeGridSlot(store.getDocument(), registry),
+      freeGridSlot(projection.projected, registry),
     );
 
     const node: Record<string, unknown> = { x: slot.x, y: slot.y, w: width, h: height };
@@ -581,6 +918,27 @@ export function createAppServices(
     if (style !== undefined && style.length > 0) node.style = style;
     if (icon !== undefined && icon.length > 0) node.icon = icon;
     if (collapsed !== undefined) node.collapsed = collapsed;
+    if (portLabelsVisible !== undefined) node.portLabelsVisible = portLabelsVisible;
+
+    const defId = projection.definitionId;
+    const scopeField = defId !== undefined ? { scope: defId } : {};
+    if (source.type === 'Subsystem') {
+      // 复制子模块：深拷贝定义树与内部视图，得到独立定义/实例（P0 每个定义只属于一个实例）
+      const cmd: Command = {
+        kind: 'clone-subsystem',
+        target: 'both',
+        payload: {
+          sourceId,
+          id: newId,
+          node,
+        },
+        ...scopeField,
+      };
+      store.dispatch(cmd);
+      syncSelection([newId]);
+      clearNotice();
+      return newId;
+    }
 
     const cmd: Command = {
       kind: 'add-block',
@@ -590,6 +948,7 @@ export function createAppServices(
         block: { id: newId, type: source.type, params: cloneValue(source.params ?? {}) },
         node,
       },
+      ...scopeField,
     };
     store.dispatch(cmd);
     syncSelection([newId]);
@@ -660,8 +1019,12 @@ export function createAppServices(
   /** 应用新工程：替换文档、清空历史/选择/诊断、作废后端同步缓存并切回建模页 */
   const applyLoadedProject = (next: ModelDocument): void => {
     clearNotice();
+    // 加载工程后回到主模型作用域（当前层级只是临时 UI 状态，不写入工程文件）
+    navigation.getState().reset();
+    adapter.setScope?.(undefined);
     resetSelectionForProject();
     store.reset(next);
+    adapter.render(next);
     // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
     lastSyncedBody = '';
     modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
@@ -721,8 +1084,20 @@ export function createAppServices(
     document: doc,
     holder,
     modelUi,
+    navigation,
+    getScopeStack() {
+      return navigation.getState().stack;
+    },
+    enterSubsystem,
+    jumpScope(depth: number) {
+      navigation.getState().jumpToDepth(depth);
+    },
+    packSelection,
+    unpackSubsystem,
+    renamePortLabel,
     addBlock(spec) {
-      const slot = freeGridSlot(store.getDocument(), registry);
+      const projection = currentProjection();
+      const slot = freeGridSlot(projection.projected, registry);
       addBlockAt(spec, slot);
     },
     addBlockAt,
@@ -747,6 +1122,13 @@ export function createAppServices(
     selectDiagnostic(diagnostic) {
       const origin = diagnostic.origin ?? {};
       const targetId = origin.blockId ?? origin.nodeId ?? origin.lineId;
+      // 诊断回映到源作用域：目标位于子模块定义内部时自动切换面包屑层级后再定位
+      if (targetId) {
+        const located = locateBlockScopeStack(store.getDocument(), targetId);
+        if (located && !sameScopeStack(located, navigation.getState().stack)) {
+          navigation.getState().setStack(located);
+        }
+      }
       const target = targetId ? adapter.locate(targetId) : undefined;
       if (!target) {
         modelUi.setState({ activeDiagnostic: diagnostic });
@@ -846,6 +1228,10 @@ function useModelUi(services: AppServices): ModelUiState {
   return useSyncExternalStore(services.modelUi.subscribe, services.modelUi.getState);
 }
 
+function useScopeState(services: AppServices): ScopeState {
+  return useSyncExternalStore(services.navigation.subscribe, services.navigation.getState);
+}
+
 /** 键盘快捷键不拦截输入类焦点 */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
@@ -919,12 +1305,51 @@ const COMPILE_STATUS_TEXT: Record<CompileStatus, string> = {
   failed: '编译失败',
 };
 
+/** 作用域地址栏（面包屑）：主模型 / 子模块 / …；点击任意一级切换当前编辑层级 */
+function ScopeAddressBar(props: { services: AppServices }): ReactElement {
+  const { services } = props;
+  const current = useCurrentDocument(services.store);
+  const scope = useScopeState(services);
+  const crumbs = scopeCrumbs(current, scope.stack);
+  const lastDepth = crumbs.length - 1;
+  return createElement(
+    'nav',
+    {
+      className: 'scope-address-bar',
+      'data-testid': 'scope-address-bar',
+      'aria-label': '当前作用域',
+    },
+    createElement('span', { className: 'scope-address-title' }, '作用域'),
+    ...crumbs.flatMap((crumb, index) => {
+      const isCurrent = index === lastDepth;
+      const item = createElement(
+        'button',
+        {
+          key: `crumb-${String(crumb.depth)}`,
+          type: 'button',
+          className: `scope-crumb${isCurrent ? ' is-current' : ''}`,
+          'data-testid': `scope-crumb-${String(crumb.depth)}`,
+          'data-depth': String(crumb.depth),
+          ...(isCurrent ? { 'aria-current': 'location' } : {}),
+          title: isCurrent ? '当前作用域' : '切换到此层级',
+          onClick: () => services.jumpScope(crumb.depth),
+        },
+        crumb.label,
+      );
+      return index === 0
+        ? [item]
+        : [createElement('span', { key: `sep-${String(index)}`, className: 'scope-sep', 'aria-hidden': true }, '/'), item];
+    }),
+  );
+}
+
 /** 建模页工具条：撤销/重做/删除选中连线/复制模块/编译 + 状态与诊断计数 */
 function ModelToolbar(props: { services: AppServices }): ReactElement {
   const { services } = props;
   // 订阅文档、选中态与编译 UI 状态，确保按钮 disabled/状态文本随变化刷新
-  useCurrentDocument(services.store);
+  const currentDocument = useCurrentDocument(services.store);
   const selection = useSelectionState();
+  const scope = useScopeState(services);
   const ui = useModelUi(services);
   const history = services.store.getHistory();
   const canUndo = history.undo.length > 0;
@@ -932,6 +1357,17 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
   const canDelete = selection.selectedEdgeIds.length > 0 || selection.selectedIds.length > 0;
   const selectedBlockId = selection.selectedIds[0];
   const compiling = ui.compile === 'compiling';
+  const projection = scopeProjection(currentDocument, stackDefinitionId(scope.stack));
+  const selectedBlocks = selection.selectedIds
+    .map((id) => projection.blocks.find((block) => block.id === id))
+    .filter((block): block is SemanticBlock => block !== undefined);
+  const selectedHasLabel = selectedBlocks.some(
+    (block) => block.type === 'Inport' || block.type === 'Outport',
+  );
+  const canPack = selection.selectedIds.length > 0 && selectedBlocks.length > 0 && !selectedHasLabel;
+  const singleBlock = selection.selectedIds.length === 1 ? selectedBlocks[0] : undefined;
+  const canEnter = singleBlock?.type === 'Subsystem';
+  const canUnpack = canEnter;
 
   return createElement(
     'div',
@@ -989,6 +1425,45 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         },
       },
       '复制模块',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'pack-subsystem-button',
+        disabled: !canPack,
+        title: selectedHasLabel ? '输入/输出标签不能打包为子模块' : '将选中的模块与内部连线打包为子模块',
+        onClick: () => services.packSelection(),
+      },
+      '打包为子模块',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'enter-subsystem-button',
+        disabled: !canEnter,
+        title: '进入选中的子模块内部编辑',
+        onClick: () => {
+          const id = selectionStore.getState().selectedIds[0];
+          if (id) services.enterSubsystem(id);
+        },
+      },
+      '进入子模块',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'unpack-subsystem-button',
+        disabled: !canUnpack,
+        title: '解包选中的子模块，将内部块与连线还原到当前作用域',
+        onClick: () => {
+          const id = selectionStore.getState().selectedIds[0];
+          if (id) services.unpackSubsystem(id);
+        },
+      },
+      '解包子模块',
     ),
     createElement(
       'button',
@@ -1094,26 +1569,52 @@ function ModelDiagnosticsPanel(props: { services: AppServices }): ReactElement {
 function InspectorHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const current = useCurrentDocument(services.store);
+  const scope = useScopeState(services);
   const selected = useSelectedIds();
   const activeDiagnostic = useSyncExternalStore(
     services.modelUi.subscribe,
     () => services.modelUi.getState().activeDiagnostic,
   );
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const portLabelInputRef = useRef<HTMLInputElement | null>(null);
   const blockId = selected[0];
+  const defId = stackDefinitionId(scope.stack);
+  const projection = scopeProjection(current, defId);
   const block = blockId
-    ? current.semantic.blocks.find((item) => item.id === blockId)
+    ? projection.blocks.find((item) => item.id === blockId)
     : undefined;
   const spec = block ? services.registry.get(String(block.type)) : undefined;
-  const label = blockId
-    ? current.view?.nodes?.find((node) => node.id === blockId)?.label ?? ''
-    : '';
-  const latest = useRef<{ params: Record<string, unknown>; label: string; hasBlock: boolean }>({
+  const isPortLabel = block?.type === 'Inport' || block?.type === 'Outport';
+  const viewNode = blockId
+    ? projection.view?.nodes?.find((node) => node.id === blockId)
+    : undefined;
+  const label = viewNode?.label ?? '';
+  const portLabelName =
+    block && isPortLabel && typeof (block.params as Record<string, unknown>)?.name === 'string'
+      ? String((block.params as Record<string, unknown>).name)
+      : '';
+  const portLabelsVisible = block
+    ? typeof viewNode?.portLabelsVisible === 'boolean'
+      ? viewNode.portLabelsVisible
+      : defaultPortLabelsVisible(String(block.type), spec)
+    : true;
+  const latest = useRef<{
+    params: Record<string, unknown>;
+    label: string;
+    portLabelName: string;
+    hasBlock: boolean;
+  }>({
     params: {},
     label: '',
+    portLabelName: '',
     hasBlock: false,
   });
-  latest.current = { params: block?.params ?? {}, label, hasBlock: block !== undefined };
+  latest.current = {
+    params: block?.params ?? {},
+    label,
+    portLabelName,
+    hasBlock: block !== undefined,
+  };
 
   // 仅在 services / blockId / spec 变化时创建或销毁检查器
   useEffect(() => {
@@ -1126,12 +1627,39 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       return;
     }
     host.removeAttribute('data-empty');
+    const scopeField = defId !== undefined ? { scope: defId } : {};
+    // 接口标签名称走专用原子命令（重命名同步更新父级连线、重名校验提示），
+    // 因此检查器参数面板不重复渲染标签的 name/order 字段。
+    const isLabelBlock = block?.type === 'Inport' || block?.type === 'Outport';
+    const inspectorSpec =
+      isLabelBlock && spec
+        ? {
+            ...spec,
+            params: {
+              ...spec.params,
+              properties: {},
+              required: [],
+            },
+          }
+        : spec;
+    if (!inspectorSpec) return;
     const inspector = createInspector({
-      spec,
+      spec: inspectorSpec,
       blockId,
       params: { ...snapshot.params },
       adapter: services.adapter,
-      dispatch: (cmd: Command) => services.store.dispatch(cmd),
+      dispatch: (cmd: Command) => {
+        if (isLabelBlock && cmd.kind === 'set-param') {
+          const payload = (cmd.payload ?? {}) as Record<string, unknown>;
+          const params = (payload.params ?? {}) as Record<string, unknown>;
+          const nextName = typeof params.name === 'string' ? params.name : undefined;
+          if (nextName !== undefined) {
+            services.renamePortLabel(blockId, nextName);
+            return;
+          }
+        }
+        services.store.dispatch(cmd);
+      },
       document: services.document,
       label: snapshot.label,
       onLabelChange: (value: string) => {
@@ -1139,16 +1667,51 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           kind: 'set-label',
           target: 'view',
           payload: { id: blockId, label: value },
+          ...scopeField,
+        });
+      },
+      portLabelsVisible,
+      onPortLabelsChange: (visible: boolean) => {
+        services.store.dispatch({
+          kind: 'set-port-labels',
+          target: 'view',
+          payload: { id: blockId, visible },
+          ...scopeField,
         });
       },
     });
+    if (isLabelBlock) {
+      const doc = services.document;
+      const field = doc.createElement('label');
+      field.setAttribute('data-testid', 'port-label-field');
+      field.textContent = '端口名称';
+      const input = doc.createElement('input');
+      input.type = 'text';
+      input.setAttribute('data-testid', 'port-label-input');
+      input.setAttribute('name', 'portName');
+      input.placeholder = 'in1';
+      input.value = snapshot.portLabelName;
+      input.addEventListener('input', () => {
+        const trimmed = input.value.trim();
+        const ok = services.renamePortLabel(blockId, input.value);
+        if (!ok) {
+          input.value = latest.current.portLabelName;
+        } else if (trimmed !== input.value) {
+          input.value = trimmed;
+        }
+      });
+      field.appendChild(input);
+      inspector.element.appendChild(field);
+      portLabelInputRef.current = input;
+    }
     host.appendChild(inspector.element);
     services.holder.inspector = inspector;
     return () => {
+      portLabelInputRef.current = null;
       if (services.holder.inspector === inspector) services.holder.inspector = undefined;
       inspector.dispose();
     };
-  }, [services, blockId, spec]);
+  }, [services, blockId, spec, defId]);
 
   // 外部回写参数：同值 no-op，不重建、不失焦
   useEffect(() => {
@@ -1163,6 +1726,22 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (!inspector || !blockId) return;
     inspector.setLabel(label);
   }, [services, blockId, label]);
+
+  // 外部回写端口标签可见性（撤销/重做或切换模块）
+  useEffect(() => {
+    const inspector = services.holder.inspector;
+    if (!inspector || !blockId) return;
+    inspector.setPortLabelsVisible(portLabelsVisible);
+  }, [services, blockId, portLabelsVisible]);
+
+  // 外部回写接口标签名称（撤销/重做/原子重命名后同步输入框；聚焦时不打断输入）
+  useEffect(() => {
+    const input = portLabelInputRef.current;
+    if (!input || !isPortLabel) return;
+    if (input.value !== portLabelName && services.document.activeElement !== input) {
+      input.value = portLabelName;
+    }
+  }, [services, isPortLabel, portLabelName]);
 
   // 激活诊断：目标块匹配当前检查器且定位成功时高亮字段/字符区间并滚动可见
   useEffect(() => {
@@ -1379,6 +1958,8 @@ function AppHeader(props: {
 /** 建模页：块库 / 受控画布（工具条 + 提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
+  const scope = useScopeState(services);
+  const inSubsystemScope = scope.stack.length > 0;
 
   useEffect(() => {
     const view =
@@ -1431,12 +2012,18 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '块库'),
-      createElement(Palette, { registry: services.registry, onAdd: services.addBlock }),
+      createElement(Palette, {
+        registry: services.registry,
+        onAdd: services.addBlock,
+        interfaceScope: inSubsystemScope,
+        onAddInterface: (spec: BlockSpec) => services.addBlock(spec),
+      }),
     ),
     createElement(
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '受控画布'),
+      createElement(ScopeAddressBar, { services }),
       createElement(ModelToolbar, { services }),
       createElement(ModelNotice, { services }),
       createElement(CanvasHost, { services }),
@@ -1476,6 +2063,11 @@ function ModelSummary(props: { current: ModelDocument }): ReactElement {
     ['离散步长 h', stepSummary],
     ['容差 AbsTol / RelTol', `${String(config?.solver?.absTol ?? config?.solver?.tolerance ?? '-')} / ${String(config?.solver?.relTol ?? '-')}`],
     ['最小 / 最大步长', `${String(config?.solver?.minStep ?? '-')} / ${String(config?.solver?.maxStep ?? '-')}`],
+    ['自适应回退', !solverSupportsAdaptiveRollback(String(config?.solver?.type))
+      ? '不适用（非自适应求解器）'
+      : config?.solver?.adaptiveRollback === false
+        ? '禁用（按 MaxStep 定步长推进）'
+        : '启用'],
     ['停止时间', String(config?.solver?.stop ?? '-')],
     ['观测器', probes.length ? probes.map((probe) => `${probe.name || probe.signal}${probe.group ? `[${probe.group}]` : ''}`).join('、') : '(无)'],
     ['输入边界', (current.semantic.boundaries?.inputs ?? []).length ? (current.semantic.boundaries?.inputs ?? []).join('、') : '(无)'],

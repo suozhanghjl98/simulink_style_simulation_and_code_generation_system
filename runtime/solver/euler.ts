@@ -298,6 +298,8 @@ export class EulerSolver {
   readonly minStep: number;
   readonly maxStep: number;
   readonly order: number;
+  /** 自适应求解器是否允许试探步拒绝/回退；关闭后按 maxStep 定步长推进 */
+  readonly adaptiveRollback: boolean;
   readonly solverStats: SolverStats = { acceptedSteps: 0, rejectedSteps: 0, substeps: 0 };
 
   private readonly continuousEval?: ComputePlanEval;
@@ -338,6 +340,7 @@ export class EulerSolver {
     const tickH = tick?.h ?? plan.solverConfig.h;
     this.method = cfg.type === 'fixed-step-euler' ? 'euler' : (cfg.type as SolverMethod);
     this.order = clampNumber(Math.trunc(typeof cfg.order === 'number' && Number.isFinite(cfg.order) ? cfg.order : 4), 1, 4);
+    this.adaptiveRollback = cfg.adaptiveRollback !== false;
     this.absTol = positiveOr(cfg.absTol, positiveOr(cfg.tolerance, 1e-6));
     this.relTol = positiveOr(cfg.relTol, 1e-3);
     const adaptive = this.method !== 'euler' && !(this.method === 'odeN');
@@ -463,26 +466,36 @@ export class EulerSolver {
     const stop = this.config.stop;
     const remainingStop = stop !== undefined ? stop - time : undefined;
     let dt = clampNumber(this.stepHint, this.minStep, this.maxStep);
+    if (!this.adaptiveRollback) dt = this.maxStep;
     if (remainingStop !== undefined && remainingStop > 0) dt = Math.min(dt, remainingStop);
     if (remainingStop !== undefined && remainingStop <= 0) dt = 0;
     if (dt > 0) {
-      for (let guard = 0; guard < 200000; guard += 1) {
+      if (!this.adaptiveRollback) {
+        // 关闭自适应回退：不拒绝试探步，按 maxStep 定步长推进
         const trial = this.trialStep(y, time, dt, inputs);
-        const landsOnStop = remainingStop !== undefined && dt >= remainingStop - 1e-12 * Math.max(1, time);
-        if (trial.errNorm <= 1 || dt <= this.minStep * (1 + 1e-12) || landsOnStop) {
-          y = trial.y;
-          order = trial.order;
-          accepted = dt;
-          const safe = trial.errNorm <= 0 || !Number.isFinite(trial.errNorm)
-            ? 5
-            : 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
-          this.stepHint = clampNumber(dt * safe, this.minStep, this.maxStep);
-          break;
+        y = trial.y;
+        order = trial.order;
+        accepted = dt;
+        this.stepHint = this.maxStep;
+      } else {
+        for (let guard = 0; guard < 200000; guard += 1) {
+          const trial = this.trialStep(y, time, dt, inputs);
+          const landsOnStop = remainingStop !== undefined && dt >= remainingStop - 1e-12 * Math.max(1, time);
+          if (trial.errNorm <= 1 || dt <= this.minStep * (1 + 1e-12) || landsOnStop) {
+            y = trial.y;
+            order = trial.order;
+            accepted = dt;
+            const safe = trial.errNorm <= 0 || !Number.isFinite(trial.errNorm)
+              ? 5
+              : 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
+            this.stepHint = clampNumber(dt * safe, this.minStep, this.maxStep);
+            break;
+          }
+          this.solverStats.rejectedSteps += 1;
+          const safe = 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
+          dt = Math.max(this.minStep, dt * clampNumber(safe, 0.1, 0.5));
+          if (remainingStop !== undefined) dt = Math.min(dt, remainingStop);
         }
-        this.solverStats.rejectedSteps += 1;
-        const safe = 0.9 * Math.pow(trial.errNorm, -1 / (trial.order + 1));
-        dt = Math.max(this.minStep, dt * clampNumber(safe, 0.1, 0.5));
-        if (remainingStop !== undefined) dt = Math.min(dt, remainingStop);
       }
     }
     if (accepted <= 0) {
@@ -864,6 +877,26 @@ export class EulerSolver {
       this.solverStats.substeps += 1;
       this.solverStats.acceptedSteps += 1;
       return this.explicitRk(y0, time0, this.h, inputs, this.order);
+    }
+    if (!this.adaptiveRollback) {
+      // 关闭自适应回退：每个宏步按 maxStep 切分为固定子步，直接接受试探结果
+      const timeEps = 1e-13 * Math.max(1, this.h);
+      let y = y0.slice();
+      let time = time0;
+      let remaining = this.h;
+      let guard = 0;
+      while (remaining > timeEps && guard < 200000) {
+        guard += 1;
+        const stepSize = Math.min(this.maxStep, remaining);
+        const result = this.trialStep(y, time, stepSize, inputs);
+        y = result.y;
+        time += stepSize;
+        remaining -= stepSize;
+        this.solverStats.acceptedSteps += 1;
+        this.solverStats.substeps += 1;
+      }
+      this.stepHint = Math.max(this.minStep, Math.min(this.maxStep, this.maxStep));
+      return y;
     }
     let y = y0.slice();
     let time = time0;

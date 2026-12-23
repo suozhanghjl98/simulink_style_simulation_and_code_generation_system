@@ -559,6 +559,61 @@ describe('视图命令：set-label 与 connect upsert', () => {
     expect(store.needsCompile()).toBe(false);
   });
 
+  it('set-port-labels 只写 view，undo/redo 恢复，target=semantic 被拒绝', () => {
+    const store = createAppStore(mockDocument());
+    const hash0 = store.getSemanticHash();
+    const semantic0 = store.getSemantic();
+    const before = structuredClone(store.getDocument());
+    const plan = mockPlan();
+    store.markCompiled(plan);
+
+    store.dispatch({
+      kind: 'set-port-labels',
+      target: 'view',
+      payload: { id: 'b1', visible: true },
+    });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toEqual({
+      id: 'b1',
+      x: 10,
+      y: 20,
+      portLabelsVisible: true,
+    });
+    expect(store.getSemantic()).toBe(semantic0);
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.needsCompile()).toBe(false);
+    expect(store.getComputePlan()).toBe(plan);
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getHistory().undo[0].patches.every((p) => p.path[0] === 'view')).toBe(true);
+
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')!.portLabelsVisible).toBe(true);
+
+    // 同值写入不产生新历史；找不到节点也不产生历史
+    const historyLength = store.getHistory().undo.length;
+    store.dispatch({
+      kind: 'set-port-labels',
+      target: 'view',
+      payload: { id: 'b1', visible: true },
+    });
+    store.dispatch({
+      kind: 'set-port-labels',
+      target: 'view',
+      payload: { id: 'ghost', visible: false },
+    });
+    expect(store.getHistory().undo).toHaveLength(historyLength);
+
+    expect(() =>
+      store.dispatch({
+        kind: 'set-port-labels',
+        target: 'semantic',
+        payload: { id: 'b1', visible: false },
+      }),
+    ).toThrow(/illegally writes/);
+    expect(store.getSemanticHash()).toBe(hash0);
+  });
+
   it('set-label 的 target 只能为 view/both：semantic 被拒绝且不提交', () => {
     const store = createAppStore(mockDocument());
     const before = structuredClone(store.getDocument());

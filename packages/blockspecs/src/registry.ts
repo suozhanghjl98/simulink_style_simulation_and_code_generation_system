@@ -14,6 +14,7 @@ import type {
   ValueType,
 } from '@ode/contracts';
 import { BLOCK_SPEC_LIST, findGeometryColorKeys } from './blocks';
+import { STRUCTURAL_SPEC_LIST } from './structural';
 import { FUNCTION_SPECS, FUNCTION_SPEC_LIST, checkTemplateArity } from './functions';
 
 const VALUE_TYPE_SET: readonly string[] = ['real', 'vector', 'boolean'];
@@ -70,8 +71,27 @@ function makeRegistry<T extends { id: string }>(items: readonly T[]): {
   });
 }
 
-export function createBlockRegistry(specs: readonly BlockSpec[]): BlockRegistry {
-  return makeRegistry(specs);
+/**
+ * BlockRegistry 工厂。
+ * `hidden` 为可解析但不进入 list()/specs 的结构块（Subsystem/Inport/Outport）：
+ * 画布/校验可 `get`/`has`，块库只遍历 list() 故只暴露普通块。
+ */
+export function createBlockRegistry(
+  specs: readonly BlockSpec[],
+  hidden: readonly BlockSpec[] = [],
+): BlockRegistry {
+  const base = makeRegistry(specs);
+  const hiddenMap: Readonly<Record<string, BlockSpec>> = Object.freeze(
+    Object.fromEntries(hidden.map((spec) => [spec.id, deepFreeze(spec)])),
+  );
+  const hasHidden = (id: string): boolean =>
+    Object.prototype.hasOwnProperty.call(hiddenMap, id);
+  return Object.freeze({
+    specs: base.specs,
+    get: (id: string): BlockSpec | undefined => base.get(id) ?? (hasHidden(id) ? hiddenMap[id] : undefined),
+    has: (id: string): boolean => base.has(id) || hasHidden(id),
+    list: (): readonly BlockSpec[] => base.list(),
+  });
 }
 
 export function createFunctionRegistry(specs: readonly FunctionSpec[]): FunctionRegistry {
@@ -258,7 +278,7 @@ export function assertRegistryIntegrity(registry: CompilerRegistry): void {
 /* ------------------------------ 单例与查询 API ----------------------------- */
 
 /** BlockSpec 注册表单例（冻结，可被 T10/T13 只读导入） */
-export const blockRegistry: BlockRegistry = createBlockRegistry(BLOCK_SPEC_LIST);
+export const blockRegistry: BlockRegistry = createBlockRegistry(BLOCK_SPEC_LIST, STRUCTURAL_SPEC_LIST);
 
 /** FunctionSpec 注册表单例（冻结；slots[node.out] = get(op).eval(...)） */
 export const functionRegistry: FunctionRegistry = createFunctionRegistry(FUNCTION_SPEC_LIST);

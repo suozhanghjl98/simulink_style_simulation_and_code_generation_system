@@ -1,0 +1,549 @@
+// @vitest-environment jsdom
+/** 子模块建模集成测试：面包屑、打包/解包、进入/双击、接口标签编辑、诊断回映、保存加载。 */
+import { act } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { makeDiagnostic, type ModelDocument } from '@ode/contracts';
+import { createEditorAdapter } from './adapter';
+import { createApp, createAppServices, type AppServices } from './app';
+import { createAppStore, emptyModelDocument, selectionStore } from './store';
+import { parseProject, serializeProject } from './projectFile';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function baseDoc(): ModelDocument {
+  const base = emptyModelDocument();
+  return {
+    ...base,
+    id: 'mdl_sub_app',
+    name: '集成模型',
+    semantic: {
+      ...base.semantic,
+      blocks: [
+        { id: 'src', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
+        { id: 'z1', type: 'ZOH', params: { ts: 0.1 } },
+        { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return mul(u, 2)' } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 'src', port: 'y' }, to: { block: 'z1', port: 'u' } },
+        { id: 'l2', from: { block: 'z1', port: 'y' }, to: { block: 'dst', port: 'u' } },
+      ],
+      config: { solver: { type: 'fixed-step-euler', h: 0.01, stop: 1 } },
+    },
+    view: {
+      nodes: [
+        { id: 'src', x: 40, y: 40 },
+        { id: 'z1', x: 240, y: 40 },
+        { id: 'dst', x: 440, y: 40 },
+      ],
+      edges: [],
+    },
+  };
+}
+
+async function mountApp(store = createAppStore(baseDoc())) {
+  document.body.replaceChildren();
+  selectionStore.getState().clear();
+  const root = document.createElement('div');
+  root.id = 'root';
+  document.body.appendChild(root);
+  let application!: AppServices;
+  await act(async () => {
+    application = createApp(root, {
+      store,
+      adapter: createEditorAdapter(),
+      url: 'ws://127.0.0.1/ws',
+    });
+  });
+  const q = <T extends Element = HTMLElement>(selector: string): T | null =>
+    root.querySelector<T>(selector);
+  const qAll = <T extends Element = HTMLElement>(selector: string): T[] =>
+    Array.from(root.querySelectorAll<T>(selector));
+  return {
+    app: application,
+    store,
+    q,
+    qAll,
+    async dispose() {
+      await act(async () => {
+        application.dispose();
+      });
+      selectionStore.getState().clear();
+      document.body.replaceChildren();
+    },
+  };
+}
+
+async function fireClick(target: Element | null | undefined): Promise<void> {
+  expect(target).toBeTruthy();
+  await act(async () => {
+    target?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function setInputValue(target: HTMLInputElement | null, value: string): Promise<void> {
+  expect(target).toBeTruthy();
+  const input = target as HTMLInputElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  await act(async () => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function select(app: AppServices, ids: string[], edgeIds: string[] = []): Promise<void> {
+  await act(async () => {
+    app.adapter.handleEvent({ type: 'select', ids, edgeIds });
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  selectionStore.getState().clear();
+  document.body.replaceChildren();
+});
+
+async function packZeta(app: AppServices): Promise<void> {
+  await select(app, ['z1']);
+  await act(async () => {
+    expect(app.packSelection()).toBe(true);
+  });
+  expect(app.store.getDocument().semantic.blocks.some((b) => b.id === 'Subsystem-1')).toBe(true);
+}
+
+describe('子模块作用域地址栏（面包屑）', () => {
+  it('根作用域渲染主模型面包屑与当前高亮；根作用域不显示子模块接口分组', async () => {
+    const { q, qAll, dispose } = await mountApp();
+    try {
+      const bar = q('[data-testid="scope-address-bar"]');
+      expect(bar).not.toBeNull();
+      // 面包屑位于受控画布面板内、工具条上方
+      const toolbar = q('[data-testid="canvas-toolbar"]');
+      expect(toolbar).not.toBeNull();
+      expect(bar!.compareDocumentPosition(toolbar!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const crumb0 = q('[data-testid="scope-crumb-0"]');
+      expect(crumb0?.textContent).toBe('集成模型');
+      expect(crumb0?.getAttribute('aria-current')).toBe('location');
+      expect(crumb0?.classList.contains('is-current')).toBe(true);
+      expect(q('[data-testid="scope-crumb-1"]')).toBeNull();
+      expect(q('[data-testid="subsystem-interface-palette"]')).toBeNull();
+      expect((q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
+      expect((q('[data-testid="enter-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
+      expect((q('[data-testid="unpack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
+      // 根作用域块库仍只含五类普通块
+      expect(qAll('[data-testid="palette-item"]')).toHaveLength(5);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('打包为子模块与工具条入口', () => {
+  it('选中普通块点击打包：父级出现 Subsystem 实例且端口由定义标签正确派生，单步撤销/重做', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await select(app, ['z1']);
+      const packButton = q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement;
+      expect(packButton.disabled).toBe(false);
+      await fireClick(packButton);
+
+      const doc = app.store.getDocument();
+      const sub = doc.semantic.blocks.find((b) => b.id === 'Subsystem-1');
+      expect(sub).toMatchObject({ type: 'Subsystem', params: { definition: 'sub-1' } });
+      const def = doc.semantic.subsystems?.['sub-1'];
+      expect(def?.blocks.map((b) => b.type).sort()).toEqual(['Inport', 'Outport', 'ZOH']);
+      expect(doc.view?.subsystems?.['sub-1']).toBeDefined();
+      expect(doc.semantic.lines.map((l) => `${l.from.block}.${l.from.port}->${l.to.block}.${l.to.port}`).sort()).toEqual([
+        'Subsystem-1.out1->dst.u',
+        'src.y->Subsystem-1.in1',
+      ]);
+      // 画布节点端口来自定义标签
+      const subNode = app.adapter.getCanvas().nodes.find((n) => n.id === 'Subsystem-1');
+      expect(subNode?.ports).toEqual([
+        { name: 'in1', direction: 'in', type: 'real' },
+        { name: 'out1', direction: 'out', type: 'real' },
+      ]);
+      expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-1']);
+      expect((q('[data-testid="enter-subsystem-button"]') as HTMLButtonElement).disabled).toBe(false);
+      expect((q('[data-testid="unpack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(false);
+
+      await fireClick(q('[data-testid="undo-button"]'));
+      expect(app.store.getDocument().semantic.blocks.map((b) => b.id).sort()).toEqual(['dst', 'src', 'z1']);
+      expect(app.store.getDocument().semantic.subsystems).toBeUndefined();
+      await fireClick(q('[data-testid="redo-button"]'));
+      expect(app.store.getDocument().semantic.blocks.some((b) => b.id === 'Subsystem-1')).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('解包按钮：还原内部块与连线、删除实例与定义，可撤销', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      const packed = structuredClone(app.store.getDocument());
+      await select(app, ['Subsystem-1']);
+      await fireClick(q('[data-testid="unpack-subsystem-button"]'));
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks.map((b) => b.id).sort()).toEqual(['dst', 'src', 'z1']);
+      expect(doc.semantic.subsystems?.['sub-1']).toBeUndefined();
+      expect(doc.view?.subsystems?.['sub-1']).toBeUndefined();
+      expect(doc.semantic.lines.map((l) => `${l.from.block}.${l.from.port}->${l.to.block}.${l.to.port}`).sort()).toEqual([
+        'src.y->z1.u',
+        'z1.y->dst.u',
+      ]);
+      expect(app.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['dst', 'src', 'z1']);
+      await fireClick(q('[data-testid="undo-button"]'));
+      expect(app.store.getDocument()).toEqual(packed);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('进入子模块、面包屑切换与层级编辑', () => {
+  it('进入后画布/检查器作用于当前定义；接口标签分组可添加标签；面包屑切回根清空选择与检查器', async () => {
+    const { app, q, qAll, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await fireClick(q('[data-testid="enter-subsystem-button"]'));
+      expect(app.getScopeStack()).toHaveLength(1);
+      expect(app.getScopeStack()[0]).toMatchObject({ definitionId: 'sub-1', instanceId: 'Subsystem-1' });
+      expect(q('[data-testid="scope-crumb-1"]')?.textContent).toBe('sub-1');
+      expect(q('[data-testid="scope-crumb-1"]')?.getAttribute('aria-current')).toBe('location');
+      expect(q('[data-testid="scope-crumb-0"]')?.getAttribute('aria-current')).toBeNull();
+      expect(app.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['Inport-1', 'Outport-1', 'z1']);
+      // 子模块作用域出现“子模块接口”分组：输入标签/输出标签
+      const group = q('[data-testid="subsystem-interface-palette"]');
+      expect(group).not.toBeNull();
+      expect(group?.textContent).toContain('子模块接口');
+      expect(group?.textContent).toContain('输入标签');
+      expect(group?.textContent).toContain('输出标签');
+      expect(qAll('[data-testid="palette-interface-item"]')).toHaveLength(2);
+      expect(qAll('[data-testid="palette-item"]')).toHaveLength(5);
+
+      // 点击添加输入标签：默认名称 in2（去重），写入定义与 view.subsystems
+      const addInport = qAll('[data-testid="palette-interface-item"]').find(
+        (el) => el.getAttribute('data-block-type') === 'Inport',
+      );
+      await fireClick(addInport);
+      const docAfterAdd = app.store.getDocument();
+      const def = docAfterAdd.semantic.subsystems!['sub-1'];
+      expect(def.blocks.filter((b) => b.type === 'Inport').map((b) => b.params.name).sort()).toEqual(['in1', 'in2']);
+      const added = def.blocks.find((b) => b.type === 'Inport' && b.params.name === 'in2')!;
+      expect(docAfterAdd.view?.subsystems?.['sub-1']?.nodes?.some((n) => n.id === added.id)).toBe(true);
+      expect(selectionStore.getState().selectedIds).toEqual([added.id]);
+      expect(q('[data-testid="port-label-input"]')).not.toBeNull();
+      expect(q<HTMLInputElement>('[data-testid="port-label-input"]')?.value).toBe('in2');
+
+      // 根视图不包含内部节点
+      expect(docAfterAdd.view?.nodes?.some((n) => n.id === added.id)).toBe(false);
+
+      // 切回根：清空选择与检查器，画布回到根作用域
+      await fireClick(q('[data-testid="scope-crumb-0"]'));
+      expect(app.getScopeStack()).toHaveLength(0);
+      expect(selectionStore.getState().selectedIds).toEqual([]);
+      expect(q('[data-testid="inspector-host"]')?.getAttribute('data-empty')).toBe('true');
+      expect(q('[data-testid="subsystem-interface-palette"]')).toBeNull();
+      expect(app.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['Subsystem-1', 'dst', 'src']);
+      expect(q('[data-testid="scope-crumb-0"]')?.getAttribute('aria-current')).toBe('location');
+      expect(q('[data-testid="scope-crumb-1"]')).toBeNull();
+
+      // 点击任意一级可重新进入（切换到该层级）
+      // 先重新进入以验证切层级清空选择
+      await select(app, ['Subsystem-1']);
+      await fireClick(q('[data-testid="scope-crumb-0"]'));
+      await act(async () => {
+        expect(app.enterSubsystem('Subsystem-1')).toBe(true);
+      });
+      expect(app.getScopeStack()).toHaveLength(1);
+      expect(q('[data-testid="scope-crumb-1"]')).not.toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('接口标签改名同步父级连线；重名/空名提示并保持原状；删除标签同步父级连线，可撤销', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      // 先给实例设置显示名称，验证面包屑使用实例 label
+      await select(app, ['Subsystem-1']);
+      await setInputValue(q<HTMLInputElement>('[data-testid="block-label-input"]'), '内环模块');
+      expect(app.store.getView()?.nodes?.find((n) => n.id === 'Subsystem-1')?.label).toBe('内环模块');
+      await fireClick(q('[data-testid="enter-subsystem-button"]'));
+      expect(q('[data-testid="scope-crumb-1"]')?.textContent).toBe('内环模块');
+
+      const def = app.store.getDocument().semantic.subsystems!['sub-1'];
+      const inLabel = def.blocks.find((b) => b.type === 'Inport')!;
+      const outLabel = def.blocks.find((b) => b.type === 'Outport')!;
+      await select(app, [inLabel.id]);
+      const input = q<HTMLInputElement>('[data-testid="port-label-input"]');
+      expect(input).not.toBeNull();
+      expect(input!.value).toBe('in1');
+
+      // 合法改名：定义标签与父级连线端口原子更新
+      await setInputValue(input, ' alpha ');
+      let doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.find((b) => b.id === inLabel.id)?.params.name).toBe('alpha');
+      expect(doc.semantic.lines.some((l) => l.to.block === 'Subsystem-1' && l.to.port === 'alpha')).toBe(true);
+      expect(doc.semantic.lines.some((l) => l.to.block === 'Subsystem-1' && l.to.port === 'in1')).toBe(false);
+      expect(q('[data-testid="canvas-notice"]')).toBeNull();
+
+      // 重名（与输出标签 out1 冲突）：可读提示、保持原状
+      const currentInput = q<HTMLInputElement>('[data-testid="port-label-input"]')!;
+      await setInputValue(currentInput, 'out1');
+      doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.find((b) => b.id === inLabel.id)?.params.name).toBe('alpha');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('已存在');
+      expect(currentInput.value).toBe('alpha');
+
+      // 空名：提示并保持原状
+      await setInputValue(currentInput, '   ');
+      doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.find((b) => b.id === inLabel.id)?.params.name).toBe('alpha');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('不能为空');
+      expect(currentInput.value).toBe('alpha');
+
+      // 删除标签：同步删除父级引用该端口的连线
+      await select(app, [inLabel.id]);
+      const beforeDelete = structuredClone(app.store.getDocument());
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+      });
+      doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.some((b) => b.id === inLabel.id)).toBe(false);
+      expect(doc.semantic.lines.some((l) => l.to.block === 'Subsystem-1' && l.to.port === 'alpha')).toBe(false);
+      // 撤销恢复标签与父级连线
+      await fireClick(q('[data-testid="undo-button"]'));
+      expect(app.store.getDocument()).toEqual(beforeDelete);
+      expect(app.store.getDocument().semantic.lines.some((l) => l.to.block === 'Subsystem-1' && l.to.port === 'alpha')).toBe(true);
+      void outLabel;
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('子模块内选择接口标签时打包按钮禁用；子模块内删除/复制/撤销作用于当前定义', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await fireClick(q('[data-testid="enter-subsystem-button"]'));
+      const inLabel = app.store.getDocument().semantic.subsystems!['sub-1'].blocks.find((b) => b.type === 'Inport')!;
+      await select(app, [inLabel.id]);
+      expect((q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => {
+        expect(app.packSelection()).toBe(false);
+      });
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('不能打包');
+
+      // 选中内部普通块并删除：只影响定义
+      await select(app, ['z1']);
+      expect((q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(false);
+      await fireClick(q('[data-testid="delete-selected-button"]'));
+      let doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.some((b) => b.id === 'z1')).toBe(false);
+      expect(doc.semantic.blocks.some((b) => b.id === 'z1')).toBe(false);
+      expect(doc.semantic.blocks.some((b) => b.id === 'Subsystem-1')).toBe(true);
+      await fireClick(q('[data-testid="undo-button"]'));
+      doc = app.store.getDocument();
+      expect(doc.semantic.subsystems!['sub-1'].blocks.some((b) => b.id === 'z1')).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('双击进入与诊断回映源作用域', () => {
+  it('enter-subsystem 事件（双击折出）进入子模块，非 Subsystem 忽略', async () => {
+    const { app, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'enter-subsystem', id: 'src' });
+      });
+      expect(app.getScopeStack()).toHaveLength(0);
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'enter-subsystem', id: 'Subsystem-1' });
+      });
+      expect(app.getScopeStack()).toHaveLength(1);
+      expect(app.getScopeStack()[0]).toMatchObject({ definitionId: 'sub-1', instanceId: 'Subsystem-1' });
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('点击诊断自动切换面包屑到对应子模块并聚焦/选中内部块；根块诊断留在根', async () => {
+    const { app, q, qAll, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      // 当前在根作用域
+      const innerDiag = makeDiagnostic(
+        'E_PARAM',
+        '内部采样周期非法',
+        '/semantic/subsystems/sub-1/blocks/2/params/ts',
+        { origin: { blockId: 'z1', port: 'u' } },
+      );
+      await act(async () => {
+        app.modelUi.setState({ compile: 'failed', diagnostics: [innerDiag], activeDiagnostic: undefined });
+      });
+      expect(qAll('[data-testid="model-diagnostic-item"]')).toHaveLength(1);
+      await fireClick(q('[data-testid="model-diagnostic-item"]'));
+      expect(app.getScopeStack()).toHaveLength(1);
+      expect(app.getScopeStack()[0]).toMatchObject({ definitionId: 'sub-1', instanceId: 'Subsystem-1' });
+      expect(q('[data-testid="scope-crumb-1"]')).not.toBeNull();
+      expect(q('[data-testid="scope-crumb-1"]')?.getAttribute('aria-current')).toBe('location');
+      expect(app.modelUi.getState().activeDiagnostic).toEqual(innerDiag);
+      expect(selectionStore.getState().selectedIds).toEqual(['z1']);
+      expect(app.adapter.getFocus().id).toBe('z1');
+      expect(app.adapter.getCanvas().nodes.some((n) => n.id === 'z1')).toBe(true);
+
+      // 根作用域实例本身的诊断：切回根并聚焦实例
+      const rootDiag = makeDiagnostic(
+        'E_SUBSYSTEM',
+        '子模块配置问题',
+        '/semantic/subsystems/sub-1',
+        { origin: { blockId: 'Subsystem-1' } },
+      );
+      await act(async () => {
+        app.modelUi.setState({ compile: 'failed', diagnostics: [rootDiag], activeDiagnostic: undefined });
+      });
+      await fireClick(q('[data-testid="model-diagnostic-item"]'));
+      expect(app.getScopeStack()).toHaveLength(0);
+      expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-1']);
+      expect(app.adapter.getFocus().id).toBe('Subsystem-1');
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('复制子模块与保存加载', () => {
+  it('复制子模块生成独立定义与实例；撤销恢复', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await select(app, ['Subsystem-1']);
+      await fireClick(q('[data-testid="duplicate-button"]'));
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks.filter((b) => b.type === 'Subsystem').map((b) => b.id).sort()).toEqual([
+        'Subsystem-1', 'Subsystem-2',
+      ]);
+      expect(Object.keys(doc.semantic.subsystems ?? {}).sort()).toEqual(['sub-1', 'sub-2']);
+      expect(Object.keys(doc.view?.subsystems ?? {}).sort()).toEqual(['sub-1', 'sub-2']);
+      const originalDef = doc.semantic.subsystems!['sub-1'];
+      const cloneDef = doc.semantic.subsystems!['sub-2'];
+      const originalIds = new Set(originalDef.blocks.map((b) => b.id));
+      for (const block of cloneDef.blocks) {
+        expect(originalIds.has(block.id)).toBe(false);
+      }
+      expect(cloneDef.blocks.find((b) => b.type === 'ZOH')?.id).toBe('Subsystem-2/z1');
+      expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-2']);
+      // 修改复制品定义不影响原定义
+      await act(async () => {
+        app.store.dispatch({
+          kind: 'set-param',
+          target: 'semantic',
+          scope: 'sub-2',
+          payload: { blockId: 'Subsystem-2/z1', params: { ts: 0.5 } },
+        });
+      });
+      expect(app.store.getDocument().semantic.subsystems!['sub-1'].blocks.find((b) => b.type === 'ZOH')?.params.ts).toBe(0.1);
+      await fireClick(q('[data-testid="undo-button"]'));
+      await fireClick(q('[data-testid="undo-button"]'));
+      expect(app.store.getDocument().semantic.subsystems?.['sub-2']).toBeUndefined();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('保存往返保留全部层级定义/视图/连线；加载工程后回到主模型作用域', async () => {
+    const { app, q, dispose } = await mountApp();
+    const captured: { blob?: Blob } = {};
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: (blob: Blob) => {
+        captured.blob = blob;
+        return 'blob:sub-test';
+      },
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: () => undefined });
+    const clickSpy = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await packZeta(app);
+      await fireClick(q('[data-testid="enter-subsystem-button"]'));
+      expect(app.getScopeStack()).toHaveLength(1);
+      // 保存完整文档
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(captured.blob).toBeInstanceOf(Blob);
+      const text = await captured.blob!.text();
+      expect(text).toContain('"subsystems"');
+      expect(text).toContain('"sub-1"');
+      const parsed = parseProject(text);
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.document).toEqual(app.store.getDocument());
+      expect(serializeProject(parsed.document)).toBe(text);
+
+      // 在子模块作用域加载同一工程：回到主模型，保留层级
+      const loadedDoc = parsed.document;
+      await act(async () => {
+        app.loadProject(loadedDoc);
+      });
+      expect(app.getScopeStack()).toHaveLength(0);
+      expect(q('[data-testid="scope-crumb-0"]')?.getAttribute('aria-current')).toBe('location');
+      expect(q('[data-testid="scope-crumb-1"]')).toBeNull();
+      const afterLoad = app.store.getDocument();
+      expect(afterLoad.semantic.subsystems?.['sub-1']?.blocks.some((b) => b.id === 'z1')).toBe(true);
+      expect(afterLoad.view?.subsystems?.['sub-1']).toBeDefined();
+      expect(afterLoad.semantic.blocks.some((b) => b.id === 'Subsystem-1')).toBe(true);
+      expect(afterLoad.semantic.lines).toHaveLength(2);
+      expect(app.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['Subsystem-1', 'dst', 'src']);
+      expect(selectionStore.getState().selectedIds).toEqual([]);
+    } finally {
+      clickSpy.mockRestore();
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+      Reflect.deleteProperty(URL, 'revokeObjectURL');
+      await dispose();
+    }
+  });
+
+  it('作用域定义不存在（外部替换文档/撤销）时安全回退根作用域', async () => {
+    const store = createAppStore(baseDoc());
+    const services = createAppServices(
+      { store, adapter: createEditorAdapter(), url: 'ws://127.0.0.1/ws' },
+      document,
+    );
+    services.adapter.mount({}, store, services.registry);
+    try {
+      await act(async () => {
+        selectionStore.getState().setSelection(['z1']);
+        services.packSelection();
+      });
+      await act(async () => {
+        expect(services.enterSubsystem('Subsystem-1')).toBe(true);
+      });
+      expect(services.getScopeStack()).toHaveLength(1);
+      // 删除当前实例（含定义）→ 作用域自动回退根
+      await act(async () => {
+        store.dispatch({ kind: 'remove-block', target: 'both', payload: { id: 'Subsystem-1' } });
+      });
+      expect(services.getScopeStack()).toHaveLength(0);
+      expect(services.adapter.getScope?.()).toBeUndefined();
+      // 删除实例同时级联删除其定义（内部块随定义移除）
+      expect(services.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['dst', 'src']);
+      await act(async () => {
+        store.undo();
+      });
+      expect(services.adapter.getCanvas().nodes.some((n) => n.id === 'Subsystem-1')).toBe(true);
+    } finally {
+      services.dispose();
+      selectionStore.getState().clear();
+    }
+  });
+});

@@ -34,6 +34,7 @@ import {
 } from '../../contracts/src/index';
 import { compilerRegistry } from '../../blockspecs/src/index';
 import { validate } from './validate';
+import { expandSubsystems } from './expandSubsystems';
 import { flatten } from './flatten';
 import { elaborateBody } from './body/index';
 import { inferRates } from './rates';
@@ -56,6 +57,7 @@ export interface CompileInvocationOptions extends CompileOptions {
 /** 冻结的阶段签名总表，供 W3/W4 集成侧只读消费 */
 export const compilerPipeline: CompilerPipeline = {
   validate,
+  expandSubsystems,
   flatten,
   elaborateBody,
   inferRates,
@@ -178,8 +180,13 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   appendDiagnostics(diagnostics, v.diagnostics);
   if (!v.ok || hasErrors(v.diagnostics) || v.normalized === undefined) return failed();
 
+  // 1b. 子模块展开（递归实例化 Subsystem / Inport / Outport 接口）
+  const x = expandSubsystems(v.normalized);
+  appendDiagnostics(diagnostics, x.diagnostics);
+  if (!x.ok || hasErrors(x.diagnostics) || x.expanded === undefined) return failed();
+
   // 2. Goto/From 配对并展平
-  const f = flatten(v.normalized);
+  const f = flatten(x.expanded);
   appendDiagnostics(diagnostics, f.diagnostics);
   if (!f.ok || hasErrors(f.diagnostics) || f.flattened === undefined) return failed();
   const flat = f.flattened;
@@ -239,4 +246,6 @@ export {
 } from './cache';
 export type { CompilationCacheOptions, ManagedCompilationCache } from './cache';
 export { normalizeSemantic, semanticCacheKey, semanticHash } from './semanticHash';
+export { expandSubsystems } from './expandSubsystems';
+export type { ExpandSubsystemsResult } from './expandSubsystems';
 export { makeDiagnostic, hasErrors, codeSeverity, warningCodes } from '../../contracts/src/index';

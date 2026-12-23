@@ -33,6 +33,10 @@ export interface PaletteProps {
   onAdd?: (spec: BlockSpec) => void;
   /** 拖拽开始通知，参数为被拖动的 BlockSpec */
   onDragStart?: (spec: BlockSpec) => void;
+  /** 当前是否处于子模块作用域：仅在子模块内显示“子模块接口”分组（Inport/Outport 标签） */
+  interfaceScope?: boolean;
+  /** 子模块作用域中点击/双击接口标签条目（Inport / Outport） */
+  onAddInterface?: (spec: BlockSpec) => void;
 }
 
 /** 拖拽载荷只带块类型 ID；端口名在落点处再从 BlockSpec.ports 派生 */

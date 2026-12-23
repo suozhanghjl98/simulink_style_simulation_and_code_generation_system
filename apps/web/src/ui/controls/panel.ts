@@ -28,6 +28,11 @@ const BUTTONS: ReadonlyArray<{ action: Action; cmd: string; label: string }> = [
   { action: 'stop', cmd: 'stop', label: '停止' },
 ];
 
+/** 求解器是否支持自适应回退/容差/步长边界设置（非自适应求解器不适用） */
+export function solverSupportsAdaptiveRollback(type: string): boolean {
+  return type !== 'fixed-step-euler' && type !== 'odeN';
+}
+
 export interface RunControlPanelOptions {
   document?: Document;
   /** 停止时间初值；缺省/非正数表示不限（输入框为空） */
@@ -75,6 +80,7 @@ export function createRunControlPanel(
     relTol: options.initialSolver?.relTol ?? 1e-3,
     minStep: options.initialSolver?.minStep ?? 1e-6,
     maxStep: options.initialSolver?.maxStep ?? 0.01,
+    adaptiveRollback: options.initialSolver?.adaptiveRollback ?? true,
     ...(options.initialSolver?.order !== undefined ? { order: options.initialSolver.order } : {}),
   };
 
@@ -124,25 +130,37 @@ export function createRunControlPanel(
   const minInput = numberInput('solver-min-step', initial.minStep);
   const maxInput = numberInput('solver-max-step', initial.maxStep);
   const orderInput = numberInput('solver-order', initial.order ?? 4);
+  const rollbackSelect = doc.createElement('select');
+  rollbackSelect.setAttribute('data-testid', 'solver-adaptive-rollback');
+  for (const [value, label] of [
+    ['true', '启用（自适应步长，失败试探步回退重算）'],
+    ['false', '禁用（不回退，按 MaxStep 定步长推进）'],
+  ] as const) {
+    const option = doc.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    rollbackSelect.appendChild(option);
+  }
+  rollbackSelect.value = initial.adaptiveRollback === false ? 'false' : 'true';
   const autoStepField = doc.createElement('div');
   autoStepField.className = 'run-field run-field--full run-field-auto';
   autoStepField.setAttribute('data-testid', 'solver-step-auto');
   autoStepField.textContent = '离散步长 h：自动（仅离散系统；由离散模块的最小采样周期确定，纯连续系统不使用）';
   solverGrid.appendChild(autoStepField);
+  solverGrid.appendChild(field('自适应回退', rollbackSelect, 'run-field--full'));
   solverGrid.appendChild(field('odeN 阶数 (1-4)', orderInput));
   solverGrid.appendChild(field('绝对容差 AbsTol', absInput));
   solverGrid.appendChild(field('相对容差 RelTol', relInput));
   solverGrid.appendChild(field('最小步长 MinStep', minInput));
   solverGrid.appendChild(field('最大步长 MaxStep', maxInput));
 
-  const usesTolerances = (type: string): boolean =>
-    type !== 'fixed-step-euler' && type !== 'odeN';
+  const usesTolerances = solverSupportsAdaptiveRollback;
   const usesStepBounds = usesTolerances;
   const usesOrder = (type: string): boolean => type === 'odeN';
 
   /** 按当前求解器禁用无效参数，并给出原因提示 */
   const applySolverFieldState = (type: string): void => {
-    const setDisabled = (control: HTMLInputElement, disabled: boolean, reason: string): void => {
+    const setDisabled = (control: HTMLInputElement | HTMLSelectElement, disabled: boolean, reason: string): void => {
       control.disabled = disabled;
       if (disabled) control.title = reason;
       else control.removeAttribute('title');
@@ -150,11 +168,13 @@ export function createRunControlPanel(
     const toleranceReason = '当前求解器不使用容差参数';
     const boundsReason = '当前求解器不使用最小/最大步长';
     const orderReason = '仅 odeN 支持设置阶数';
+    const rollbackReason = '当前求解器为非自适应，不使用自适应回退';
     setDisabled(absInput, !usesTolerances(type), toleranceReason);
     setDisabled(relInput, !usesTolerances(type), toleranceReason);
     setDisabled(minInput, !usesStepBounds(type), boundsReason);
     setDisabled(maxInput, !usesStepBounds(type), boundsReason);
     setDisabled(orderInput, !usesOrder(type), orderReason);
+    setDisabled(rollbackSelect, !usesTolerances(type), rollbackReason);
   };
 
   let lastSolver = initial;
@@ -177,6 +197,7 @@ export function createRunControlPanel(
       if (!Number.isFinite(relTol) || relTol <= 0) return reject('相对容差必须为正数', '/solverConfig/relTol');
       next.absTol = absTol;
       next.relTol = relTol;
+      next.adaptiveRollback = rollbackSelect.value !== 'false';
     }
     if (usesStepBounds(type)) {
       const minStep = Number(minInput.value);
@@ -199,7 +220,7 @@ export function createRunControlPanel(
     options.onSolverConfigChange?.(next);
   };
   applySolverFieldState(solverSelect.value);
-  for (const control of [solverSelect, absInput, relInput, minInput, maxInput, orderInput]) {
+  for (const control of [solverSelect, absInput, relInput, minInput, maxInput, orderInput, rollbackSelect]) {
     control.addEventListener('change', emitSolverChange);
   }
   element.appendChild(solverBox);

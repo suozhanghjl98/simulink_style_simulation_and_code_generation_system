@@ -254,6 +254,12 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
         diagnostic: makeDiagnostic('E_PARAM', 'order must be an integer 1..4', '/order'),
       });
     }
+    if (config.adaptiveRollback !== undefined && typeof config.adaptiveRollback !== 'boolean') {
+      return reply.code(400).send({
+        error: 'E_PARAM',
+        diagnostic: makeDiagnostic('E_PARAM', 'adaptiveRollback must be a boolean', '/adaptiveRollback'),
+      });
+    }
     if (config.stop !== undefined && (!Number.isFinite(config.stop) || config.stop <= 0)) {
       return reply.code(400).send({
         error: 'E_PARAM',

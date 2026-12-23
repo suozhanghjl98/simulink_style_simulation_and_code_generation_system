@@ -435,6 +435,55 @@ describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 
   });
 });
 
+describe('输入输出端口标签文字隐藏', () => {
+  const base: ModelDocument = {
+    schemaVersion: '0.2',
+    id: 'labels',
+    name: 'labels',
+    semantic: {
+      blocks: [
+        { id: 'c', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        { id: 'i', type: 'Integrator', params: { x0: 0 } },
+      ],
+      lines: [],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+    },
+  };
+
+  it('默认仅 Compute 显示端口标签，其余模块默认隐藏', () => {
+    const canvas = buildCanvasModel(base.semantic, undefined, blockRegistry);
+    const byId = new Map(canvas.nodes.map((node) => [node.id, node]));
+    expect(byId.get('c')!.data?.portLabelsVisible).toBe(true);
+    expect(byId.get('i')!.data?.portLabelsVisible).toBe(false);
+    const flow = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    expect(flow.find((node) => node.id === 'c')!.data.portLabelsVisible).toBe(true);
+    expect(flow.find((node) => node.id === 'i')!.data.portLabelsVisible).toBe(false);
+  });
+
+  it('view 节点可显式设置显示/隐藏，覆盖类型默认值', () => {
+    const view = {
+      nodes: [
+        { id: 'c', x: 40, y: 40, portLabelsVisible: false },
+        { id: 'i', x: 200, y: 40, portLabelsVisible: true },
+      ],
+    };
+    const canvas = buildCanvasModel(base.semantic, view, blockRegistry);
+    const byId = new Map(canvas.nodes.map((node) => [node.id, node]));
+    expect(byId.get('c')!.data?.portLabelsVisible).toBe(false);
+    expect(byId.get('i')!.data?.portLabelsVisible).toBe(true);
+    const flow = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    expect(flow.find((node) => node.id === 'c')!.data.portLabelsVisible).toBe(false);
+    expect(flow.find((node) => node.id === 'i')!.data.portLabelsVisible).toBe(true);
+  });
+
+  it('渲染组件按 portLabelsVisible 决定是否输出端口名文字，端口手柄与锚点不变', () => {
+    const xyflowSource = readFileSync(XYFLOW_PATH, 'utf8');
+    expect(xyflowSource).toContain('flow.portLabelsVisible !== false');
+    expect(xyflowSource).toContain('...(portLabel ? [portLabel] : [])');
+  });
+});
+
 describe('多端口节点自动扩大尺寸', () => {
   it('Compute 输入变多时按 40px 间隔自动向上扩高（底边不动），端口在格点且仍可拖动', () => {
     const doc = structuredClone(demo);

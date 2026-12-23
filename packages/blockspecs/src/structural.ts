@@ -1,0 +1,119 @@
+/**
+ * 子模块结构块（Subsystem / Inport / Outport）的 BlockSpec（T01 扩展）。
+ *
+ * 这些块不出现在普通块库（BLOCK_SPEC_LIST 仍只含五类普通块），
+ * 但可由 blockRegistry.get/has 解析，供画布、校验与检查器统一查表。
+ * 端口语义：
+ *  - Subsystem：端口由定义内 Inport/Outport 标签动态派生（见 blockPorts.ts）；
+ *  - Inport：固定一个输出端口 y；Outport：固定一个输入端口 u。
+ */
+import type { BlockSpec, JsonSchema } from '@ode/contracts';
+
+const LABEL_PARAMS: JsonSchema = {
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  title: '端口标签参数',
+  type: 'object',
+  properties: {
+    name: {
+      title: '端口名称',
+      description: '外部端口名（去首尾空白后非空且在同一子模块内唯一）',
+      type: 'string',
+      minLength: 1,
+    },
+    order: {
+      title: '排序序号',
+      description: '可选；父级端口按 order 再按块 ID 稳定排序',
+      type: 'number',
+    },
+  },
+  required: ['name'],
+  additionalProperties: false,
+};
+
+/** 父级子模块实例：语义参数仅记录定义 ID，端口由定义动态派生 */
+export const SUBSYSTEM_SPEC: BlockSpec = {
+  id: 'Subsystem',
+  displayName: '子模块',
+  kind: 'subsystem',
+  ports: [],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: '子模块参数',
+    type: 'object',
+    properties: {
+      definition: {
+        title: '子模块定义',
+        description: 'semantic.subsystems 中的定义 ID',
+        type: 'string',
+        minLength: 1,
+      },
+    },
+    required: ['definition'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '子模块本身不调度采样周期：展开后由内部块决定',
+  },
+  codegen: {
+    enabled: true,
+    role: 'subsystem-expanded',
+  },
+  computeKernel: 'subsystem: 编译期展开为内部块与连线（expandSubsystems）',
+};
+
+/** 子模块内部输入标签：固定输出端口 y，参数 name 为父级输入端口名 */
+export const INPORT_SPEC: BlockSpec = {
+  id: 'Inport',
+  displayName: '输入标签',
+  kind: 'port-label',
+  ports: [{ name: 'y', direction: 'out', type: 'real' }],
+  params: LABEL_PARAMS,
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '接口标签不参与计算；编译期展开时与父级输入端口直连',
+  },
+  codegen: {
+    enabled: false,
+    role: 'subsystem-inport',
+  },
+  computeKernel: 'inport-label: 父级 Subsystem 输入端口在本定义内部的信号源',
+};
+
+/** 子模块内部输出标签：固定输入端口 u，参数 name 为父级输出端口名 */
+export const OUTPORT_SPEC: BlockSpec = {
+  id: 'Outport',
+  displayName: '输出标签',
+  kind: 'port-label',
+  ports: [{ name: 'u', direction: 'in', type: 'real' }],
+  params: LABEL_PARAMS,
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '接口标签不参与计算；编译期展开时驱动父级 Subsystem 输出端口',
+  },
+  codegen: {
+    enabled: false,
+    role: 'subsystem-outport',
+  },
+  computeKernel: 'outport-label: 本定义内部信号驱动父级 Subsystem 输出端口',
+};
+
+/** 结构块定义列表（仅用于隐藏注册表项；不进入普通块库/组件表） */
+export const STRUCTURAL_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
+  SUBSYSTEM_SPEC,
+  INPORT_SPEC,
+  OUTPORT_SPEC,
+]);
+
+export const STRUCTURAL_SPEC_IDS: readonly string[] = Object.freeze(
+  STRUCTURAL_SPEC_LIST.map((spec) => spec.id),
+);

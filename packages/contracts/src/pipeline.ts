@@ -41,6 +41,13 @@ export interface ValidateResult extends StageResultBase {
 }
 export type ValidateStage = (semantic: Semantic, registry: BlockRegistry) => ValidateResult;
 
+/* --------------------------- T02b expandSubsystems ------------------------- */
+export interface ExpandSubsystemsResult extends StageResultBase {
+  /** 展开子模块后的规范化语义（不再含 Subsystem / Inport / Outport 块） */
+  expanded?: NormalizedSemantic;
+}
+export type ExpandSubsystemsStage = (normalized: NormalizedSemantic) => ExpandSubsystemsResult;
+
 /* ------------------------------ T03 flatten ------------------------------- */
 export interface FlattenResult extends StageResultBase {
   /** Goto/From 展平后的直接边模型（等价输入逐字段相同） */
@@ -122,6 +129,8 @@ export type CompileStage = (semantic: Semantic, options?: CompileOptions) => Com
 /** 阶段签名总表；T09 按 02 号 1.4.2 的 10 步顺序串联 */
 export interface CompilerPipeline {
   validate: ValidateStage;
+  /** 可选阶段：validate 之后、flatten 之前展开子模块 */
+  expandSubsystems?: ExpandSubsystemsStage;
   flatten: FlattenStage;
   elaborateBody: ElaborateBodyStage;
   inferRates: InferRatesStage;

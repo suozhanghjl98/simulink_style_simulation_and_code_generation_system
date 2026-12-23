@@ -10,6 +10,7 @@ import type {
   OutputDecl,
   SemanticBlock,
   SemanticConfig,
+  SubsystemDef,
 } from './model';
 import type { ComputePlan, Operand, Period, RateGroup } from './plans';
 
@@ -24,6 +25,8 @@ export interface NormalizedSemantic {
   /** 规范化节点生成顺序（CSE 依赖） */
   blockOrder: string[];
   lineOrder: string[];
+  /** 规范化后的子模块定义（仅当存在时出现，不改变无子模块文档的规范化结果） */
+  subsystems?: Record<string, SubsystemDef>;
 }
 
 export interface GraphEndpoint {

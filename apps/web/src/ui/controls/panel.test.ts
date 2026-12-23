@@ -246,6 +246,36 @@ describe('createRunControlPanel', () => {
     q('solver-type').dispatchEvent(new Event('change'));
     expect(changes.at(-1)).toMatchObject({ type: 'ode45', absTol: 1e-6, relTol: 1e-3 });
     expect(changes.at(-1)?.h).toBeUndefined();
+    expect(changes.at(-1)?.adaptiveRollback).toBe(true);
+    panel.dispose();
+  });
+
+  it('自适应回退选项：可切换启用/禁用并随 SolverConfig 下发，非自适应求解器禁用', () => {
+    const changes: SolverConfig[] = [];
+    const panel = createRunControlPanel(controller, {
+      initialSolver: { type: 'ode45', adaptiveRollback: false },
+      onSolverConfigChange: (config) => changes.push(config),
+    });
+    document.body.appendChild(panel.element);
+    const q = (id: string): HTMLSelectElement =>
+      panel.element.querySelector(`[data-testid="${id}"]`) as HTMLSelectElement;
+    const rollback = q('solver-adaptive-rollback');
+    expect(rollback.value).toBe('false');
+    expect(rollback.disabled).toBe(false);
+
+    rollback.value = 'true';
+    rollback.dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode45', adaptiveRollback: true });
+
+    rollback.value = 'false';
+    rollback.dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode45', adaptiveRollback: false });
+
+    q('solver-type').value = 'odeN';
+    q('solver-type').dispatchEvent(new Event('change'));
+    expect(rollback.disabled).toBe(true);
+    expect(changes.at(-1)).toMatchObject({ type: 'odeN' });
+    expect(changes.at(-1)?.adaptiveRollback).toBeUndefined();
     panel.dispose();
   });
 });

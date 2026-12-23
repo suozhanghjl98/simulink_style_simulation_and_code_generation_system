@@ -12,9 +12,10 @@ import type {
   CommandKind,
   CommandTarget,
   ModelDocument,
+  SemanticBlock,
 } from '@ode/contracts';
 import { quantizePoints, quantizeToGrid } from './geometry';
-import { portsForBlock } from '../../../../packages/blockspecs/src/computePorts';
+import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
 
 export interface NodeGeometryPatch {
   id: string;
@@ -46,12 +47,16 @@ export type AdapterEvent =
   | { type: 'add-block'; id: string; blockType: string; params?: Record<string, unknown>; x?: number; y?: number }
   | { type: 'remove-node'; ids: readonly string[] }
   | { type: 'remove-edge'; ids: readonly string[] }
+  /** 进入子模块作用域（双击 Subsystem 实例或工具条入口；仅临时 UI 状态） */
+  | { type: 'enter-subsystem'; id: string }
   | { type: 'select'; ids: readonly string[]; edgeIds?: readonly string[] };
 
 export interface FoldContext {
   document: ModelDocument;
   registry: BlockRegistry;
   grid?: number;
+  /** 当前作用域定义 ID（缺省根作用域）；仅用于 enter-subsystem 事件回传 */
+  scope?: string;
 }
 
 export interface FoldOptions {
@@ -112,13 +117,17 @@ export function isValidConnection(
   if (!connection.source || !connection.target) return false;
   if (!connection.sourceHandle || !connection.targetHandle) return false;
   const types = blockTypes(document);
-  const sourceSpec = registry.get(types.get(connection.source) ?? '');
-  const targetSpec = registry.get(types.get(connection.target) ?? '');
-  if (!sourceSpec || !targetSpec) return false;
-  const paramsOf = (id: string): Record<string, unknown> =>
-    document.semantic.blocks.find((block) => block.id === id)?.params ?? {};
-  const sourcePorts = portsForBlock(sourceSpec, paramsOf(connection.source));
-  const targetPorts = portsForBlock(targetSpec, paramsOf(connection.target));
+  const sourceType = types.get(connection.source);
+  const targetType = types.get(connection.target);
+  if (sourceType === undefined || targetType === undefined) return false;
+  // 结构块（Subsystem/Inport/Outport）由 resolveBlockPorts 直接识别，不要求注册表条目
+  const isKnown = (type: string): boolean =>
+    registry.has(type) || type === 'Subsystem' || type === 'Inport' || type === 'Outport';
+  if (!isKnown(sourceType) || !isKnown(targetType)) return false;
+  const blockOf = (id: string): SemanticBlock | undefined =>
+    document.semantic.blocks.find((block) => block.id === id);
+  const sourcePorts = resolveBlockPorts(blockOf(connection.source), document.semantic, registry);
+  const targetPorts = resolveBlockPorts(blockOf(connection.target), document.semantic, registry);
   return (
     sourcePorts.some(
       (port) => port.name === connection.sourceHandle && port.direction === 'out',
@@ -215,6 +224,14 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
         }),
       ];
     }
+    case 'enter-subsystem':
+      // 仅临时 UI 状态：折成 view 目标命令，由装配层切换作用域（不写 ModelDocument）
+      return [
+        command('enter-subsystem', 'view', {
+          id: event.id,
+          ...(context?.scope !== undefined ? { scope: context.scope } : {}),
+        }),
+      ];
     case 'select':
       // 选中态不写 ModelDocument（T18 走独立 ephemeral store），故 target=view 且不产生 patch
       return [

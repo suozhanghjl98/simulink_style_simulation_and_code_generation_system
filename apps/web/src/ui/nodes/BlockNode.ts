@@ -11,7 +11,7 @@ import { portHandleId } from '../palette/ports';
 import { defaultIconFor } from '../palette/paletteItems';
 import type { BlockNodeProps } from './types';
 
-function portHandle(port: PortSpec): ReactNode {
+function portHandle(port: PortSpec, visible: boolean): ReactNode {
   return createElement(
     'div',
     {
@@ -24,7 +24,7 @@ function portHandle(port: PortSpec): ReactNode {
       className: `node-port node-port-${port.direction}`,
     },
     createElement('span', { className: 'node-port-dot', 'aria-hidden': true }),
-    createElement('span', { className: 'node-port-label' }, port.name),
+    visible ? createElement('span', { className: 'node-port-label' }, port.name) : null,
   );
 }
 
@@ -35,6 +35,10 @@ export function BlockNode(props: BlockNodeProps): ReactElement {
   const inputs = ports.filter((port) => port.direction === 'in');
   const outputs = ports.filter((port) => port.direction === 'out');
   const variant = props.variant ?? spec.kind;
+  const showPortLabels =
+    typeof node.data?.portLabelsVisible === 'boolean'
+      ? node.data.portLabelsVisible
+      : spec.kind === 'compute' || String(spec.id) === 'Compute';
   return createElement(
     'div',
     {
@@ -62,12 +66,12 @@ export function BlockNode(props: BlockNodeProps): ReactElement {
       createElement(
         'div',
         { 'data-testid': 'node-port-group-in', className: 'node-port-group node-port-group-in' },
-        inputs.map(portHandle),
+        inputs.map((port) => portHandle(port, showPortLabels)),
       ),
       createElement(
         'div',
         { 'data-testid': 'node-port-group-out', className: 'node-port-group node-port-group-out' },
-        outputs.map(portHandle),
+        outputs.map((port) => portHandle(port, showPortLabels)),
       ),
     ),
   );

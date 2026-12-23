@@ -62,6 +62,52 @@ export function parseProject(text: string): ParseProjectResult {
   if (!Array.isArray(semantic.lines)) {
     return { ok: false, error: '工程文档的 semantic.lines 必须是数组' };
   }
+  // 可选子模块定义表：最小结构校验（旧工程无 subsystems 字段直接兼容）
+  if (semantic.subsystems !== undefined) {
+    if (!isRecord(semantic.subsystems)) {
+      return { ok: false, error: '工程文档的 semantic.subsystems 必须是对象' };
+    }
+    for (const [defId, def] of Object.entries(semantic.subsystems)) {
+      if (!isRecord(def)) {
+        return { ok: false, error: `子模块定义 semantic.subsystems[${defId}] 必须是对象` };
+      }
+      if (!Array.isArray(def.blocks)) {
+        return { ok: false, error: `子模块定义 semantic.subsystems[${defId}].blocks 必须是数组` };
+      }
+      if (!Array.isArray(def.lines)) {
+        return { ok: false, error: `子模块定义 semantic.subsystems[${defId}].lines 必须是数组` };
+      }
+      if (def.name !== undefined && typeof def.name !== 'string') {
+        return { ok: false, error: `子模块定义 semantic.subsystems[${defId}].name 必须是字符串` };
+      }
+    }
+  }
+  // 可选子模块内部视图：view.subsystems[defId] 必须为对象，nodes/edges 若存在必须为数组
+  if (value.view !== undefined) {
+    if (!isRecord(value.view)) {
+      return { ok: false, error: '工程文档的 view 必须是对象' };
+    }
+    const subViews = value.view.subsystems;
+    if (subViews !== undefined) {
+      if (!isRecord(subViews)) {
+        return { ok: false, error: '工程文档的 view.subsystems 必须是对象' };
+      }
+      for (const [defId, subView] of Object.entries(subViews)) {
+        if (!isRecord(subView)) {
+          return { ok: false, error: `子模块视图 view.subsystems[${defId}] 必须是对象` };
+        }
+        if (subView.nodes !== undefined && !Array.isArray(subView.nodes)) {
+          return { ok: false, error: `子模块视图 view.subsystems[${defId}].nodes 必须是数组` };
+        }
+        if (subView.edges !== undefined && !Array.isArray(subView.edges)) {
+          return { ok: false, error: `子模块视图 view.subsystems[${defId}].edges 必须是数组` };
+        }
+        if (subView.subsystems !== undefined && !isRecord(subView.subsystems)) {
+          return { ok: false, error: `子模块视图 view.subsystems[${defId}].subsystems 必须是对象` };
+        }
+      }
+    }
+  }
   return { ok: true, document: value as unknown as ModelDocument };
 }
 

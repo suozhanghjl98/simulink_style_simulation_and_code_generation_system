@@ -45,6 +45,8 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_PARAM: 'E_PARAM',
   E_BOUNDARY: 'E_BOUNDARY',
   E_TYPE: 'E_TYPE',
+  /** 子模块：定义缺失/循环/嵌套过深、接口标签非法/重名、根作用域出现标签 */
+  E_SUBSYSTEM: 'E_SUBSYSTEM',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -68,6 +70,7 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_PARAM: 'error',
   E_BOUNDARY: 'error',
   E_TYPE: 'error',
+  E_SUBSYSTEM: 'error',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(
@@ -84,7 +87,12 @@ export const WARNING_CODES: readonly KnownDiagnosticCode[] = Object.keys(
     DIAGNOSTIC_SEVERITY[code as KnownDiagnosticCode] === 'warning',
 );
 
-/** I2：块类型封闭 */
+/**
+ * I2：块类型封闭。
+ * 末尾三类为子模块结构块：Subsystem（父级实例，端口由定义动态派生）、
+ * Inport / Outport（子模块内部接口标签：Inport 固定输出 y，Outport 固定输入 u）。
+ * 结构块不进入普通块库，仅在子模块作用域按需提供接口标签。
+ */
 export const BLOCK_TYPES = [
   'Integrator',
   'ZOH',
@@ -93,8 +101,22 @@ export const BLOCK_TYPES = [
   'Goto',
   'From',
   'Observer',
+  'Subsystem',
+  'Inport',
+  'Outport',
 ] as const;
 export type BlockType = (typeof BLOCK_TYPES)[number];
+
+/** 子模块结构块类型（端口由定义派生/静态固定，不进入普通块库） */
+export const SUBSYSTEM_STRUCTURAL_TYPES = ['Subsystem', 'Inport', 'Outport'] as const;
+export type SubsystemStructuralType = (typeof SUBSYSTEM_STRUCTURAL_TYPES)[number];
+
+/** 子模块内部接口标签块类型 */
+export const PORT_LABEL_BLOCK_TYPES = ['Inport', 'Outport'] as const;
+export type PortLabelBlockType = (typeof PORT_LABEL_BLOCK_TYPES)[number];
+
+/** 子模块定义嵌套深度上限（根为 0，超过即报 E_SUBSYSTEM） */
+export const SUBSYSTEM_MAX_DEPTH = 16;
 
 export const STATE_BLOCK_TYPES = ['Integrator', 'ZOH', 'UnitDelay'] as const;
 export const ALIAS_BLOCK_TYPES = ['Goto', 'From'] as const;

@@ -60,6 +60,13 @@ export interface EditorAdapterHandle extends EditorAdapter {
   subscribeNotice(handler: (message: string) => void): () => void;
   /** 屏幕坐标 → flow 坐标（块库拖入落点）；画布实例不可用时返回 undefined */
   toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined;
+  /**
+   * 切换当前编辑作用域（子模块定义 ID；缺省/undefined 为根作用域）。
+   * 仅影响画布派生与事件折出的作用域路由，不写 ModelDocument。
+   */
+  setScope?(definitionId?: string): void;
+  /** 当前编辑作用域（undefined 表示根作用域） */
+  getScope?(): string | undefined;
 }
 
 const EMPTY_SELECTION: CanvasSelection = { nodeIds: [], edgeIds: [] };
@@ -95,6 +102,42 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
   let focusState: FocusState = {};
   let unsubscribe: (() => void) | undefined;
   let mounted = false;
+  let scopeDefinitionId: string | undefined;
+
+  /** 当前作用域的文档投影：子模块作用域用定义 blocks/lines 与 view.subsystems[defId] */
+  function project(next: ModelDocument): {
+    semantic: ModelDocument['semantic'];
+    view: ModelDocument['view'];
+    projected: ModelDocument;
+  } {
+    if (!scopeDefinitionId) return { semantic: next.semantic, view: next.view, projected: next };
+    const def = next.semantic.subsystems?.[scopeDefinitionId];
+    if (!def) return { semantic: next.semantic, view: next.view, projected: next };
+    const semantic: ModelDocument['semantic'] = {
+      ...next.semantic,
+      blocks: def.blocks,
+      lines: def.lines,
+    };
+    const view = next.view?.subsystems?.[scopeDefinitionId];
+    return { semantic, view, projected: { ...next, semantic, view } };
+  }
+
+  function contextFor(next: ModelDocument): FoldContext {
+    const projected = project(next);
+    return {
+      document: projected.projected,
+      registry,
+      ...(options.grid !== undefined ? { grid: options.grid } : {}),
+      ...(scopeDefinitionId !== undefined ? { scope: scopeDefinitionId } : {}),
+    };
+  }
+
+  function stampScope(cmd: Command): Command {
+    if (scopeDefinitionId !== undefined && cmd.kind !== 'select') {
+      return { ...cmd, scope: scopeDefinitionId };
+    }
+    return cmd;
+  }
 
   function notify(cmd: Command): void {
     for (const handler of [...handlers]) handler(cmd);
@@ -122,8 +165,9 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
   }
 
   const onEvent = (event: AdapterEvent): void => {
-    const context: FoldContext = { document, registry, grid: options.grid };
-    for (const cmd of foldEvent(event, { context })) {
+    const context = contextFor(document);
+    for (const folded of foldEvent(event, { context })) {
+      const cmd = stampScope(folded);
       // 选中态不写 ModelDocument，只更新 adapter 派生的受控 selected 标记
       if (cmd.kind === 'select') {
         const payload = cmd.payload as { ids?: string[]; edgeIds?: string[] };
@@ -139,7 +183,8 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
   bridge = bridge ?? createFlowBridge(onEvent, notifyNotice);
   function render(next: ModelDocument): void {
     document = next;
-    canvas = selector(next.semantic, next.view, registry);
+    const projected = project(next);
+    canvas = selector(projected.semantic, projected.view, registry);
     if (mounted) bridge?.update(canvas, selection, focusTarget());
   }
 
@@ -154,6 +199,7 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     selection = EMPTY_SELECTION;
     focusState = {};
     mounted = false;
+    scopeDefinitionId = undefined;
   }
 
   const handle: EditorAdapterHandle = {
@@ -191,8 +237,8 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
       return () => handlers.delete(handler);
     },
     handleEvent(event: AdapterEvent): Command[] {
-      const context: FoldContext = { document, registry, grid: options.grid };
-      const commands = foldEvent(event, { context });
+      const context = contextFor(document);
+      const commands = foldEvent(event, { context }).map(stampScope);
       for (const cmd of commands) {
         if (cmd.kind === 'select') {
           const payload = cmd.payload as { ids?: string[]; edgeIds?: string[] };
@@ -203,6 +249,17 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
         notify(cmd);
       }
       return commands;
+    },
+    setScope(definitionId?: string): void {
+      const next = typeof definitionId === 'string' && definitionId.length > 0 ? definitionId : undefined;
+      if (next === scopeDefinitionId) return;
+      scopeDefinitionId = next;
+      selection = EMPTY_SELECTION;
+      focusState = {};
+      render(store ? store.getDocument() : document);
+    },
+    getScope(): string | undefined {
+      return scopeDefinitionId;
     },
     getCanvas(): CanvasModel {
       return canvas;

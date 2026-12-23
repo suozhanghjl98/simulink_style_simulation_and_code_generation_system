@@ -153,6 +153,11 @@ export interface Command<TPayload = Record<string, unknown>> {
   payload: TPayload;
   /** 与 ControlMessage.seq 对齐的因果序号 */
   seq?: number;
+  /**
+   * 写入作用域：缺省/空串为根作用域，否则为 semantic.subsystems / view.subsystems 的定义 ID。
+   * Immer patch 根仍为 semantic/view，撤销重做与旧命令完全兼容。
+   */
+  scope?: string;
 }
 
 export type StoreListener = (document: ModelDocument, cmd?: Command) => void;

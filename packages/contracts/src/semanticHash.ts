@@ -12,6 +12,7 @@ import type {
   SemanticBlock,
   SemanticConfig,
   Semantic,
+  SubsystemDef,
 } from './model';
 import type { NormalizedSemantic } from './ir';
 import { compilerCacheKey } from './constants';
@@ -84,6 +85,34 @@ function idKey(value: unknown): string {
   return isRecord(value) ? String(value.id ?? '') : '';
 }
 
+/**
+ * 规范化子模块定义表：定义键排序，定义内块按 ID、连线按端点键排序。
+ * 仅当存在非空定义表时返回对象（保持无子模块旧文档的规范化结果逐字节不变）。
+ */
+function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const keys = Object.keys(raw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (keys.length === 0) return undefined;
+  const out: Record<string, SubsystemDef> = {};
+  for (const key of keys) {
+    const def = isRecord(raw[key]) ? (raw[key] as UnknownRecord) : {};
+    const blocks = asArray<SemanticBlock>(def.blocks)
+      .map((block) => (isRecord(block) ? ({ ...block } as SemanticBlock) : block))
+      .sort((a, b) => idKey(a).localeCompare(idKey(b)));
+    const lines = asArray<Line>(def.lines).slice().sort((a, b) => {
+      const ka = lineKey(a);
+      const kb = lineKey(b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    out[key] = {
+      ...(typeof def.name === 'string' ? { name: def.name } : {}),
+      blocks,
+      lines,
+    };
+  }
+  return out;
+}
+
 /** 从 ModelDocument 或裸 Semantic 中抽语义段；view 完全不参与 */
 function extractSemantic(input: unknown): UnknownRecord {
   if (isRecord(input) && 'semantic' in input && isRecord(input.semantic)) {
@@ -139,6 +168,8 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     .slice()
     .sort((a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? '')));
 
+  const subsystems = normalizeSubsystems(raw.subsystems);
+
   return {
     blocks,
     lines,
@@ -148,6 +179,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     outputs,
     blockOrder: blocks.map((block) => String(block?.id ?? '')),
     lineOrder: lines.map((line) => String(line?.id ?? '')),
+    ...(subsystems ? { subsystems } : {}),
   };
 }
 

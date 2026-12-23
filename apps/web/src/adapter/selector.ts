@@ -31,7 +31,7 @@ import {
 } from './geometry';
 import type { Point } from './geometry';
 import { routeOrthogonalEdges } from './routing';
-import { portsForBlock } from '../../../../packages/blockspecs/src/computePorts';
+import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
 import type { RoutingOptions } from './routing';
 
 export interface SelectorOptions {
@@ -52,8 +52,21 @@ export interface CanvasNodeData extends Record<string, unknown> {
   style?: string;
   icon?: string;
   collapsed?: boolean;
+  /** 输入/输出端口名文字是否可见（已按 view 设置或类型默认值解析） */
+  portLabelsVisible: boolean;
   width: number;
   height: number;
+}
+
+/**
+ * 端口名文字默认可见性：仅 Compute 类模块默认显示，其余模块默认隐藏。
+ * 视图节点显式设置 `portLabelsVisible` 时以视图设置为准。
+ */
+export function defaultPortLabelsVisible(
+  blockType: string,
+  spec?: { kind?: string },
+): boolean {
+  return spec?.kind === 'compute' || blockType === 'Compute';
 }
 
 const EMPTY_REGISTRY: BlockRegistry = {
@@ -63,10 +76,14 @@ const EMPTY_REGISTRY: BlockRegistry = {
   list: () => [],
 };
 
-function specsFor(registry: BlockRegistry | undefined, block: SemanticBlock): PortSpec[] {
-  const spec = (registry ?? EMPTY_REGISTRY).get(String(block.type));
-  // 端口名来自 BlockSpec / Compute 函数定义派生；未知块类型退化为无端口，不自行编造
-  return spec ? portsForBlock(spec, block.params ?? {}) : [];
+function specsFor(
+  registry: BlockRegistry | undefined,
+  block: SemanticBlock,
+  semantic: Semantic | undefined,
+): PortSpec[] {
+  // 端口统一由 resolveBlockPorts 派生：普通块走 BlockSpec / Compute 函数定义，
+  // Subsystem 走目标定义标签，Inport/Outport 为固定静态端口；未知类型退化为无端口。
+  return resolveBlockPorts(block, semantic, registry ?? EMPTY_REGISTRY);
 }
 
 function viewNodeIndex(view: View | undefined): Map<string, ViewNode> {
@@ -102,7 +119,7 @@ export function buildCanvasModel(
   const blocks = [...semantic.blocks].sort((a, b) => a.id.localeCompare(b.id));
 
   const nodes: CanvasNode[] = blocks.map((block) => {
-    const ports = specsFor(registry, block);
+    const ports = specsFor(registry, block, semantic);
     const fallback = defaults.get(block.id) ?? {
       x: 0,
       y: 0,
@@ -133,6 +150,10 @@ export function buildCanvasModel(
       ...(viewNode?.style !== undefined ? { style: viewNode.style } : {}),
       ...(viewNode?.icon !== undefined ? { icon: viewNode.icon } : {}),
       ...(viewNode?.collapsed !== undefined ? { collapsed: viewNode.collapsed } : {}),
+      portLabelsVisible:
+        typeof viewNode?.portLabelsVisible === 'boolean'
+          ? viewNode.portLabelsVisible
+          : defaultPortLabelsVisible(String(block.type), spec),
     };
     return {
       id: block.id,

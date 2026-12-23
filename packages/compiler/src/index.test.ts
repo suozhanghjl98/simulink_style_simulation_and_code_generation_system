@@ -144,7 +144,7 @@ describe('T09 compile：十步串联与 golden ComputePlan', () => {
 
   it('阶段签名总表按 1.4.2 顺序覆盖 W1 全部阶段', () => {
     expect(Object.keys(compilerPipeline)).toEqual([
-      'validate', 'flatten', 'elaborateBody', 'inferRates',
+      'validate', 'expandSubsystems', 'flatten', 'elaborateBody', 'inferRates',
       'buildGraph', 'optimize', 'makePlan', 'compile',
     ]);
     expect(compilerPipeline.compile).toBeInstanceOf(Function);

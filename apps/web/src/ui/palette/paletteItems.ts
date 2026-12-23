@@ -14,6 +14,8 @@ const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object
   compute: 'ƒ',
   alias: '↝',
   observer: '◉',
+  subsystem: '▣',
+  'port-label': '⇥',
 });
 
 const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
@@ -21,6 +23,8 @@ const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze
   compute: '计算块',
   alias: '连接别名',
   observer: '观测',
+  subsystem: '子模块',
+  'port-label': '子模块接口',
 });
 
 export function defaultIconFor(spec: BlockSpec): string {
@@ -56,6 +60,16 @@ function paletteItemFor(spec: BlockSpec): PaletteItem {
 /** 纯函数：注册表 → 冻结的块库条目数组 */
 export function createPaletteItems(registry: BlockRegistry): readonly PaletteItem[] {
   return Object.freeze(registry.list().map(paletteItemFor));
+}
+
+/** 子模块接口标签条目（仅子模块作用域显示；从注册表可解析的 Inport / Outport 派生） */
+export function createInterfacePaletteItems(registry: BlockRegistry): readonly PaletteItem[] {
+  const items: PaletteItem[] = [];
+  for (const kind of ['Inport', 'Outport']) {
+    const spec = registry.get(kind);
+    if (spec) items.push(paletteItemFor(spec));
+  }
+  return Object.freeze(items);
 }
 
 /** 按语义类别分组，保持注册表顺序 */

@@ -6,6 +6,9 @@
  *  2. 注入的 BlockSpec 注册表逐块校验 params（BlockSpec.params 的 JSON Schema 子集）
  *  3. 端口引用完整性（悬空端口、方向不符）
  *  4. 边界元素（inputs / constants / probes / solver）合法性
+ *  5. 子模块：定义引用存在、无循环/嵌套深度上限、接口标签合法唯一、
+ *     根作用域不得出现 Inport/Outport、Subsystem 端口名与方向匹配定义标签、
+ *     块 ID 在整份文档（根 + 所有定义）内全局唯一
  * 诊断含 JSON Pointer path 与 origin；错误阻断编译，成功时给出规范化结果。
  *
  * 规范化按「块 ID → 端口名」排序重建边表与节点顺序，剔除几何/颜色等无关字段，
@@ -25,6 +28,7 @@ import type {
   Semantic,
   SemanticBlock,
   SemanticConfig,
+  SubsystemDef,
   ValidateResult,
   ValidateStage,
   ValueType,
@@ -33,12 +37,17 @@ import type {
 // 运行时值导入必须走包内相对路径；类型与签名统一走 @ode/contracts 别名。
 import {
   EXTENDED_DIAGNOSTIC_CODES,
+  SUBSYSTEM_MAX_DEPTH,
   VALUE_TYPES,
   schemaVersion,
 } from '../../contracts/src/constants';
 import { createValidator, type SchemaViolation } from '../../contracts/src/schema';
 import { hasErrors, makeDiagnostic } from '../../contracts/src/diagnostics';
-import { computePortsFromBody } from '../../blockspecs/src/computePorts';
+import {
+  isStructuralBlockType,
+  portLabelOrder,
+  resolveBlockPorts,
+} from '../../blockspecs/src/blockPorts';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -57,6 +66,14 @@ function append(base: string, token: string | number): string {
 
 function pointer(...tokens: Array<string | number>): string {
   return tokens.reduce<string>((acc, token) => append(acc, token), '');
+}
+
+function under(base: string, ...tokens: Array<string | number>): string {
+  return tokens.reduce<string>((acc, token) => append(acc, token), base);
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function diag(
@@ -246,22 +263,119 @@ function paramsDiagnostics(
   return out;
 }
 
-/* -------------------------- 3. 逐块 / 端口 / 边界 ------------------------- */
+/* -------------------------- 3. 作用域与结构校验 -------------------------- */
 
-function blockDiagnostics(semantic: Semantic, registry: BlockRegistry): Diagnostic[] {
+interface ScopeInfo {
+  /** 根作用域为 undefined；子模块作用域为定义 ID */
+  defId?: string;
+  blocks: SemanticBlock[];
+  lines: Line[];
+  /** JSON Pointer 前缀：/semantic 或 /semantic/subsystems/<def> */
+  base: string;
+  /** 原始定义对象（子模块作用域） */
+  rawDef?: UnknownRecord;
+}
+
+function rawSubsystems(semantic: Semantic): UnknownRecord | undefined {
+  const raw = (semantic as unknown as UnknownRecord).subsystems;
+  return isRecord(raw) ? raw : undefined;
+}
+
+function collectScopes(semantic: Semantic): ScopeInfo[] {
+  const scopes: ScopeInfo[] = [
+    {
+      blocks: asArray<SemanticBlock>(semantic.blocks),
+      lines: asArray<Line>(semantic.lines),
+      base: pointer('semantic'),
+    },
+  ];
+  const table = rawSubsystems(semantic);
+  if (!table) return scopes;
+  for (const key of Object.keys(table).sort(compareText)) {
+    const def = isRecord(table[key]) ? table[key] : {};
+    scopes.push({
+      defId: key,
+      blocks: asArray<SemanticBlock>(def.blocks),
+      lines: asArray<Line>(def.lines),
+      base: `${pointer('semantic', 'subsystems')}/${String(key)
+        .replace(/~/g, '~0')
+        .replace(/\//g, '~1')}`,
+      rawDef: def,
+    });
+  }
+  return scopes;
+}
+
+function structuralBlockDiagnostics(
+  block: SemanticBlock,
+  base: string,
+  origin: DiagnosticOrigin,
+  scope: ScopeInfo,
+): Diagnostic[] {
   const out: Diagnostic[] = [];
-  const blocks = asArray<SemanticBlock>(semantic.blocks);
-  const seen = new Set<string>();
+  const type = String(block.type);
+  const params = isRecord(block.params) ? block.params : {};
+  if (type === 'Subsystem') {
+    const definition = params.definition;
+    if (typeof definition !== 'string' || definition.trim() === '') {
+      out.push(
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+          `${append(base, 'params')}/definition 子模块实例缺少有效的 definition 引用`,
+          `${append(base, 'params')}/definition`,
+          origin,
+        ),
+      );
+    }
+    return out;
+  }
+  // Inport / Outport 接口标签
+  if (scope.defId === undefined) {
+    out.push(
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+        `${append(base, 'type')} 根作用域不得直接包含 ${type} 接口标签（仅子模块定义内部可用）`,
+        append(base, 'type'),
+        origin,
+      ),
+    );
+  }
+  const rawName = params.name;
+  if (typeof rawName !== 'string' || rawName.trim() === '') {
+    out.push(
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+        `${append(base, 'params')}/name ${type} 接口标签名称不能为空`,
+        `${append(base, 'params')}/name`,
+        origin,
+      ),
+    );
+  }
+  if (params.order !== undefined && portLabelOrder(block) === undefined) {
+    out.push(
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+        `${append(base, 'params')}/order 排序序号必须为有限数值`,
+        `${append(base, 'params')}/order`,
+        origin,
+      ),
+    );
+  }
+  return out;
+}
+
+function blockDiagnostics(scope: ScopeInfo, registry: BlockRegistry): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const blocks = asArray<SemanticBlock>(scope.blocks);
   blocks.forEach((block, index) => {
-    const base = pointer('semantic', 'blocks', index);
+    const base = under(scope.base, 'blocks', index);
     const id = isRecord(block) ? String(block.id ?? '') : '';
     const origin: DiagnosticOrigin = { blockId: id };
-    if (id && seen.has(id)) {
-      out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_DUPLICATE_ID, `${append(base, 'id')} 块 ID 重复：${id}`, append(base, 'id'), origin));
-    }
-    if (id) seen.add(id);
-
     const type = isRecord(block) ? String(block.type ?? '') : '';
+    if (isStructuralBlockType(type)) {
+      out.push(...structuralBlockDiagnostics(block, base, origin, scope));
+      return;
+    }
     const spec = registry.has(type) ? registry.get(type) : undefined;
     if (!spec) {
       out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_BLOCK_TYPE, `${append(base, 'type')} 未注册的块类型：${type}`, append(base, 'type'), origin));
@@ -272,24 +386,199 @@ function blockDiagnostics(semantic: Semantic, registry: BlockRegistry): Diagnost
   return out;
 }
 
+/** 块 ID 在整份文档（根 + 所有定义）内全局唯一 */
+function duplicateBlockIdDiagnostics(scopes: ScopeInfo[]): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const seen = new Map<string, string>();
+  for (const scope of scopes) {
+    asArray<SemanticBlock>(scope.blocks).forEach((block, index) => {
+      if (!isRecord(block)) return;
+      const id = String(block.id ?? '');
+      if (!id) return;
+      const path = `${under(scope.base, 'blocks', index)}/id`;
+      if (seen.has(id)) {
+        out.push(
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_DUPLICATE_ID,
+            `${path} 块 ID 重复：${id}`,
+            path,
+            { blockId: id },
+          ),
+        );
+      } else {
+        seen.set(id, path);
+      }
+    });
+  }
+  return out;
+}
+
+/** 子模块定义：接口标签名非空且输入/输出合计唯一 */
+function labelDiagnostics(scope: ScopeInfo): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  if (scope.defId === undefined) return out;
+  const seen = new Map<string, string>();
+  asArray<SemanticBlock>(scope.blocks).forEach((block, index) => {
+    if (!isRecord(block)) return;
+    if (block.type !== 'Inport' && block.type !== 'Outport') return;
+    const id = String(block.id ?? '');
+    const origin: DiagnosticOrigin = { blockId: id };
+    const rawName = (isRecord(block.params) ? block.params : {}).name;
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!name) return; // 空名称已由 structuralBlockDiagnostics 报告
+    const path = `${under(scope.base, 'blocks', index, 'params')}/name`;
+    const previous = seen.get(name);
+    if (previous !== undefined) {
+      out.push(
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+          `${path} 接口标签名重复：${name}（与 ${previous} 冲突，输入输出合计唯一）`,
+          path,
+          origin,
+        ),
+      );
+    } else {
+      seen.set(name, id);
+    }
+  });
+  return out;
+}
+
+interface DefEdge {
+  fromDef?: string;
+  toDef: string;
+  block: SemanticBlock;
+  path: string;
+}
+
+/** 子模块引用：定义存在、无循环、嵌套深度不超过上限 */
+function subsystemReferenceDiagnostics(semantic: Semantic, scopes: ScopeInfo[]): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const table = rawSubsystems(semantic) ?? {};
+  const defKeys = Object.keys(table);
+  const edges: DefEdge[] = [];
+
+  for (const scope of scopes) {
+    asArray<SemanticBlock>(scope.blocks).forEach((block, index) => {
+      if (!isRecord(block) || block.type !== 'Subsystem') return;
+      const params = isRecord(block.params) ? block.params : {};
+      const definition = params.definition;
+      if (typeof definition !== 'string' || definition.trim() === '') return; // 已由 structural 诊断报告
+      const id = String(block.id ?? '');
+      const origin: DiagnosticOrigin = { blockId: id };
+      const path = `${under(scope.base, 'blocks', index, 'params')}/definition`;
+      if (!Object.prototype.hasOwnProperty.call(table, definition) || !isRecord(table[definition])) {
+        out.push(
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+            `${path} 引用了不存在的子模块定义 ${definition}`,
+            path,
+            origin,
+          ),
+        );
+        return;
+      }
+      edges.push({ fromDef: scope.defId, toDef: definition, block, path });
+    });
+  }
+
+  // 1) 循环引用检测（按定义字母序 DFS；每个回边报一次在引用块上）
+  const state = new Map<string, 0 | 1 | 2>();
+  const reportedCycle = new Set<string>();
+  const visit = (defId: string, stack: string[]): void => {
+    state.set(defId, 1);
+    stack.push(defId);
+    for (const edge of edges) {
+      if (edge.fromDef !== defId) continue;
+      const target = edge.toDef;
+      if (state.get(target) === 1) {
+        if (!reportedCycle.has(edge.path)) {
+          reportedCycle.add(edge.path);
+          const cycle = [...stack.slice(stack.indexOf(target)), target].join(' → ');
+          out.push(
+            diag(
+              EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+              `${edge.path} 子模块定义循环引用：${cycle}`,
+              edge.path,
+              { blockId: String(edge.block.id ?? '') },
+            ),
+          );
+        }
+      } else if (!state.get(target)) {
+        visit(target, stack);
+      }
+    }
+    stack.pop();
+    state.set(defId, 2);
+  };
+  for (const key of [...defKeys].sort(compareText)) {
+    if (!state.get(key)) visit(key, []);
+  }
+
+  // 2) 嵌套深度：每个定义深度 = 1 + 父作用域定义深度（根作用域为 0；未被引用的定义按一层算）
+  const incoming = new Map<string, DefEdge[]>();
+  for (const edge of edges) {
+    const list = incoming.get(edge.toDef) ?? [];
+    list.push(edge);
+    incoming.set(edge.toDef, list);
+  }
+  const depthMemo = new Map<string, number>();
+  const depthOf = (defId: string, stack: Set<string>): number => {
+    const memo = depthMemo.get(defId);
+    if (memo !== undefined) return memo;
+    if (stack.has(defId)) return 0; // 循环已单独报错，避免无限递归
+    stack.add(defId);
+    const list = incoming.get(defId) ?? [];
+    let depth = 1;
+    if (list.length > 0) {
+      depth = 0;
+      for (const edge of list) {
+        const candidate = edge.fromDef === undefined ? 1 : depthOf(edge.fromDef, stack) + 1;
+        if (candidate > depth) depth = candidate;
+      }
+    }
+    stack.delete(defId);
+    depthMemo.set(defId, depth);
+    return depth;
+  };
+  const reportedDepth = new Set<string>();
+  for (const edge of edges) {
+    if (reportedDepth.has(edge.path)) continue;
+    if (depthOf(edge.toDef, new Set()) > SUBSYSTEM_MAX_DEPTH) {
+      reportedDepth.add(edge.path);
+      out.push(
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+          `${edge.path} 子模块嵌套深度超过上限 ${SUBSYSTEM_MAX_DEPTH}`,
+          edge.path,
+          { blockId: String(edge.block.id ?? '') },
+        ),
+      );
+    }
+  }
+  return out;
+}
+
+/* -------------------------- 4. 逐块 / 端口 / 边界 ------------------------- */
+
 function cleanRef(value: unknown): PortRef {
   const ref = isRecord(value) ? value : {};
   return { block: String(ref.block ?? ''), port: String(ref.port ?? '') };
 }
 
-function portDiagnostics(semantic: Semantic, registry: BlockRegistry): Diagnostic[] {
+function portDiagnostics(scope: ScopeInfo, semantic: Semantic, registry: BlockRegistry): Diagnostic[] {
   const out: Diagnostic[] = [];
-  const blocks = asArray<SemanticBlock>(semantic.blocks);
+  const blocks = asArray<SemanticBlock>(scope.blocks);
   const byId = new Map<string, SemanticBlock>();
   for (const block of blocks) {
     if (isRecord(block) && typeof block.id === 'string' && !byId.has(block.id)) {
       byId.set(block.id, block);
     }
   }
-  const lines = asArray<Line>(semantic.lines);
+  const lines = asArray<Line>(scope.lines);
   const lineIds = new Set<string>();
   lines.forEach((line, index) => {
-    const base = pointer('semantic', 'lines', index);
+    const base = under(scope.base, 'lines', index);
     const lineId = isRecord(line) ? String(line.id ?? '') : '';
     if (lineId && lineIds.has(lineId)) {
       out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_DUPLICATE_ID, `${append(base, 'id')} 连线 ID 重复：${lineId}`, append(base, 'id'), { lineId }));
@@ -310,29 +599,18 @@ function portDiagnostics(semantic: Semantic, registry: BlockRegistry): Diagnosti
         out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_DANGLING_PORT, `${append(ep, 'block')} 引用了不存在的块 ${ref.block}`, append(ep, 'block'), origin));
         continue;
       }
-      const spec = registry.has(String(target.type)) ? registry.get(String(target.type)) : undefined;
-      if (!spec) continue; // 类型错误已由 E_BLOCK_TYPE 报告，避免重复噪声
+      const targetType = String(target.type);
+      const structural = isStructuralBlockType(targetType);
+      const spec = !structural && registry.has(targetType) ? registry.get(targetType) : undefined;
+      if (!structural && !spec) continue; // 类型错误已由 E_BLOCK_TYPE 报告，避免重复噪声
       const direction = side === 'from' ? 'out' : 'in';
       const declared = new Set<string>();
-      if (spec.kind === 'compute') {
-        // Compute 端口由 Python 函数定义（def 参数 / return 值）派生；
-        // 无定义时回退 BlockSpec.ports（真实 Compute 为空，测试注册表可给静态端口）
-        const params = isRecord(target.params) ? target.params : {};
-        const body = typeof params.body === 'string' ? params.body : '';
-        const derived = computePortsFromBody(body);
-        if (derived) {
-          for (const name of direction === 'in' ? derived.inputs : derived.outputs) declared.add(name);
-        } else {
-          for (const port of spec.ports) {
-            if (port.direction === direction) declared.add(port.name);
-          }
-        }
-      } else {
-        for (const port of spec.ports) {
-          if (port.direction === direction) declared.add(port.name);
-        }
+      // 统一端口派生：Subsystem 由定义标签派生、Inport/Outport 静态、普通块走 BlockSpec/Compute
+      for (const port of resolveBlockPorts(target, semantic, registry)) {
+        if (port.direction === direction) declared.add(port.name);
       }
-      if (declared.size > 0 && !declared.has(ref.port)) {
+      // 结构块即使没有声明任何该方向端口也必须严格校验；普通块保持既有口径（空集合不约束）
+      if ((declared.size > 0 || structural) && !declared.has(ref.port)) {
         out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_DANGLING_PORT, `${append(ep, 'port')} 块 ${ref.block} 无 ${direction} 端口 ${ref.port}`, append(ep, 'port'), origin));
       }
     }
@@ -425,7 +703,7 @@ function boundaryDiagnostics(semantic: Semantic): Diagnostic[] {
   return out;
 }
 
-/* ------------------------------- 4. 规范化 ------------------------------- */
+/* ------------------------------- 5. 规范化 ------------------------------- */
 
 /** 结构化无关字段（几何/颜色/折点等纯显示属性），不进入语义哈希 */
 const IRRELEVANT_KEYS = new Set([
@@ -517,6 +795,36 @@ function idKey(value: unknown): string {
 }
 
 /**
+ * 规范化子模块定义表：定义键、内部块（按 ID）、连线（按端点键）稳定排序。
+ * 仅当存在非空定义表时返回（旧文档规范化结果逐字段不变，哈希不漂移）。
+ */
+function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undefined {
+  if (!isRecord(raw)) return undefined;
+  const keys = Object.keys(raw).sort(compareText);
+  if (keys.length === 0) return undefined;
+  const out: Record<string, SubsystemDef> = {};
+  for (const key of keys) {
+    const def = isRecord(raw[key]) ? raw[key] : {};
+    const blocks = asArray<SemanticBlock>(def.blocks)
+      .map(cleanBlock)
+      .sort((a, b) => idKey(a).localeCompare(idKey(b)));
+    const lines = asArray<Line>(def.lines)
+      .map(cleanLine)
+      .sort((a, b) => {
+        const ka = lineKey(a);
+        const kb = lineKey(b);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
+    out[key] = {
+      ...(typeof def.name === 'string' ? { name: def.name } : {}),
+      blocks,
+      lines,
+    };
+  }
+  return out;
+}
+
+/**
  * 按「块 ID → 端口名」排序重建边表与节点顺序，去掉无关字段，输出 NormalizedSemantic。
  * 纯函数：复制而非原地排序，输入不被修改；与 contracts 冻结的规范化同口径。
  */
@@ -572,6 +880,8 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     ...(rawConfig.probes ? { probes } : {}),
   } as unknown as SemanticConfig;
 
+  const subsystems = normalizeSubsystems(raw.subsystems);
+
   return {
     blocks,
     lines,
@@ -581,19 +891,28 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     outputs,
     blockOrder: blocks.map((block) => String(block?.id ?? '')),
     lineOrder: lines.map((line) => String(line?.id ?? '')),
+    ...(subsystems ? { subsystems } : {}),
   };
 }
 
-/* ----------------------------- 5. validate 入口 ---------------------------- */
+/* ----------------------------- 6. validate 入口 ---------------------------- */
 
 /** 冻结签名 ValidateStage：错误阻断（normalized 省略），成功时给出规范化结果 */
 export const validate: ValidateStage = (semantic: Semantic, registry: BlockRegistry): ValidateResult => {
+  const scopes = collectScopes(semantic);
   const diagnostics: Diagnostic[] = [
     ...schemaDiagnostics(semantic),
-    ...blockDiagnostics(semantic, registry),
-    ...portDiagnostics(semantic, registry),
-    ...boundaryDiagnostics(semantic),
+    ...duplicateBlockIdDiagnostics(scopes),
+    ...subsystemReferenceDiagnostics(semantic, scopes),
   ];
+  for (const scope of scopes) {
+    diagnostics.push(...blockDiagnostics(scope, registry));
+    diagnostics.push(...labelDiagnostics(scope));
+  }
+  for (const scope of scopes) {
+    diagnostics.push(...portDiagnostics(scope, semantic, registry));
+  }
+  diagnostics.push(...boundaryDiagnostics(semantic));
   if (hasErrors(diagnostics)) return { ok: false, diagnostics };
   return { ok: true, diagnostics, normalized: normalizeSemantic(semantic) };
 };

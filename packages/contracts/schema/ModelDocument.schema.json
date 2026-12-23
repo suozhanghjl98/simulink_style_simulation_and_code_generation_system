@@ -4,55 +4,112 @@
   "title": "ModelDocument",
   "description": "跨层唯一来源之一。semantic 是编译器唯一输入；view 是纯显示数据，编译器不得读取。删除整段 view 仍须可 headless 编译。",
   "type": "object",
-  "required": ["schemaVersion", "id", "name", "semantic"],
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "semantic"
+  ],
   "properties": {
     "schemaVersion": {
       "type": "string",
       "minLength": 1,
       "description": "契约版本；冻结值见 constants.schemaVersion"
     },
-    "id": { "type": "string", "minLength": 1 },
-    "name": { "type": "string" },
-    "semantic": { "$ref": "#/definitions/Semantic" },
-    "view": { "$ref": "#/definitions/View" }
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "semantic": {
+      "$ref": "#/definitions/Semantic"
+    },
+    "view": {
+      "$ref": "#/definitions/View"
+    }
   },
   "definitions": {
     "Semantic": {
       "type": "object",
       "description": "语义段：块实例、连线、边界元素、求解与探针配置。规范化按 块 ID → 端口名 排序。",
-      "required": ["blocks", "lines", "boundaries", "config"],
+      "required": [
+        "blocks",
+        "lines",
+        "boundaries",
+        "config"
+      ],
       "properties": {
         "blocks": {
           "type": "array",
-          "items": { "$ref": "#/definitions/SemanticBlock" }
+          "items": {
+            "$ref": "#/definitions/SemanticBlock"
+          }
         },
         "lines": {
           "type": "array",
           "description": "信号连线；展平后由 from.block → from.port → to.block → to.port 规范化重排",
-          "items": { "$ref": "#/definitions/Line" }
+          "items": {
+            "$ref": "#/definitions/Line"
+          }
         },
-        "boundaries": { "$ref": "#/definitions/Boundaries" },
-        "config": { "$ref": "#/definitions/SemanticConfig" },
+        "boundaries": {
+          "$ref": "#/definitions/Boundaries"
+        },
+        "config": {
+          "$ref": "#/definitions/SemanticConfig"
+        },
         "constants": {
           "type": "object",
           "description": "编译器常量表（可选位置；规范来源是 boundaries.constants），编译期内联，不占槽位",
-          "additionalProperties": { "type": "number" }
+          "additionalProperties": {
+            "type": "number"
+          }
         },
         "outputs": {
           "type": "array",
           "description": "对外输出端口；C3 反向闭包的根之一",
-          "items": { "$ref": "#/definitions/OutputDecl" }
+          "items": {
+            "$ref": "#/definitions/OutputDecl"
+          }
+        },
+        "subsystems": {
+          "type": "object",
+          "description": "子模块定义表：defId → 定义（P0 每个定义只属于一个实例）；旧工程缺省即可",
+          "additionalProperties": {
+            "$ref": "#/definitions/SubsystemDef"
+          }
         }
       }
     },
     "SemanticBlock": {
       "type": "object",
-      "required": ["id", "type", "params"],
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
         "type": {
           "type": "string",
-          "enum": ["Integrator", "ZOH", "UnitDelay", "Compute", "Goto", "From", "Observer"]
+          "enum": [
+            "Integrator",
+            "ZOH",
+            "UnitDelay",
+            "Compute",
+            "Goto",
+            "From",
+            "Observer",
+            "Subsystem",
+            "Inport",
+            "Outport"
+          ],
+          "description": "块类型；Subsystem 为子模块实例（端口由定义内标签派生），Inport/Outport 为子模块接口标签（仅子模块内合法）"
         },
         "params": {
           "type": "object",
@@ -61,111 +118,254 @@
         "ports": {
           "type": "array",
           "description": "可选：Compute 函数体签名导出的端口声明",
-          "items": { "$ref": "#/definitions/PortRef" }
+          "items": {
+            "$ref": "#/definitions/PortRef"
+          }
         }
       }
     },
     "PortRef": {
       "type": "object",
-      "required": ["block", "port"],
+      "required": [
+        "block",
+        "port"
+      ],
       "properties": {
-        "block": { "type": "string", "minLength": 1 },
-        "port": { "type": "string", "minLength": 1 }
+        "block": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "Line": {
       "type": "object",
-      "required": ["id", "from", "to"],
+      "required": [
+        "id",
+        "from",
+        "to"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "from": { "$ref": "#/definitions/PortRef" },
-        "to": { "$ref": "#/definitions/PortRef" },
-        "type": { "type": "string" },
-        "dimension": { "type": "integer", "minimum": 1 },
-        "signal": { "type": "string" }
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "$ref": "#/definitions/PortRef"
+        },
+        "to": {
+          "$ref": "#/definitions/PortRef"
+        },
+        "type": {
+          "type": "string"
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signal": {
+          "type": "string"
+        }
       }
     },
     "Boundaries": {
       "type": "object",
       "description": "边界元素不是块（I2）。inputs 为显式输入端口，constants 为编译器常量表。",
-      "required": ["inputs", "constants"],
+      "required": [
+        "inputs",
+        "constants"
+      ],
       "properties": {
         "inputs": {
           "type": "array",
-          "items": { "$ref": "#/definitions/InputDecl" }
+          "items": {
+            "$ref": "#/definitions/InputDecl"
+          }
         },
         "constants": {
           "type": "object",
           "description": "编译器常量表：字面量内联；可调量必须作为函数输入，不得放这里",
-          "additionalProperties": { "type": "number" }
+          "additionalProperties": {
+            "type": "number"
+          }
         },
         "outputs": {
           "type": "array",
-          "items": { "$ref": "#/definitions/OutputDecl" }
+          "items": {
+            "$ref": "#/definitions/OutputDecl"
+          }
         }
       }
     },
     "InputDecl": {
       "type": "object",
-      "required": ["name", "type"],
+      "required": [
+        "name",
+        "type"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "type": { "type": "string", "enum": ["real", "vector", "boolean"] },
-        "dimension": { "type": "integer", "minimum": 1 },
-        "default": { "type": "number" },
-        "tunable": { "type": "boolean" }
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default": {
+          "type": "number"
+        },
+        "tunable": {
+          "type": "boolean"
+        }
       }
     },
     "OutputDecl": {
       "type": "object",
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "properties": {
-        "name": { "type": "string", "minLength": 1 },
-        "type": { "type": "string", "enum": ["real", "vector", "boolean"] },
-        "dimension": { "type": "integer", "minimum": 1 },
-        "slot": { "type": "integer", "minimum": 0 }
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "slot": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "SemanticConfig": {
       "type": "object",
-      "required": ["solver"],
+      "required": [
+        "solver"
+      ],
       "properties": {
-        "solver": { "$ref": "#/definitions/SolverConfig" },
+        "solver": {
+          "$ref": "#/definitions/SolverConfig"
+        },
         "probes": {
           "type": "array",
-          "items": { "$ref": "#/definitions/Probe" }
+          "items": {
+            "$ref": "#/definitions/Probe"
+          }
         }
       }
     },
     "SolverConfig": {
       "type": "object",
-      "required": ["type"],
+      "required": [
+        "type"
+      ],
       "properties": {
         "type": {
           "type": "string",
           "description": "求解器：fixed-step-euler（兼容默认）/ odeN / ode45 / ode23 / ode113 / ode15s / ode23s / ode23t / ode23tb"
         },
-        "h": { "type": "number", "exclusiveMinimum": 0, "description": "仿真步长；缺省由离散模块最小采样周期自动推导" },
-        "step": { "type": "number", "exclusiveMinimum": 0, "description": "h 的兼容别名" },
-        "stop": { "type": "number", "exclusiveMinimum": 0, "description": "停止时间" },
-        "tolerance": { "type": "number", "minimum": 0 },
-        "absTol": { "type": "number", "exclusiveMinimum": 0, "description": "绝对容差" },
-        "relTol": { "type": "number", "exclusiveMinimum": 0, "description": "相对容差" },
-        "minStep": { "type": "number", "exclusiveMinimum": 0, "description": "自适应最小步长" },
-        "maxStep": { "type": "number", "exclusiveMinimum": 0, "description": "自适应最大步长" },
-        "order": { "type": "integer", "minimum": 1, "maximum": 4, "description": "odeN 阶数" },
-        "precisionMode": { "type": "string", "enum": ["strict", "fast"] }
+        "h": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "仿真步长；缺省由离散模块最小采样周期自动推导"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "h 的兼容别名"
+        },
+        "stop": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "停止时间"
+        },
+        "tolerance": {
+          "type": "number",
+          "minimum": 0
+        },
+        "absTol": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "绝对容差"
+        },
+        "relTol": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "相对容差"
+        },
+        "minStep": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "自适应最小步长"
+        },
+        "maxStep": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "自适应最大步长"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "description": "odeN 阶数"
+        },
+        "precisionMode": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "fast"
+          ]
+        }
       }
     },
     "Probe": {
       "type": "object",
-      "required": ["signal", "name"],
+      "required": [
+        "signal",
+        "name"
+      ],
       "properties": {
-        "id": { "type": "string" },
-        "signal": { "type": "string", "minLength": 1, "description": "连线 ID 或信号名" },
-        "name": { "type": "string", "minLength": 1 },
-        "enabled": { "type": "boolean" },
-        "group": { "type": "string", "description": "结果展示分组" }
+        "id": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string",
+          "minLength": 1,
+          "description": "连线 ID 或信号名"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string",
+          "description": "结果展示分组"
+        }
       }
     },
     "View": {
@@ -174,43 +374,90 @@
       "properties": {
         "nodes": {
           "type": "array",
-          "items": { "$ref": "#/definitions/ViewNode" }
+          "items": {
+            "$ref": "#/definitions/ViewNode"
+          }
         },
         "edges": {
           "type": "array",
-          "items": { "$ref": "#/definitions/ViewEdge" }
+          "items": {
+            "$ref": "#/definitions/ViewEdge"
+          }
         },
         "annotations": {
           "type": "array",
-          "items": { "$ref": "#/definitions/Annotation" }
+          "items": {
+            "$ref": "#/definitions/Annotation"
+          }
+        },
+        "subsystems": {
+          "type": "object",
+          "description": "子模块内部视图：defId → View（几何/折点/显示名称），纯显示不参与语义哈希",
+          "additionalProperties": {
+            "$ref": "#/definitions/View"
+          }
         }
       }
     },
     "ViewNode": {
       "type": "object",
-      "required": ["id", "x", "y"],
+      "required": [
+        "id",
+        "x",
+        "y"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
-        "x": { "type": "number" },
-        "y": { "type": "number" },
-        "w": { "type": "number" },
-        "h": { "type": "number" },
-        "style": { "type": "string" },
-        "icon": { "type": "string" },
-        "label": { "type": "string" },
-        "collapsed": { "type": "boolean" }
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number"
+        },
+        "h": {
+          "type": "number"
+        },
+        "style": {
+          "type": "string"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "collapsed": {
+          "type": "boolean"
+        },
+        "portLabelsVisible": {
+          "type": "boolean",
+          "description": "是否显示输入/输出端口名文字；缺省时仅 Compute 类模块显示"
+        }
       }
     },
     "ViewEdge": {
       "type": "object",
-      "required": ["id"],
+      "required": [
+        "id"
+      ],
       "properties": {
-        "id": { "type": "string", "minLength": 1 },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
         "points": {
           "type": "array",
           "items": {
             "type": "array",
-            "items": { "type": "number" },
+            "items": {
+              "type": "number"
+            },
             "minItems": 2,
             "maxItems": 2
           }
@@ -220,10 +467,44 @@
     "Annotation": {
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "text": { "type": "string" },
-        "x": { "type": "number" },
-        "y": { "type": "number" }
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      }
+    },
+    "SubsystemDef": {
+      "type": "object",
+      "description": "子模块定义：内部块/连线与根同构；接口端口由 Inport/Outport 标签块的 params.name 派生",
+      "required": [
+        "blocks",
+        "lines"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "子模块显示名称（可选）"
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SemanticBlock"
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Line"
+          }
+        }
       }
     }
   }

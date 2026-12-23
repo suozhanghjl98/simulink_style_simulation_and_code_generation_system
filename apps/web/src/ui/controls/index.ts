@@ -2,7 +2,7 @@
 export { FrameChannel, FrameChannelDisconnectedError } from './frameChannel';
 export { RunController } from './runController';
 export type { ParamChangeResult, RunControllerOptions } from './runController';
-export { createRunControlPanel } from './panel';
+export { createRunControlPanel, solverSupportsAdaptiveRollback } from './panel';
 export type { RunControlPanel, RunControlPanelOptions } from './panel';
 export {
   normalizeInputSources,

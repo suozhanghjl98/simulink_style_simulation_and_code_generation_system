@@ -27,6 +27,8 @@ export interface Inspector {
   setParams(params: Record<string, unknown>): void;
   /** 外部回写显示名称到标签输入框；同值 no-op */
   setLabel(label: string): void;
+  /** 外部回写端口标签可见性开关；同值 no-op */
+  setPortLabelsVisible(visible: boolean): void;
   /** 后端权威编译诊断回显入口 */
   showDiagnostics(diagnostics: readonly Diagnostic[]): void;
   /** 诊断列表点击后的统一定位（含 offset 字符区间高亮） */
@@ -67,6 +69,26 @@ export function createInspector(options: InspectorOptions): Inspector {
     labelField.appendChild(input);
     element.appendChild(labelField);
     labelInput = input;
+  }
+
+  // 输入/输出端口名文字开关：只回调外部写入 view，不自行改语义
+  let portLabelsInput: HTMLInputElement | undefined;
+  if (options.onPortLabelsChange) {
+    const onPortLabelsChange = options.onPortLabelsChange;
+    const portLabelsField = doc.createElement('label');
+    portLabelsField.setAttribute('data-testid', 'block-port-labels');
+    portLabelsField.textContent = '显示输入/输出标签';
+    const input = doc.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('data-testid', 'block-port-labels-input');
+    input.setAttribute('name', 'portLabelsVisible');
+    input.checked = options.portLabelsVisible ?? false;
+    input.addEventListener('change', () => {
+      onPortLabelsChange(input.checked);
+    });
+    portLabelsField.appendChild(input);
+    element.appendChild(portLabelsField);
+    portLabelsInput = input;
   }
 
   const paramPanel = createParamPanel({
@@ -130,6 +152,11 @@ export function createInspector(options: InspectorOptions): Inspector {
       if (!labelInput) return;
       if (labelInput.value === label) return;
       labelInput.value = label;
+    },
+    setPortLabelsVisible(visible) {
+      if (!portLabelsInput) return;
+      if (portLabelsInput.checked === visible) return;
+      portLabelsInput.checked = visible;
     },
     showDiagnostics(diagnostics) {
       diagnosticsPanel.setDiagnostics(diagnostics);

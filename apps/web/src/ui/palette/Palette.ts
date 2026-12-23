@@ -8,7 +8,11 @@ import { createElement } from 'react';
 import type { DragEvent, ReactElement, ReactNode } from 'react';
 import type { BlockSpec } from '@ode/contracts';
 import { writeBlockDrag, type DragTransferLike } from './dnd';
-import { createPaletteItems, groupPaletteItems } from './paletteItems';
+import {
+  createInterfacePaletteItems,
+  createPaletteItems,
+  groupPaletteItems,
+} from './paletteItems';
 import type { PaletteItem, PalettePortView, PaletteProps } from './types';
 
 function portBadge(port: PalettePortView): ReactNode {
@@ -24,6 +28,50 @@ function portBadge(port: PalettePortView): ReactNode {
       className: `palette-port palette-port-${port.direction}`,
     },
     port.name,
+  );
+}
+
+function interfaceItemView(item: PaletteItem, props: PaletteProps): ReactNode {
+  const spec: BlockSpec = item.spec;
+  return createElement(
+    'div',
+    {
+      key: item.id,
+      'data-testid': 'palette-interface-item',
+      'data-block-type': item.id,
+      'data-kind': item.kind,
+      className: 'palette-item palette-interface-item',
+      title: `${item.label}：点击添加到当前子模块定义`,
+      onClick: () => props.onAddInterface?.(spec),
+      onDoubleClick: () => props.onAddInterface?.(spec),
+    },
+    createElement('span', { className: 'palette-icon', 'aria-hidden': true }, item.icon),
+    createElement('span', { className: 'palette-label' }, item.label),
+    createElement(
+      'span',
+      { className: 'palette-ports' },
+      item.ports.map(portBadge),
+    ),
+  );
+}
+
+function interfaceGroup(props: PaletteProps): ReactNode {
+  const items = createInterfacePaletteItems(props.registry);
+  if (!props.interfaceScope || !props.onAddInterface || items.length === 0) return null;
+  return createElement(
+    'section',
+    {
+      key: '子模块接口',
+      'data-testid': 'subsystem-interface-palette',
+      'data-group': '子模块接口',
+      className: 'palette-group palette-group-interface',
+    },
+    createElement('h3', { className: 'palette-group-title' }, '子模块接口'),
+    createElement(
+      'div',
+      { className: 'palette-group-items' },
+      items.map((item) => interfaceItemView(item, props)),
+    ),
   );
 }
 
@@ -75,5 +123,6 @@ export function Palette(props: PaletteProps): ReactElement {
         ),
       ),
     ),
+    interfaceGroup(props),
   );
 }

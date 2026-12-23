@@ -97,3 +97,67 @@ export function createWaveformStore(): StoreApi<WaveformState> {
 export const selectionStore = createSelectionStore();
 export const runtimeStore = createRuntimeStore();
 export const waveformStore = createWaveformStore();
+
+
+/* ------------------------- 子模块作用域导航（临时 UI 状态） ------------------------ */
+
+/** 作用域栈帧：进入的子模块定义与父级画布中的实例 ID */
+export interface ScopeFrame {
+  readonly definitionId: string;
+  readonly instanceId: string;
+}
+
+export interface ScopeState {
+  /** 根作用域为空栈；栈顶为当前子模块作用域 */
+  readonly stack: readonly ScopeFrame[];
+  readonly revision: number;
+  /** 进入子模块（追加到栈顶） */
+  enter(definitionId: string, instanceId: string): void;
+  /** 切换到指定深度：0 为根，n 为保留前 n 帧 */
+  jumpToDepth(depth: number): void;
+  /** 直接设置完整栈（诊断跨层级定位用；非法深度自动截断） */
+  setStack(stack: readonly ScopeFrame[]): void;
+  reset(): void;
+}
+
+export type ScopeStore = StoreApi<ScopeState>;
+
+export function createScopeStore(): ScopeStore {
+  return createStore<ScopeState>((set, get) => ({
+    stack: [],
+    revision: 0,
+    enter: (definitionId, instanceId) => {
+      if (typeof definitionId !== 'string' || definitionId.length === 0) return;
+      if (typeof instanceId !== 'string' || instanceId.length === 0) return;
+      const current = get();
+      const next = [...current.stack, { definitionId, instanceId }];
+      set({ stack: next, revision: current.revision + 1 });
+    },
+    jumpToDepth: (depth) => {
+      const current = get();
+      const count = Number.isFinite(depth) ? Math.max(0, Math.min(current.stack.length, Math.trunc(depth))) : 0;
+      if (count === current.stack.length) return;
+      set({ stack: current.stack.slice(0, count), revision: current.revision + 1 });
+    },
+    setStack: (stack) => {
+      const current = get();
+      const next = stack
+        .filter((frame) => frame && typeof frame.definitionId === 'string' && typeof frame.instanceId === 'string')
+        .map((frame) => ({ definitionId: frame.definitionId, instanceId: frame.instanceId }));
+      const same =
+        next.length === current.stack.length &&
+        next.every(
+          (frame, index) =>
+            frame.definitionId === current.stack[index]?.definitionId &&
+            frame.instanceId === current.stack[index]?.instanceId,
+        );
+      if (same) return;
+      set({ stack: next, revision: current.revision + 1 });
+    },
+    reset: () => {
+      const current = get();
+      if (current.stack.length === 0) return;
+      set({ stack: [], revision: current.revision + 1 });
+    },
+  }));
+}

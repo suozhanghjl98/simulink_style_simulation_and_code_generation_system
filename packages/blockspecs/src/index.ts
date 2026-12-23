@@ -11,7 +11,9 @@
  * 所有导出的注册表均为冻结单例；不含几何/颜色字段，不含可变全局状态。
  */
 export * from './blocks';
+export * from './blockPorts';
 export * from './computePorts';
+export * from './structural';
 export * from './functions';
 export * from './jsonSchema';
 export * from './registry';

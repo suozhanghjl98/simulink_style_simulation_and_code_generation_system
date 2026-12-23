@@ -207,6 +207,26 @@ describe('T16 HTTP：模型版本、分别 diff、编译作业只提交哈希、
     expect(put.body.config.stop).toBe(0.3);
     const get = await http<SolverConfig>(api, '/models/m1/config');
     expect(get.body.stop).toBe(0.3);
+
+    const badRollback = await http<{ error: string; diagnostic?: { code: string; path: string } }>(
+      api,
+      '/models/m1/config',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ type: 'ode45', adaptiveRollback: 'off' as unknown as boolean }),
+      },
+    );
+    expect(badRollback.status).toBe(400);
+    expect(badRollback.body.error).toBe('E_PARAM');
+    expect(badRollback.body.diagnostic?.code).toBe('E_PARAM');
+    expect(badRollback.body.diagnostic?.path).toBe('/adaptiveRollback');
+
+    const rollbackOff = await http<{ config: SolverConfig }>(api, '/models/m1/config', {
+      method: 'PUT',
+      body: JSON.stringify({ type: 'ode45', adaptiveRollback: false }),
+    });
+    expect(rollbackOff.status).toBe(200);
+    expect(rollbackOff.body.config.adaptiveRollback).toBe(false);
   });
 });
 

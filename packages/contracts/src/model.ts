@@ -58,6 +58,23 @@ export interface Semantic {
   constants?: Record<string, number>;
   /** 对外输出端口；C3 反向闭包的根之一 */
   outputs?: OutputDecl[];
+  /**
+   * 子模块定义表：defId → 定义。P0 约定每个定义只属于一个 Subsystem 实例
+   * （复制实例时深拷贝定义）；定义内部可再含 Subsystem 形成嵌套（禁止循环）。
+   */
+  subsystems?: Record<string, SubsystemDef>;
+}
+
+/**
+ * 子模块定义（Subsystem）：内部块/连线与根作用域同构。
+ * 接口由定义内的 Inport / Outport 标签块（params.name）派生：
+ * Inport 固定输出端口 y，Outport 固定输入端口 u。
+ */
+export interface SubsystemDef {
+  /** 显示名称（可选；缺省回退实例 ID） */
+  name?: string;
+  blocks: SemanticBlock[];
+  lines: Line[];
 }
 
 export interface SemanticBlock {
@@ -135,6 +152,11 @@ export interface SolverConfig {
   maxStep?: number;
   /** odeN 阶数（1..4，缺省 4） */
   order?: number;
+  /**
+   * 自适应求解器是否允许局部误差超限时拒绝试探步并回退重算（默认 true）。
+   * 关闭后不再回退，按 maxStep 定步长推进。
+   */
+  adaptiveRollback?: boolean;
   precisionMode?: 'strict' | 'fast';
 }
 
@@ -152,6 +174,8 @@ export interface View {
   nodes?: ViewNode[];
   edges?: ViewEdge[];
   annotations?: Annotation[];
+  /** 子模块内部视图：defId → View（几何/折点/显示名称），不参与语义哈希 */
+  subsystems?: Record<string, View>;
 }
 
 export interface ViewNode {
@@ -164,6 +188,8 @@ export interface ViewNode {
   icon?: string;
   label?: string;
   collapsed?: boolean;
+  /** 是否显示输入/输出端口名文字；缺省时仅 Compute 类模块显示，其余隐藏 */
+  portLabelsVisible?: boolean;
 }
 
 export interface ViewEdge {

@@ -6,6 +6,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Semantic, SolverConfig } from '@ode/contracts';
 import { compile } from '../../packages/compiler/src/index';
+import { createEulerSolver } from './euler';
+import { createInterpreter } from './interp';
 import { createSolverRuntimeCore } from './stdio';
 
 const ODE_BODY = 'def f(u):\n    return neg(u)';
@@ -102,5 +104,60 @@ describe('求解器类型与精度', () => {
       core.create(result.executable!, { type: 'ode45', h: 0.1, minStep: 0.05, maxStep: 0.01 }),
     ).rejects.toThrow();
     await expect(core.create(result.executable!, { type: 'odeN', h: 0.1, order: 9 })).rejects.toThrow();
+    await expect(
+      core.create(result.executable!, {
+        type: 'ode45',
+        h: 0.1,
+        adaptiveRollback: 'yes' as unknown as boolean,
+      }),
+    ).rejects.toThrow();
+  });
+
+  it('自适应回退可选：启用时拒绝失败试探步，关闭后按 maxStep 定步长推进且不再回退', () => {
+    const result = compile(
+      decaySemantic({
+        type: 'ode45',
+        stop: 2,
+        absTol: 1e-14,
+        relTol: 1e-14,
+        minStep: 1e-9,
+        maxStep: 1,
+        adaptiveRollback: true,
+      }),
+      { cache: false },
+    );
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    expect(result.executable!.solverConfig.adaptiveRollback).toBe(true);
+    const run = (
+      adaptiveRollback: boolean,
+    ): { rejected: number; accepted: number; time: number; x: number } => {
+      const executable = {
+        ...result.executable!,
+        solverConfig: { ...result.executable!.solverConfig, adaptiveRollback },
+      };
+      const solver = createEulerSolver(executable, {
+        continuousEval: createInterpreter(executable.continuousPlan).eval,
+        discreteEval: createInterpreter(executable.discretePlan).eval,
+      });
+      let guard = 0;
+      while (solver.state.time < 2 - 1e-12 && guard < 200000) {
+        solver.step();
+        guard += 1;
+      }
+      return {
+        rejected: solver.solverStats.rejectedSteps,
+        accepted: solver.solverStats.acceptedSteps,
+        time: solver.state.time,
+        x: solver.state.continuous[0]!,
+      };
+    };
+    const enabled = run(true);
+    const disabled = run(false);
+    expect(enabled.rejected).toBeGreaterThan(0);
+    expect(disabled.rejected).toBe(0);
+    expect(disabled.accepted).toBe(2);
+    expect(disabled.accepted).toBeLessThan(enabled.accepted);
+    expect(disabled.time).toBeCloseTo(2, 9);
+    expect(Number.isFinite(disabled.x)).toBe(true);
   });
 });

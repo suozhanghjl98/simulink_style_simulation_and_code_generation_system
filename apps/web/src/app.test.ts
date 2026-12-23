@@ -989,6 +989,66 @@ describe('P0 删除选中连线与检查器装配', () => {
     }
   });
 
+  it('检查器端口标签开关：默认仅 Compute 勾选，切换走 set-port-labels 只写 view 且可撤销', async () => {
+    const base = emptyModelDocument();
+    const initial: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          {
+            id: 'Compute-1',
+            type: 'Compute',
+            params: { body: 'def f(u):\n    return u' },
+          },
+          { id: 'Integrator-1', type: 'Integrator', params: { x0: 0 } },
+        ],
+      },
+      view: {
+        nodes: [
+          { id: 'Compute-1', x: 40, y: 40 },
+          { id: 'Integrator-1', x: 240, y: 40 },
+        ],
+        edges: [],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(initial) });
+    try {
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'select', ids: ['Integrator-1'] });
+      });
+      const toggle = q('[data-testid="block-port-labels-input"]') as HTMLInputElement;
+      expect(toggle).not.toBeNull();
+      expect(toggle.checked).toBe(false);
+      await fireClick(toggle);
+      expect(
+        app.store.getView()?.nodes?.find((node) => node.id === 'Integrator-1')?.portLabelsVisible,
+      ).toBe(true);
+      expect(app.store.getHistory().undo.at(-1)?.cmd.kind).toBe('set-port-labels');
+      expect(app.store.getHistory().undo.at(-1)?.cmd.target).toBe('view');
+
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'select', ids: ['Compute-1'] });
+      });
+      const computeToggle = q('[data-testid="block-port-labels-input"]') as HTMLInputElement;
+      expect(computeToggle.checked).toBe(true);
+      await fireClick(computeToggle);
+      expect(
+        app.store.getView()?.nodes?.find((node) => node.id === 'Compute-1')?.portLabelsVisible,
+      ).toBe(false);
+
+      await act(async () => {
+        app.undo();
+      });
+      expect(
+        app.store.getView()?.nodes?.find((node) => node.id === 'Compute-1')?.portLabelsVisible,
+      ).toBeUndefined();
+      expect((q('[data-testid="block-port-labels-input"]') as HTMLInputElement).checked).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
   it('参数/显示名称外部回写不重建检查器：DOM 引用、焦点与光标保持；显示名称走 set-label 只写 view', async () => {
     const base = emptyModelDocument();
     const initial: ModelDocument = {

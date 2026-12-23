@@ -40,4 +40,8 @@ export interface InspectorOptions {
   label?: string;
   /** 提供时显示“显示名称”输入框；不自行写语义，只回调外部 */
   onLabelChange?: (label: string) => void;
+  /** 当前是否显示输入/输出端口名文字（缺省仅 Compute 模块显示） */
+  portLabelsVisible?: boolean;
+  /** 提供时显示“显示输入/输出标签”开关；不自行写语义，只回调外部 */
+  onPortLabelsChange?: (visible: boolean) => void;
 }

@@ -468,6 +468,46 @@
         background: #ffd8a8; color: #1b2333; padding: 0 1px; border-radius: 2px;
       }
       .inspector-host [data-testid="block-label-input"] { width: 100%; }
+      .inspector-host [data-testid="block-port-labels"] input[type="checkbox"] {
+        width: auto; margin-left: 6px; padding: 0; vertical-align: middle;
+      }
+      /* 子模块作用域地址栏（面包屑）：位于受控画布面板内、操作工具条上方 */
+      .scope-address-bar {
+        display: flex; align-items: center; gap: 2px; flex-wrap: wrap;
+        margin-bottom: 6px; padding: 4px 6px; flex: 0 0 auto;
+        border: 1px solid var(--line); border-radius: 6px; background: #fbfcff;
+        font-size: 11px;
+      }
+      .scope-address-title {
+        margin-right: 4px; color: var(--muted); font-weight: 650;
+        letter-spacing: .3px; user-select: none;
+      }
+      .scope-crumb {
+        padding: 3px 8px; border: 1px solid transparent; border-radius: 5px;
+        background: transparent; color: var(--muted); font-size: 11px;
+        max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .scope-crumb:hover { background: var(--accent-soft); color: var(--accent); }
+      .scope-crumb.is-current {
+        background: var(--accent-soft); border-color: #b9cdf6;
+        color: var(--accent); font-weight: 650;
+      }
+      .scope-sep { color: #9aa5b8; user-select: none; padding: 0 1px; }
+      /* 子模块结构块的视觉区分：实例（虚线感双线框）与接口标签（浅色底） */
+      .ode-block[data-block-type="Subsystem"] {
+        background: #eef2ff; border-color: #5468d4; border-width: 2px;
+      }
+      .ode-block[data-block-type="Inport"] { background: #e6fcf5; border-color: #12b886; }
+      .ode-block[data-block-type="Outport"] { background: #fff0f6; border-color: #d6336c; }
+      /* 子模块接口块库分组：仅子模块作用域显示 */
+      .palette-group-interface {
+        padding-top: 8px; border-top: 1px dashed var(--line);
+      }
+      .palette-interface-item {
+        background: #f3f7ff; border-style: dashed; cursor: pointer;
+      }
+      .palette-interface-item:hover { border-color: var(--accent); background: var(--accent-soft); }
+      .inspector-host [data-testid="port-label-field"] input { width: 100%; }
     </style>
   </head>
   <body>

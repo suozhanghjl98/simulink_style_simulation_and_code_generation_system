@@ -9,6 +9,7 @@ export type { EditorAdapterHandle, EditorAdapterOptions, FocusState } from './ed
 export {
   buildCanvasModel,
   createViewSelector,
+  defaultPortLabelsVisible,
   selectCanvasModel,
   selectDocument,
 } from './selector';

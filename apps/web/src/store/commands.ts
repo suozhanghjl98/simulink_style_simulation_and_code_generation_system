@@ -1,46 +1,61 @@
 /**
- * Command → ModelDocument 的分流应用（T18）。
+ * Command → ModelDocument 的分流应用（T18 + 子模块作用域扩展）。
  *
  * 规则：`Command.target` 决定 recipe 允许写 `semantic` / `view` / 两段；
- * 应用后由 `assertTargetPatches` 以 Immer patch 的第一段路径做硬校验，
- * 任何越界写入都会抛错且不提交，保证语义/视图不会串写。
+ * `Command.scope`（定义 ID，缺省根作用域）决定写入路由到根还是
+ * `semantic.subsystems[defId]` / `view.subsystems[defId]`；Immer patch 根仍为
+ * `semantic` / `view`，由 `assertTargetPatches` 硬校验，撤销/重做天然跨层级统一。
  *
- * 本文件不 import 任何同波次其他卡的实现：端口/参数/节点结构全部来自
- * T00 冻结的契约类型，payload 是 `Record<string, unknown>` 的结构化数据。
+ * 新增原子命令：`pack-subsystem`、`unpack-subsystem`、`clone-subsystem`、
+ * `set-port-label`。本文件只依赖冻结契约与纯工具函数，不引入全局可变状态。
  */
-import type { Command, CommandTarget, ModelDocument, View } from '@ode/contracts';
+import type {
+  Command,
+  CommandTarget,
+  Line,
+  ModelDocument,
+  PortSpec,
+  Semantic,
+  SemanticBlock,
+  SubsystemDef,
+  View,
+  ViewNode,
+} from '@ode/contracts';
 import type { Draft, Patch } from 'immer';
-import { DEFAULT_NODE_HEIGHT, minNodeHeightForPorts } from '../adapter/geometry';
 import {
-  computePortsFromBody,
-  computePortSpecs,
-} from '../../../../packages/blockspecs/src/computePorts';
-
-/** Compute 函数体派生的端口所需最小节点高度（用于输入/输出变多时自动扩高） */
-function computeMinHeight(block: unknown): number | undefined {
-  const rec = asRecord(block);
-  if (!rec || asString(rec.type) !== 'Compute') return undefined;
-  const params = asRecord(rec.params);
-  const body = params ? asString(params.body) : undefined;
-  if (body === undefined) return undefined;
-  const derived = computePortsFromBody(body);
-  if (!derived) return undefined;
-  return minNodeHeightForPorts(computePortSpecs(derived));
-}
-
-/** 仅当现有高度不足时向上扩展节点（底边保持不动，避免压到下方模块）；同步写入 view */
-function fitViewNodeToMinHeight(node: unknown, minHeight: number | undefined): void {
-  if (minHeight === undefined) return;
-  const rec = node as { h?: number; y?: number } | undefined;
-  if (!rec) return;
-  const oldH = typeof rec.h === 'number' && Number.isFinite(rec.h) ? rec.h : DEFAULT_NODE_HEIGHT;
-  if (minHeight <= oldH) return;
-  const oldY = typeof rec.y === 'number' && Number.isFinite(rec.y) ? rec.y : 0;
-  rec.h = minHeight;
-  rec.y = oldY - (minHeight - oldH);
-}
+  INPORT_OUTPUT_PORT,
+  OUTPORT_INPUT_PORT,
+  isStructuralBlockType,
+  portLabelName,
+} from '../../../../packages/blockspecs/src/blockPorts';
+import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
+
+const GRID = 20;
+const NODE_W = 160;
+const NODE_H = 80;
+
+function quantize(value: number): number {
+  return Math.round(value / GRID) * GRID;
+}
+
+function toIntOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** 深拷贝纯 JSON 数据（数组/嵌套对象不共享引用） */
+function cloneValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => cloneValue(item)) as unknown as T;
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = cloneValue(item);
+    }
+    return out as T;
+  }
+  return value;
+}
 
 export function writesSemantic(target: CommandTarget): boolean {
   return target === 'semantic' || target === 'both';
@@ -54,12 +69,15 @@ export function isSelectionCommand(cmd: Command): boolean {
   return cmd.kind === 'select';
 }
 
+const BOTH_ONLY_KINDS = new Set(['pack-subsystem', 'unpack-subsystem', 'clone-subsystem']);
+
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
 export function assertKindTarget(cmd: Command): void {
-  const viewOnly = cmd.kind === 'move-node' || cmd.kind === 'set-label';
+  const viewOnly =
+    cmd.kind === 'move-node' || cmd.kind === 'set-label' || cmd.kind === 'set-port-labels';
   const semanticOnly =
     cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe' ||
-    cmd.kind === 'set-solver-config';
+    cmd.kind === 'set-solver-config' || cmd.kind === 'set-port-label';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
@@ -70,6 +88,11 @@ export function assertKindTarget(cmd: Command): void {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "semantic": ` +
         'semantic commands require target "semantic" or "both"',
+    );
+  }
+  if (BOTH_ONLY_KINDS.has(cmd.kind) && cmd.target !== 'both') {
+    throw new Error(
+      `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) must write both "semantic" and "view"`,
     );
   }
 }
@@ -129,11 +152,36 @@ function recordField(payload: Rec, ...keys: string[]): Rec | undefined {
   return undefined;
 }
 
-/* ------------------------------ recipe ------------------------------- */
+/* ------------------------------ 作用域访问 ------------------------------- */
 
 type WritableView = Draft<View>;
+type SemanticDraft = Draft<ModelDocument>['semantic'];
+type BlockDraft = Draft<SemanticBlock>;
+type LineDraft = Draft<Line>;
 
-function ensureView(draft: Draft<ModelDocument>): WritableView {
+interface ScopeAccess {
+  readonly defId?: string;
+  readonly root: boolean;
+  readonly blocks: BlockDraft[];
+  readonly lines: LineDraft[];
+  /** 当前作用域视图（ensure：必要时创建 view / view.subsystems[defId] 及数组字段） */
+  view(): WritableView;
+  /** 根视图（父级）；ensure */
+  parentView(): WritableView;
+}
+
+interface InternalScope {
+  defId?: string;
+  blocks: BlockDraft[];
+  lines: LineDraft[];
+  view?: WritableView;
+}
+
+function writableRecord(value: unknown): Rec {
+  return value as Rec;
+}
+
+function ensureRootView(draft: Draft<ModelDocument>): WritableView {
   if (!draft.view) draft.view = {};
   const view = draft.view;
   if (!view.nodes) view.nodes = [];
@@ -142,27 +190,167 @@ function ensureView(draft: Draft<ModelDocument>): WritableView {
   return view;
 }
 
-function mergeInto(target: Rec, source: Rec): void {
-  for (const [key, value] of Object.entries(source)) {
-    target[key] = value;
+function ensureScopeView(draft: Draft<ModelDocument>, defId: string): WritableView | undefined {
+  const defs = writableRecord(draft.semantic).subsystems as Rec | undefined;
+  if (!defs || !defs[defId]) return undefined;
+  if (!draft.view) draft.view = {};
+  const rootView = draft.view;
+  if (!rootView.subsystems) rootView.subsystems = {};
+  const map = rootView.subsystems as Record<string, View>;
+  if (!map[defId]) map[defId] = {};
+  const view = map[defId] as WritableView;
+  if (!view.nodes) view.nodes = [];
+  if (!view.edges) view.edges = [];
+  if (!view.annotations) view.annotations = [];
+  return view;
+}
+
+function resolveScope(draft: Draft<ModelDocument>, defId: string | undefined): ScopeAccess | undefined {
+  if (!defId) {
+    return {
+      root: true,
+      blocks: draft.semantic.blocks as unknown as BlockDraft[],
+      lines: draft.semantic.lines as unknown as LineDraft[],
+      view: () => ensureRootView(draft),
+      parentView: () => ensureRootView(draft),
+    };
+  }
+  const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+  if (!defs || !defs[defId]) return undefined;
+  const def = defs[defId] as unknown as { blocks: BlockDraft[]; lines: LineDraft[] };
+  return {
+    defId,
+    root: false,
+    blocks: def.blocks,
+    lines: def.lines,
+    view: () => ensureScopeView(draft, defId) as WritableView,
+    parentView: () => ensureRootView(draft),
+  };
+}
+
+/** 遍历根作用域 + 所有已定义子模块作用域（Immer draft 上的只读/可写视图） */
+function allScopes(draft: Draft<ModelDocument>): InternalScope[] {
+  const list: InternalScope[] = [
+    {
+      blocks: draft.semantic.blocks as unknown as BlockDraft[],
+      lines: draft.semantic.lines as unknown as LineDraft[],
+      view: draft.view as WritableView | undefined,
+    },
+  ];
+  const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+  if (!defs) return list;
+  const views = draft.view?.subsystems as Record<string, View> | undefined;
+  for (const key of Object.keys(defs).sort()) {
+    const def = defs[key] as unknown as { blocks: BlockDraft[]; lines: LineDraft[] };
+    if (!def || !Array.isArray(def.blocks)) continue;
+    list.push({
+      defId: key,
+      blocks: def.blocks,
+      lines: def.lines,
+      view: views?.[key] as WritableView | undefined,
+    });
+  }
+  return list;
+}
+
+function scopeOfBlock(draft: Draft<ModelDocument>, blockId: string): InternalScope | undefined {
+  return allScopes(draft).find((scope) => scope.blocks.some((block) => block.id === blockId));
+}
+
+function commandScope(cmd: Command): string | undefined {
+  return typeof cmd.scope === 'string' && cmd.scope.length > 0 ? cmd.scope : undefined;
+}
+
+/** 整份文档已使用的块/节点 ID（全局唯一，根 + 所有定义 + 视图） */
+function allUsedIds(draft: Draft<ModelDocument>): Set<string> {
+  const used = new Set<string>();
+  const addView = (view: View | undefined): void => {
+    if (!view) return;
+    for (const node of view.nodes ?? []) {
+      if (node && typeof node.id === 'string') used.add(node.id);
+    }
+  };
+  for (const scope of allScopes(draft)) {
+    for (const block of scope.blocks) {
+      if (block && typeof block.id === 'string') used.add(block.id);
+    }
+    addView(scope.view as unknown as View | undefined);
+  }
+  addView(draft.view as unknown as View | undefined);
+  const subViews = draft.view?.subsystems as Record<string, View> | undefined;
+  if (subViews) for (const view of Object.values(subViews)) addView(view as unknown as View);
+  return used;
+}
+
+function uniqueId(prefix: string, used: Set<string>): string {
+  let index = 1;
+  while (used.has(`${prefix}-${String(index)}`)) index += 1;
+  const id = `${prefix}-${String(index)}`;
+  used.add(id);
+  return id;
+}
+
+function uniqueLineId(used: Set<string>, prefix = 'line'): string {
+  let index = 1;
+  while (used.has(`${prefix}-${String(index)}`)) index += 1;
+  const id = `${prefix}-${String(index)}`;
+  used.add(id);
+  return id;
+}
+
+function endpointKeyOf(endpoint: { block?: string; port?: string } | undefined): string {
+  return `${endpoint?.block ?? ''}\u0000${endpoint?.port ?? ''}`;
+}
+
+/**
+ * 端口数决定的最小节点高度（与 adapter/geometry.minNodeHeightForPorts 同口径）：
+ * 同侧端口按 2 个网格单位（40px）间隔，至少默认高度 80。
+ */
+function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
+  const type = String(block?.type ?? '');
+  let maxSide = 1;
+  if (type === 'Compute') {
+    const params = isRecordLike(block.params) ? block.params : {};
+    if (typeof params.body === 'string') {
+      const derived = computePortsFromBody(params.body);
+      if (derived) maxSide = Math.max(1, derived.inputs.length, derived.outputs.length);
+    }
+  } else if (type === 'Subsystem') {
+    const params = isRecordLike(block.params) ? block.params : {};
+    const defId = typeof params.definition === 'string' ? params.definition : '';
+    const def = defId ? semantic.subsystems?.[defId] : undefined;
+    if (def) {
+      let inputs = 0;
+      let outputs = 0;
+      for (const inner of def.blocks ?? []) {
+        if (inner?.type === 'Inport') inputs += 1;
+        else if (inner?.type === 'Outport') outputs += 1;
+      }
+      maxSide = Math.max(1, inputs, outputs);
+    }
+  }
+  return Math.max(NODE_H, maxSide * 2 * GRID);
+}
+
+/** 语义/参数变化后按端口数自动扩高节点，并保持底边不动（必要时上移） */
+function growViewNodeForBlock(
+  draft: Draft<ModelDocument>,
+  scope: ScopeAccess,
+  block: SemanticBlock,
+  node: { h?: number; y?: number } | undefined,
+): void {
+  if (!node) return;
+  const required = requiredNodeHeight(block, draft.semantic as unknown as Semantic);
+  const oldH = toIntOr(node.h, NODE_H);
+  if (required > oldH) {
+    const bottom = toIntOr(node.y, 0) + oldH;
+    node.h = required;
+    node.y = bottom - required;
   }
 }
 
-function asWritableRecord(value: unknown): Rec {
-  return value as Rec;
-}
-
-function semanticRecord(draft: Draft<ModelDocument>): Rec {
-  return asWritableRecord(draft.semantic);
-}
-
-function viewRecord(draft: Draft<ModelDocument>): Rec {
-  return asWritableRecord(ensureView(draft));
-}
-
-function idOf(value: unknown): string | undefined {
-  if (typeof value === 'string') return value;
-  return asString(asRecord(value)?.id);
+function viewNodeIndex(view: WritableView, id: string): number {
+  return (view.nodes ?? []).findIndex((node) => node.id === id);
 }
 
 function removeById(items: unknown[] | undefined, id: string): void {
@@ -174,12 +362,193 @@ function removeById(items: unknown[] | undefined, id: string): void {
   }
 }
 
-function findBlockIndex(draft: Draft<ModelDocument>, id: string): number {
-  return draft.semantic.blocks.findIndex((block) => block.id === id);
+function removeEdgeIds(view: WritableView, ids: ReadonlySet<string>): void {
+  if (!view.edges || ids.size === 0) return;
+  for (let i = view.edges.length - 1; i >= 0; i -= 1) {
+    const edgeId = view.edges[i]?.id;
+    if (edgeId !== undefined && ids.has(edgeId)) view.edges.splice(i, 1);
+  }
 }
 
-function findViewNodeIndex(view: WritableView, id: string): number {
-  return (view.nodes ?? []).findIndex((node) => node.id === id);
+function mergeInto(target: Rec, source: Rec): void {
+  for (const [key, value] of Object.entries(source)) {
+    target[key] = value;
+  }
+}
+
+/* ----------------------- 子模块辅助：定义树与标签 ----------------------- */
+
+interface ClonedTree {
+  defs: Record<string, SubsystemDef>;
+  views: Record<string, View>;
+}
+
+/**
+ * 深拷贝一个定义及其内部嵌套定义与视图，并按新实例路径重映射所有块/连线/视图 ID。
+ * 用于复制子模块实例（P0：每个定义只属于一个实例，复制品必须拥有独立定义）。
+ */
+function cloneDefinitionTree(
+  draft: Draft<ModelDocument>,
+  oldDefId: string,
+  newInstancePath: string,
+  newDefId: string,
+): ClonedTree | undefined {
+  const allDefs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+  const allViews = draft.view?.subsystems as Record<string, View> | undefined;
+  if (!allDefs || !allDefs[oldDefId]) return undefined;
+  const result: ClonedTree = { defs: {}, views: {} };
+
+  const cloneOne = (
+    fromDefId: string,
+    instancePath: string,
+    toDefId: string,
+    visiting: ReadonlySet<string>,
+  ): void => {
+    if (visiting.has(fromDefId)) return;
+    const source = allDefs[fromDefId] as unknown as SubsystemDef;
+    const nextVisiting = new Set(visiting);
+    nextVisiting.add(fromDefId);
+    const blockIdMap = new Map<string, string>();
+    const lineIdMap = new Map<string, string>();
+    for (const block of source.blocks ?? []) {
+      blockIdMap.set(block.id, `${instancePath}/${block.id}`);
+    }
+    for (const line of source.lines ?? []) {
+      lineIdMap.set(line.id, `${instancePath}/${line.id}`);
+    }
+    const blocks: SemanticBlock[] = (source.blocks ?? []).map((block) => {
+      const newId = blockIdMap.get(block.id)!;
+      const params = cloneValue(isRecordLike(block.params) ? block.params : {});
+      if (String(block.type) === 'Subsystem') {
+        const nestedOld = typeof params.definition === 'string' ? params.definition : '';
+        if (nestedOld && allDefs[nestedOld]) {
+          const nestedNewDefId = `${toDefId}/${nestedOld}`;
+          cloneOne(nestedOld, newId, nestedNewDefId, nextVisiting);
+          params.definition = nestedNewDefId;
+        }
+      }
+      return {
+        id: newId,
+        type: block.type,
+        params,
+        ...(Array.isArray(block.ports) ? { ports: cloneValue(block.ports) } : {}),
+      };
+    });
+    const remapRef = (ref: { block: string; port: string }): { block: string; port: string } => ({
+      block: blockIdMap.get(ref.block) ?? ref.block,
+      port: ref.port,
+    });
+    const lines: Line[] = (source.lines ?? []).map((line) => ({
+      ...cloneValue(line),
+      id: lineIdMap.get(line.id)!,
+      from: remapRef(line.from),
+      to: remapRef(line.to),
+    }));
+    result.defs[toDefId] = {
+      ...(typeof source.name === 'string' ? { name: source.name } : {}),
+      blocks,
+      lines,
+    };
+    const sourceView = allViews?.[fromDefId];
+    if (sourceView) {
+      const nodes: ViewNode[] = (sourceView.nodes ?? [])
+        .filter((node) => blockIdMap.has(node.id))
+        .map((node) => ({ ...cloneValue(node), id: blockIdMap.get(node.id)! }));
+      const edges = (sourceView.edges ?? [])
+        .filter((edge) => lineIdMap.has(edge.id))
+        .map((edge) => ({
+          ...cloneValue(edge),
+          id: lineIdMap.get(edge.id)!,
+        }));
+      const annotations = cloneValue(sourceView.annotations ?? []);
+      result.views[toDefId] = { nodes, edges, annotations };
+    }
+  };
+
+  cloneOne(oldDefId, newInstancePath, newDefId, new Set());
+  return result;
+}
+
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 找到引用指定定义 ID 的父作用域与 Subsystem 实例块。
+ * P0 每个定义只属于一个实例，但这里遍历全部作用域以稳妥处理历史文档。
+ */
+function instancesOfDefinition(
+  draft: Draft<ModelDocument>,
+  definitionId: string,
+): Array<{ scope: InternalScope; instance: BlockDraft }> {
+  const out: Array<{ scope: InternalScope; instance: BlockDraft }> = [];
+  for (const scope of allScopes(draft)) {
+    for (const block of scope.blocks) {
+      if (!block || block.type !== 'Subsystem') continue;
+      const params = isRecordLike(block.params) ? block.params : {};
+      if (params.definition === definitionId) out.push({ scope, instance: block });
+    }
+  }
+  return out;
+}
+
+/** 级联收集一个定义及其内部引用到的嵌套定义 ID */
+function collectDefinitionClosure(draft: Draft<ModelDocument>, rootDefId: string): string[] {
+  const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+  if (!defs) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const visit = (defId: string): void => {
+    if (seen.has(defId) || !defs[defId]) return;
+    seen.add(defId);
+    out.push(defId);
+    const def = defs[defId];
+    for (const block of def.blocks ?? []) {
+      if (block?.type !== 'Subsystem') continue;
+      const params = isRecordLike(block.params) ? block.params : {};
+      if (typeof params.definition === 'string') visit(params.definition);
+    }
+  };
+  visit(rootDefId);
+  return out;
+}
+
+/** 标签改名校验：非空、去首尾空白后在该定义全部标签（输入+输出合计）内唯一 */
+export interface PortLabelCheck {
+  readonly ok: boolean;
+  readonly name?: string;
+  readonly message?: string;
+}
+
+export function validatePortLabelName(
+  document: Pick<ModelDocument, 'semantic'>,
+  definitionId: string,
+  blockId: string,
+  rawName: unknown,
+): PortLabelCheck {
+  const def = document.semantic.subsystems?.[definitionId];
+  if (!def) return { ok: false, message: '子模块定义不存在' };
+  const target = def.blocks.find((block) => block.id === blockId);
+  if (!target || (target.type !== 'Inport' && target.type !== 'Outport')) {
+    return { ok: false, message: '目标块不是输入/输出标签' };
+  }
+  if (typeof rawName !== 'string') return { ok: false, message: '端口名称必须为文本' };
+  const name = rawName.trim();
+  if (name === '') return { ok: false, message: '端口名称不能为空' };
+  for (const block of def.blocks) {
+    if (!block || block.id === blockId) continue;
+    if (block.type !== 'Inport' && block.type !== 'Outport') continue;
+    if (portLabelName(block) === name) {
+      return { ok: false, message: `端口名称「${name}」已存在（输入输出合计唯一）` };
+    }
+  }
+  return { ok: true, name };
+}
+
+/* ------------------------------ recipe ------------------------------- */
+
+function findBlockIndex(blocks: ReadonlyArray<{ id: string }>, id: string): number {
+  return blocks.findIndex((block) => block.id === id);
 }
 
 /** 通用 payload：`{ semanticPatch: {...}, viewPatch: {...} }` 或 `{ document: { semantic, view } }` 浅合并 */
@@ -189,11 +558,16 @@ function applyGenericPatch(draft: Draft<ModelDocument>, cmd: Command): void {
   const semanticPatch = recordField(payload, 'semanticPatch') ?? asRecord(doc.semantic);
   const viewPatch = recordField(payload, 'viewPatch') ?? asRecord(doc.view);
   if (writesSemantic(cmd.target) && semanticPatch) {
-    mergeInto(semanticRecord(draft), semanticPatch);
+    mergeInto(writableRecord(draft.semantic), semanticPatch);
   }
   if (writesView(cmd.target) && viewPatch) {
-    mergeInto(viewRecord(draft), viewPatch);
+    mergeInto(writableRecord(ensureRootView(draft)), viewPatch);
   }
+}
+
+/** 空命令 recipe（用于作用域无效时 no-op，不产生任何 patch） */
+function noop(): void {
+  // 无作用域或非法目标：静默不写
 }
 
 /** 单条 Command 的 Immer recipe；不直接触碰历史与哈希 */
@@ -202,21 +576,24 @@ export function commandRecipe(cmd: Command): CommandRecipe {
     const payload: Rec = cmd.payload ?? {};
     const sem = writesSemantic(cmd.target);
     const view = writesView(cmd.target);
+    const scopeId = commandScope(cmd);
+    const scope = resolveScope(draft, scopeId);
+    if (!scope) return;
 
     switch (cmd.kind) {
       case 'add-block': {
         const block = recordField(payload, 'block') ?? payload;
         const id = stringField(payload, 'id', 'blockId') ?? asString(block.id) ?? '';
         if (sem) {
-          draft.semantic.blocks.push({
+          scope.blocks.push({
             id,
-            type: (asString(block.type) ?? 'Compute') as Draft<ModelDocument>['semantic']['blocks'][number]['type'],
-            params: (recordField(block, 'params') ?? {}) as Draft<ModelDocument>['semantic']['blocks'][number]['params'],
+            type: (asString(block.type) ?? 'Compute') as BlockDraft['type'],
+            params: (recordField(block, 'params') ?? {}) as BlockDraft['params'],
           });
         }
         if (view) {
           const node = recordField(payload, 'node') ?? {};
-          const v = ensureView(draft);
+          const v = scope.view();
           v.nodes!.push({
             id,
             x: asNumber(node.x) ?? asNumber(payload.x) ?? 0,
@@ -227,38 +604,72 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(asString(node.style) ? { style: asString(node.style) } : {}),
             ...(asString(node.icon) ? { icon: asString(node.icon) } : {}),
             ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
+            ...(typeof node.portLabelsVisible === 'boolean'
+              ? { portLabelsVisible: node.portLabelsVisible }
+              : {}),
           });
-          fitViewNodeToMinHeight(v.nodes![v.nodes!.length - 1], computeMinHeight(block));
         }
         break;
       }
       case 'remove-block': {
         const id = stringField(payload, 'id', 'blockId') ?? '';
-        const lineIds = draft.semantic.lines
+        const blockIndex = findBlockIndex(scope.blocks, id);
+        const removedBlock = blockIndex >= 0 ? scope.blocks[blockIndex] : undefined;
+        const lineIds = scope.lines
           .filter((line) => line.from.block === id || line.to.block === id)
           .map((line) => line.id);
+        const removedEdgeIds = new Set<string>([id, ...lineIds]);
+
         if (sem) {
-          const index = findBlockIndex(draft, id);
-          if (index >= 0) draft.semantic.blocks.splice(index, 1);
-          for (let i = draft.semantic.lines.length - 1; i >= 0; i -= 1) {
-            const line = draft.semantic.lines[i];
-            if (line.from.block === id || line.to.block === id) draft.semantic.lines.splice(i, 1);
+          if (blockIndex >= 0) scope.blocks.splice(blockIndex, 1);
+          for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+            const line = scope.lines[i];
+            if (line.from.block === id || line.to.block === id) scope.lines.splice(i, 1);
+          }
+          if (removedBlock) {
+            const params = isRecordLike(removedBlock.params) ? removedBlock.params : {};
+            const type = String(removedBlock.type);
+            // 删除 Subsystem 实例：同步删除其定义（含嵌套定义）与 view.subsystems，可一次撤销恢复
+            if (type === 'Subsystem' && typeof params.definition === 'string') {
+              const defIds = collectDefinitionClosure(draft, params.definition);
+              const defs = writableRecord(draft.semantic).subsystems as Rec | undefined;
+              if (defs) {
+                for (const defId of defIds) delete defs[defId];
+              }
+              if (view && draft.view?.subsystems) {
+                const subViews = draft.view.subsystems as Rec;
+                for (const defId of defIds) delete subViews[defId];
+              }
+            }
+            // 删除接口标签：同步删除父级实例上引用该端口的连线与视图折点
+            if ((type === 'Inport' || type === 'Outport') && scope.defId) {
+              const labelName = portLabelName(removedBlock as unknown as SemanticBlock);
+              const labelPort = type === 'Inport' ? INPORT_OUTPUT_PORT : OUTPORT_INPUT_PORT;
+              void labelPort;
+              for (const { scope: parent, instance } of instancesOfDefinition(draft, scope.defId)) {
+                if (parent.defId === scope.defId) continue;
+                const removed = new Set<string>();
+                for (let i = parent.lines.length - 1; i >= 0; i -= 1) {
+                  const line = parent.lines[i];
+                  const touchesFrom = line.from.block === instance.id && line.from.port === labelName;
+                  const touchesTo = line.to.block === instance.id && line.to.port === labelName;
+                  if (touchesFrom || touchesTo) {
+                    removed.add(line.id);
+                    parent.lines.splice(i, 1);
+                  }
+                }
+                if (parent.view && removed.size > 0) {
+                  removeEdgeIds(parent.view, removed);
+                }
+              }
+            }
           }
         }
         if (view) {
-          const v = ensureView(draft);
-          const index = findViewNodeIndex(v, id);
+          const v = scope.view();
+          const index = viewNodeIndex(v, id);
           if (index >= 0) v.nodes!.splice(index, 1);
-          // 同步移除该模块的视图连线（view.edges 以语义 line.id 为 id）
-          const edges = v.edges as unknown[] | undefined;
-          if (edges) {
-            const removed = new Set<string>([id, ...lineIds]);
-            v.edges = v.edges!.filter((edge) => {
-              const record = asRecord(edge);
-              const edgeId = record ? stringField(record, 'id') : undefined;
-              return edgeId === undefined || !removed.has(edgeId);
-            });
-          }
+          removeEdgeIds(v, removedEdgeIds);
         }
         break;
       }
@@ -266,21 +677,15 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         const nodes = Array.isArray(payload.nodes) ? payload.nodes : [payload];
         const points = Array.isArray(payload.points) ? payload.points : undefined;
         if (!view) break;
-        const v = ensureView(draft);
+        const v = scope.view();
         for (const raw of nodes) {
           const item = asRecord(raw);
           if (!item) continue;
           const id = stringField(item, 'id', 'nodeId');
           if (!id) continue;
-          const index = findViewNodeIndex(v, id);
+          const index = viewNodeIndex(v, id);
           if (index < 0) continue;
           const node = v.nodes![index];
-          const beforeH =
-            typeof node.h === 'number' && Number.isFinite(node.h)
-              ? node.h
-              : DEFAULT_NODE_HEIGHT;
-          const beforeY =
-            typeof node.y === 'number' && Number.isFinite(node.y) ? node.y : 0;
           const x = asNumber(item.x);
           const y = asNumber(item.y);
           if (x !== undefined) node.x = x;
@@ -289,16 +694,12 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const h = asNumber(item.h);
           if (w !== undefined) node.w = w;
           if (h !== undefined) node.h = h;
-          // 端口变多而 view.h 尚未同步的旧节点：首次拖动/缩放时把高度扩到最小需求，
-          // 并把来自画布显示坐标的 y 对齐，避免选择器向上扩展导致拖动跳变。
-          const blockIndex = findBlockIndex(draft, id);
-          const minH =
-            blockIndex >= 0 ? computeMinHeight(draft.semantic.blocks[blockIndex]) : undefined;
-          if (minH !== undefined && (beforeH < minH || (h !== undefined && h < minH))) {
-            const oldDisplayY = beforeY - Math.max(0, minH - beforeH);
-            const displayY = y !== undefined ? y : oldDisplayY;
-            node.h = Math.max(minH, h ?? beforeH);
-            node.y = displayY;
+          // 端口数决定的最小高度：旧视图高度不足时同步扩高（不主动缩小）
+          const block = scope.blocks.find((entry) => entry.id === id);
+          if (block) {
+            const required = requiredNodeHeight(block, draft.semantic as unknown as Semantic);
+            const effectiveH = asNumber(node.h) ?? NODE_H;
+            if (required > effectiveH) node.h = required;
           }
         }
         if (points && stringField(payload, 'id', 'edgeId')) {
@@ -319,19 +720,19 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const nextFrom = { block: asString(from.block) ?? '', port: asString(from.port) ?? '' };
           const nextTo = { block: asString(to.block) ?? '', port: asString(to.port) ?? '' };
           // 按 id 幂等 upsert：改接只更新端点，保留原 line 的 signal/type 等语义字段
-          const existing = draft.semantic.lines.find((item) => item.id === id);
+          const existing = scope.lines.find((item) => item.id === id);
           if (existing) {
             existing.from = nextFrom;
             existing.to = nextTo;
           } else {
-            draft.semantic.lines.push({ id, from: nextFrom, to: nextTo });
+            scope.lines.push({ id, from: nextFrom, to: nextTo });
           }
         }
         if (view) {
           const edge = recordField(payload, 'edge') ?? {};
           const edgeId = asString(edge.id) ?? id;
           // 已有同 id 的视图边：替换为最小 `{ id }`（清空旧手工折点，保持数组顺序）
-          const edges = ensureView(draft).edges!;
+          const edges = scope.view().edges!;
           const existingIndex = edges.findIndex((item) => item.id === edgeId);
           if (existingIndex >= 0) {
             edges[existingIndex] = { id: edgeId };
@@ -349,7 +750,8 @@ export function commandRecipe(cmd: Command): CommandRecipe {
       case 'set-label': {
         if (!view) break;
         const id = stringField(payload, 'id', 'nodeId') ?? '';
-        const nodes = draft.view?.nodes;
+        const v = scope.view();
+        const nodes = v.nodes;
         if (!nodes) break;
         const node = nodes.find((item) => item.id === id);
         if (!node) break;
@@ -361,15 +763,27 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         break;
       }
+      case 'set-port-labels': {
+        if (!view) break;
+        const id = stringField(payload, 'id', 'nodeId') ?? '';
+        const visible = payload.visible;
+        if (typeof visible !== 'boolean') break;
+        const nodes = scope.view().nodes;
+        if (!nodes) break;
+        const node = nodes.find((item) => item.id === id);
+        if (!node) break;
+        node.portLabelsVisible = visible;
+        break;
+      }
       case 'disconnect': {
         const id = stringField(payload, 'id', 'lineId', 'edgeId') ?? '';
         if (sem) {
-          for (let i = draft.semantic.lines.length - 1; i >= 0; i -= 1) {
-            if (draft.semantic.lines[i].id === id) draft.semantic.lines.splice(i, 1);
+          for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+            if (scope.lines[i].id === id) scope.lines.splice(i, 1);
           }
         }
         if (view) {
-          removeById(ensureView(draft).edges as unknown[] | undefined, id);
+          removeById(scope.view().edges as unknown[] | undefined, id);
         }
         break;
       }
@@ -377,27 +791,25 @@ export function commandRecipe(cmd: Command): CommandRecipe {
       case 'set-function-body': {
         const id = stringField(payload, 'id', 'blockId') ?? '';
         if (!sem) break;
-        const index = findBlockIndex(draft, id);
+        const index = findBlockIndex(scope.blocks, id);
         if (index < 0) break;
-        const block = draft.semantic.blocks[index];
+        const block = scope.blocks[index];
         const params = recordField(payload, 'params');
-        if (params) mergeInto(asWritableRecord(block.params), params);
+        if (params) mergeInto(writableRecord(block.params), params);
         const key = stringField(payload, 'key', 'name');
         if (key !== undefined) {
-          asWritableRecord(block.params)[key] =
+          writableRecord(block.params)[key] =
             cmd.kind === 'set-function-body'
               ? (asString(payload.body) ?? asString(payload.value) ?? '')
               : payload.value;
         }
         if (cmd.kind === 'set-function-body' && payload.body !== undefined && key === undefined) {
-          asWritableRecord(block.params).body = payload.body;
+          writableRecord(block.params).body = payload.body;
         }
         if (view) {
-          const v = ensureView(draft);
-          const viewIndex = findViewNodeIndex(v, id);
-          if (viewIndex >= 0) {
-            fitViewNodeToMinHeight(v.nodes![viewIndex], computeMinHeight(block));
-          }
+          const v = scope.view();
+          const node = v.nodes?.find((item) => item.id === id);
+          growViewNodeForBlock(draft, scope, block as unknown as SemanticBlock, node as { h?: number; y?: number } | undefined);
         }
         break;
       }
@@ -437,9 +849,515 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         break;
       }
+      case 'set-port-label': {
+        if (!sem) break;
+        const blockId = stringField(payload, 'blockId', 'id') ?? '';
+        let defId = scopeId ?? stringField(payload, 'definitionId');
+        if (!defId) {
+          const owner = scopeOfBlock(draft, blockId);
+          defId = owner?.defId;
+        }
+        if (!defId) break;
+        const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+        const def = defs?.[defId] as unknown as { blocks: BlockDraft[]; lines: LineDraft[] } | undefined;
+        if (!def || !Array.isArray(def.blocks)) break;
+        const target = def.blocks.find((block) => block.id === blockId);
+        if (!target) break;
+        const type = String(target.type);
+        if (type !== 'Inport' && type !== 'Outport') break;
+        const rawName = payload.name !== undefined ? payload.name : payload.value;
+        if (typeof rawName !== 'string') break;
+        const nextName = rawName.trim();
+        if (nextName === '') break;
+        const duplicate = def.blocks.some((block) => {
+          if (!block || block.id === blockId) return false;
+          if (block.type !== 'Inport' && block.type !== 'Outport') return false;
+          return portLabelName(block as unknown as SemanticBlock) === nextName;
+        });
+        if (duplicate) break;
+        const targetParams = writableRecord(target.params);
+        const oldName = typeof targetParams.name === 'string' ? targetParams.name.trim() : '';
+        if (oldName === nextName && targetParams.name === nextName) break;
+        targetParams.name = nextName;
+        // 原子更新父级实例上引用旧端口名的连线
+        if (oldName !== '' && oldName !== nextName) {
+          for (const { scope: parent, instance } of instancesOfDefinition(draft, defId)) {
+            if (parent.defId === defId) continue;
+            for (const line of parent.lines) {
+              if (line.from.block === instance.id && line.from.port === oldName) {
+                line.from.port = nextName;
+              }
+              if (line.to.block === instance.id && line.to.port === oldName) {
+                line.to.port = nextName;
+              }
+            }
+          }
+        }
+        break;
+      }
+      case 'pack-subsystem': {
+        if (!sem || !view) break;
+        const requestedIds = asArray(payload.ids).filter(
+          (value): value is string => typeof value === 'string' && value.length > 0,
+        );
+        const idSet = new Set(requestedIds);
+        const selected = scope.blocks.filter((block) => idSet.has(block.id));
+        if (selected.length === 0) break;
+        // 选中了当前作用域的接口标签：禁止打包（保持原状，不产生任何 patch）
+        if (
+          selected.some((block) => block.type === 'Inport' || block.type === 'Outport')
+        ) {
+          break;
+        }
+        const selectedIds = new Set(selected.map((block) => block.id));
+        const viewRef = scope.view();
+
+        // 计算选中块在父级中的几何（缺视图节点时按顺序网格占位）
+        interface Rect { x: number; y: number; w: number; h: number }
+        const rects = new Map<string, Rect>();
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let maxRight = Number.NEGATIVE_INFINITY;
+        let maxBottom = Number.NEGATIVE_INFINITY;
+        selected.forEach((block, index) => {
+          const node = (viewRef.nodes ?? []).find((item) => item.id === block.id);
+          const fallbackX = quantize(index * (NODE_W + GRID));
+          const rect: Rect = {
+            x: quantize(node ? toIntOr(node.x, fallbackX) : fallbackX),
+            y: quantize(node ? toIntOr(node.y, 0) : 0),
+            w: Math.max(GRID, quantize(node ? toIntOr(node.w, NODE_W) : NODE_W)),
+            h: Math.max(GRID, quantize(node ? toIntOr(node.h, NODE_H) : NODE_H)),
+          };
+          rects.set(block.id, rect);
+          minX = Math.min(minX, rect.x);
+          minY = Math.min(minY, rect.y);
+          maxRight = Math.max(maxRight, rect.x + rect.w);
+          maxBottom = Math.max(maxBottom, rect.y + rect.h);
+        });
+        void maxBottom;
+
+        // 跨界连线分组：入界按外部源端点归并；出界按内部源端点归并
+        interface IncomingGroup { source: { block: string; port: string }; targets: Array<{ block: string; port: string }> }
+        interface OutgoingGroup { source: { block: string; port: string }; targets: Array<{ block: string; port: string }> }
+        const incoming = new Map<string, IncomingGroup>();
+        const incomingOrder: string[] = [];
+        const outgoing = new Map<string, OutgoingGroup>();
+        const outgoingOrder: string[] = [];
+        const internalLines: Line[] = [];
+        const removedLineIds = new Set<string>();
+        for (const line of scope.lines) {
+          const fromIn = selectedIds.has(line.from.block);
+          const toIn = selectedIds.has(line.to.block);
+          if (fromIn && toIn) {
+            internalLines.push(cloneValue(line as unknown as Line));
+            removedLineIds.add(line.id);
+          } else if (!fromIn && toIn) {
+            const key = endpointKeyOf(line.from);
+            if (!incoming.has(key)) {
+              incoming.set(key, { source: { ...line.from }, targets: [] });
+              incomingOrder.push(key);
+            }
+            const group = incoming.get(key)!;
+            if (!group.targets.some((t) => t.block === line.to.block && t.port === line.to.port)) {
+              group.targets.push({ ...line.to });
+            }
+            removedLineIds.add(line.id);
+          } else if (fromIn && !toIn) {
+            const key = endpointKeyOf(line.from);
+            if (!outgoing.has(key)) {
+              outgoing.set(key, { source: { ...line.from }, targets: [] });
+              outgoingOrder.push(key);
+            }
+            const group = outgoing.get(key)!;
+            if (!group.targets.some((t) => t.block === line.to.block && t.port === line.to.port)) {
+              group.targets.push({ ...line.to });
+            }
+            removedLineIds.add(line.id);
+          }
+        }
+
+        const usedIds = allUsedIds(draft);
+        const requestedDefId = stringField(payload, 'definitionId');
+        const existingDefs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+        let definitionId = requestedDefId && requestedDefId.length > 0 ? requestedDefId : '';
+        if (!definitionId) {
+          let n = 1;
+          while ((existingDefs && existingDefs[`sub-${String(n)}`]) || usedIds.has(`sub-${String(n)}`)) n += 1;
+          definitionId = `sub-${String(n)}`;
+          usedIds.add(definitionId);
+        }
+        let instanceId = stringField(payload, 'instanceId') ?? '';
+        if (!instanceId || usedIds.has(instanceId)) instanceId = uniqueId('Subsystem', usedIds);
+
+        const usedLines = new Set<string>();
+        for (const line of scope.lines) if (!removedLineIds.has(line.id)) usedLines.add(line.id);
+        const defLineIds = new Set<string>();
+        for (const line of internalLines) defLineIds.add(line.id);
+
+        const defBlocks: SemanticBlock[] = selected.map((block) => ({
+          id: block.id,
+          type: block.type,
+          params: cloneValue(block.params ?? {}),
+          ...(Array.isArray(block.ports) ? { ports: cloneValue(block.ports) } : {}),
+        }));
+        const defLines: Line[] = internalLines;
+
+        const parentNewLines: Line[] = [];
+        const inLabelNodes: ViewNode[] = [];
+        const outLabelNodes: ViewNode[] = [];
+        let innerMaxRight = maxRight - minX + 120;
+
+        incomingOrder.forEach((key, index) => {
+          const group = incoming.get(key)!;
+          const name = `in${String(index + 1)}`;
+          const labelId = uniqueId('Inport', usedIds);
+          defBlocks.push({
+            id: labelId,
+            type: 'Inport',
+            params: { name, order: index + 1 },
+          });
+          inLabelNodes.push({ id: labelId, x: 0, y: 40 + index * 120, w: 140, h: 60 });
+          for (const target of group.targets) {
+            defLines.push({
+              id: uniqueLineId(defLineIds, 'line'),
+              from: { block: labelId, port: INPORT_OUTPUT_PORT },
+              to: { ...target },
+            });
+          }
+          parentNewLines.push({
+            id: uniqueLineId(usedLines, 'line'),
+            from: { ...group.source },
+            to: { block: instanceId, port: name },
+          });
+        });
+
+        outgoingOrder.forEach((key, index) => {
+          const group = outgoing.get(key)!;
+          const name = `out${String(index + 1)}`;
+          const labelId = uniqueId('Outport', usedIds);
+          defBlocks.push({
+            id: labelId,
+            type: 'Outport',
+            params: { name, order: index + 1 },
+          });
+          outLabelNodes.push({
+            id: labelId,
+            x: innerMaxRight + 80,
+            y: 40 + index * 120,
+            w: 140,
+            h: 60,
+          });
+          defLines.push({
+            id: uniqueLineId(defLineIds, 'line'),
+            from: { ...group.source },
+            to: { block: labelId, port: OUTPORT_INPUT_PORT },
+          });
+          for (const target of group.targets) {
+            parentNewLines.push({
+              id: uniqueLineId(usedLines, 'line'),
+              from: { block: instanceId, port: name },
+              to: { ...target },
+            });
+          }
+        });
+        void innerMaxRight;
+
+        // 定义视图：内部块几何平移到 (80,40) 起点并保持网格对齐
+        const innerNodes: ViewNode[] = [];
+        for (const block of selected) {
+          const rect = rects.get(block.id)!;
+          const oldNode = (viewRef.nodes ?? []).find((item) => item.id === block.id);
+          const innerNode: ViewNode = {
+            id: block.id,
+            x: quantize(rect.x - minX + 80),
+            y: quantize(rect.y - minY + 40),
+            w: rect.w,
+            h: rect.h,
+            ...(oldNode?.label !== undefined ? { label: oldNode.label } : {}),
+            ...(oldNode?.style !== undefined ? { style: oldNode.style } : {}),
+            ...(oldNode?.icon !== undefined ? { icon: oldNode.icon } : {}),
+            ...(oldNode?.collapsed !== undefined ? { collapsed: oldNode.collapsed } : {}),
+            ...(typeof oldNode?.portLabelsVisible === 'boolean'
+              ? { portLabelsVisible: oldNode.portLabelsVisible }
+              : {}),
+          };
+          innerNodes.push(innerNode);
+        }
+        const innerEdges = defLines.map((line) => ({ id: line.id }));
+        const defView: View = {
+          nodes: [...innerNodes, ...inLabelNodes, ...outLabelNodes],
+          edges: innerEdges,
+          annotations: [],
+        };
+
+        // 父级：移除选中块/跨界连线，插入新实例与重连后的父级连线
+        for (let i = scope.blocks.length - 1; i >= 0; i -= 1) {
+          if (selectedIds.has(scope.blocks[i].id)) scope.blocks.splice(i, 1);
+        }
+        for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+          if (removedLineIds.has(scope.lines[i].id)) scope.lines.splice(i, 1);
+        }
+        scope.blocks.push({
+          id: instanceId,
+          type: 'Subsystem' as BlockDraft['type'],
+          params: { definition: definitionId },
+        });
+        for (const line of parentNewLines) scope.lines.push(line as unknown as LineDraft);
+
+        for (const id of selectedIds) {
+          const index = viewNodeIndex(viewRef, id);
+          if (index >= 0) viewRef.nodes!.splice(index, 1);
+        }
+        removeEdgeIds(viewRef, removedLineIds);
+        viewRef.nodes!.push({
+          id: instanceId,
+          x: quantize(minX),
+          y: quantize(minY),
+          w: NODE_W,
+          h: NODE_H,
+        });
+
+        const semantic = writableRecord(draft.semantic);
+        if (!isRecordLike(semantic.subsystems)) semantic.subsystems = {};
+        const name = stringField(payload, 'name');
+        (semantic.subsystems as Record<string, SubsystemDef>)[definitionId] = {
+          ...(name && name.trim() !== '' ? { name: name.trim() } : {}),
+          blocks: defBlocks,
+          lines: defLines,
+        };
+        const rootView = scope.parentView();
+        if (!rootView.subsystems) rootView.subsystems = {};
+        (rootView.subsystems as Record<string, View>)[definitionId] = defView;
+        break;
+      }
+      case 'clone-subsystem': {
+        if (!sem || !view) break;
+        const sourceId = stringField(payload, 'sourceId', 'from') ?? '';
+        const source = scope.blocks.find((block) => block.id === sourceId);
+        if (!source || source.type !== 'Subsystem') break;
+        const sourceParams = isRecordLike(source.params) ? source.params : {};
+        const oldDefId = typeof sourceParams.definition === 'string' ? sourceParams.definition : '';
+        if (!oldDefId) break;
+        const usedIds = allUsedIds(draft);
+        const requestedId = stringField(payload, 'id');
+        const instanceId =
+          requestedId && !usedIds.has(requestedId) ? requestedId : uniqueId('Subsystem', usedIds);
+        const semantic = writableRecord(draft.semantic);
+        if (!isRecordLike(semantic.subsystems)) semantic.subsystems = {};
+        const defs = semantic.subsystems as Record<string, SubsystemDef>;
+        const requestedDefId = stringField(payload, 'definitionId');
+        let newDefId = requestedDefId && requestedDefId.length > 0 ? requestedDefId : '';
+        if (!newDefId || defs[newDefId]) {
+          let n = 1;
+          while (defs[`sub-${String(n)}`]) n += 1;
+          newDefId = `sub-${String(n)}`;
+        }
+        const cloned = cloneDefinitionTree(draft, oldDefId, instanceId, newDefId);
+        if (!cloned) break;
+        for (const [defId, def] of Object.entries(cloned.defs)) {
+          defs[defId] = def;
+        }
+        const rootView = scope.parentView();
+        if (!rootView.subsystems) rootView.subsystems = {};
+        const subViews = rootView.subsystems as Record<string, View>;
+        for (const [defId, defView] of Object.entries(cloned.views)) {
+          subViews[defId] = defView;
+        }
+
+        scope.blocks.push({
+          id: instanceId,
+          type: 'Subsystem' as BlockDraft['type'],
+          params: { definition: newDefId },
+        });
+        const node = recordField(payload, 'node') ?? {};
+        const parentView = scope.view();
+        parentView.nodes!.push({
+          id: instanceId,
+          x: quantize(asNumber(node.x) ?? 0),
+          y: quantize(asNumber(node.y) ?? 0),
+          w: Math.max(GRID, quantize(asNumber(node.w) ?? NODE_W)),
+          h: Math.max(GRID, quantize(asNumber(node.h) ?? NODE_H)),
+          ...(asString(node.label) ? { label: asString(node.label) } : {}),
+          ...(asString(node.style) ? { style: asString(node.style) } : {}),
+          ...(asString(node.icon) ? { icon: asString(node.icon) } : {}),
+          ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
+          ...(typeof node.portLabelsVisible === 'boolean'
+            ? { portLabelsVisible: node.portLabelsVisible }
+            : {}),
+        });
+        break;
+      }
+      case 'unpack-subsystem': {
+        if (!sem || !view) break;
+        const instanceId = stringField(payload, 'id', 'instanceId', 'blockId') ?? '';
+        const instanceIndex = findBlockIndex(scope.blocks, instanceId);
+        if (instanceIndex < 0) break;
+        const instance = scope.blocks[instanceIndex];
+        if (instance.type !== 'Subsystem') break;
+        const instanceParams = isRecordLike(instance.params) ? instance.params : {};
+        const defId = typeof instanceParams.definition === 'string' ? instanceParams.definition : '';
+        const allDefs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+        const def = defId ? allDefs?.[defId] : undefined;
+        if (!def) break;
+
+        const labelNameOf = (block: SemanticBlock | undefined): { kind: 'in' | 'out'; name: string } | undefined => {
+          if (!block) return undefined;
+          if (block.type === 'Inport') return { kind: 'in', name: portLabelName(block) };
+          if (block.type === 'Outport') return { kind: 'out', name: portLabelName(block) };
+          return undefined;
+        };
+        const blockById = new Map<string, SemanticBlock>();
+        for (const block of def.blocks ?? []) blockById.set(block.id, block);
+        const labels = new Set<string>();
+        for (const block of def.blocks ?? []) {
+          if (block.type === 'Inport' || block.type === 'Outport') labels.add(block.id);
+        }
+        const inputTargets = new Map<string, Array<{ block: string; port: string }>>();
+        const outputSources = new Map<string, Array<{ block: string; port: string }>>();
+        const directPairs = new Map<string, Set<string>>();
+        const internalLines: Line[] = [];
+        for (const line of def.lines ?? []) {
+          const fromLabel = labelNameOf(blockById.get(line.from.block));
+          const toLabel = labelNameOf(blockById.get(line.to.block));
+          const fromIn = fromLabel?.kind === 'in' ? fromLabel.name : undefined;
+          const toOut = toLabel?.kind === 'out' ? toLabel.name : undefined;
+          if (fromIn !== undefined && toOut !== undefined) {
+            const set = directPairs.get(fromIn) ?? new Set<string>();
+            set.add(toOut);
+            directPairs.set(fromIn, set);
+          } else if (fromIn !== undefined) {
+            const list = inputTargets.get(fromIn) ?? [];
+            list.push({ ...line.to });
+            inputTargets.set(fromIn, list);
+          } else if (toOut !== undefined) {
+            const list = outputSources.get(toOut) ?? [];
+            list.push({ ...line.from });
+            outputSources.set(toOut, list);
+          } else if (!labels.has(line.from.block) && !labels.has(line.to.block)) {
+            internalLines.push(cloneValue(line));
+          }
+        }
+
+        const incoming = scope.lines.filter((line) => line.to.block === instanceId);
+        const outgoing = scope.lines.filter((line) => line.from.block === instanceId);
+        const removedLineIds = new Set<string>([...incoming, ...outgoing].map((line) => line.id));
+
+        const usedLines = new Set<string>();
+        for (const line of scope.lines) if (!removedLineIds.has(line.id)) usedLines.add(line.id);
+        const addedLines: Line[] = [];
+        const pushLine = (from: { block: string; port: string }, to: { block: string; port: string }): void => {
+          addedLines.push({
+            id: uniqueLineId(usedLines, 'line'),
+            from: { ...from },
+            to: { ...to },
+          });
+        };
+        for (const inLine of incoming) {
+          const name = inLine.to.port;
+          for (const target of inputTargets.get(name) ?? []) pushLine(inLine.from, target);
+          for (const outName of directPairs.get(name) ?? []) {
+            for (const outLine of outgoing) {
+              if (outLine.from.port === outName) pushLine(inLine.from, outLine.to);
+            }
+          }
+        }
+        for (const outLine of outgoing) {
+          const name = outLine.from.port;
+          for (const source of outputSources.get(name) ?? []) pushLine(source, outLine.to);
+        }
+        const internalLineEdgeMap = new Map<string, string>();
+        for (const line of internalLines) {
+          const newId = uniqueLineId(usedLines, 'line');
+          internalLineEdgeMap.set(line.id, newId);
+          addedLines.push({
+            ...line,
+            id: newId,
+            from: { ...line.from },
+            to: { ...line.to },
+          });
+        }
+
+        const innerBlocks: SemanticBlock[] = (def.blocks ?? [])
+          .filter((block) => block.type !== 'Inport' && block.type !== 'Outport')
+          .map((block) => cloneValue(block));
+
+        // 父级语义：移除实例块与关联线，写入内部块与新连线
+        scope.blocks.splice(instanceIndex, 1);
+        for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+          if (removedLineIds.has(scope.lines[i].id)) scope.lines.splice(i, 1);
+        }
+        for (const block of innerBlocks) scope.blocks.push(block as unknown as BlockDraft);
+        for (const line of addedLines) scope.lines.push(line as unknown as LineDraft);
+
+        // 父级视图：实例位置作为还原落点，内部几何整体平移
+        const parentView = scope.view();
+        const instNode = (parentView.nodes ?? []).find((node) => node.id === instanceId);
+        const instX = quantize(instNode ? toIntOr(instNode.x, 0) : 0);
+        const instY = quantize(instNode ? toIntOr(instNode.y, 0) : 0);
+        const rootView = scope.parentView();
+        const defView = rootView.subsystems?.[defId] as View | undefined;
+        const defNodes = defView?.nodes ?? [];
+        let innerMinX = Number.POSITIVE_INFINITY;
+        let innerMinY = Number.POSITIVE_INFINITY;
+        for (const block of innerBlocks) {
+          const node = defNodes.find((item) => item.id === block.id);
+          if (!node) continue;
+          innerMinX = Math.min(innerMinX, toIntOr(node.x, 0));
+          innerMinY = Math.min(innerMinY, toIntOr(node.y, 0));
+        }
+        if (!Number.isFinite(innerMinX)) innerMinX = 0;
+        if (!Number.isFinite(innerMinY)) innerMinY = 0;
+        const dx = instX - quantize(innerMinX);
+        const dy = instY - quantize(innerMinY);
+        for (let i = parentView.nodes!.length - 1; i >= 0; i -= 1) {
+          if (parentView.nodes![i].id === instanceId) parentView.nodes!.splice(i, 1);
+        }
+        removeEdgeIds(parentView, removedLineIds);
+        innerBlocks.forEach((block, index) => {
+          const node = defNodes.find((item) => item.id === block.id);
+          if (node) {
+            parentView.nodes!.push({
+              ...cloneValue(node),
+              x: quantize(toIntOr(node.x, 0) + dx),
+              y: quantize(toIntOr(node.y, 0) + dy),
+            });
+          } else {
+            parentView.nodes!.push({
+              id: block.id,
+              x: quantize(instX + (index % 4) * (NODE_W + GRID)),
+              y: quantize(instY + Math.floor(index / 4) * (NODE_H + GRID)),
+              w: NODE_W,
+              h: NODE_H,
+            });
+          }
+        });
+        // 内部连线视图折点迁移（若定义视图记录了折点）
+        for (const [oldId, newId] of internalLineEdgeMap) {
+          const edge = defView?.edges?.find((item) => item.id === oldId);
+          if (!edge) continue;
+          const nextEdge: { id: string; points?: Array<[number, number]> } = { id: newId };
+          if (Array.isArray(edge.points)) {
+            nextEdge.points = edge.points.map(([px, py]) => [
+              quantize(px + dx),
+              quantize(py + dy),
+            ]);
+          }
+          parentView.edges!.push(nextEdge);
+        }
+
+        // 删除实例定义与定义视图
+        if (allDefs) delete allDefs[defId];
+        if (rootView.subsystems) delete (rootView.subsystems as Record<string, View>)[defId];
+        break;
+      }
       default:
         applyGenericPatch(draft, cmd);
         break;
     }
   };
 }
+
+/** 供测试/工具使用：读取端口规格类型（仅类型导出，不参与运行期） */
+export type { PortSpec };
+export { isStructuralBlockType };
+export { noop as noopRecipe };

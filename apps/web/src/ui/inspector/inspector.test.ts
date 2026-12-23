@@ -226,6 +226,37 @@ describe('createInspector / 诊断定位', () => {
     dispose();
   });
 
+  it('未提供 onPortLabelsChange 时不显示端口标签开关', () => {
+    const { inspector, dispose } = mountOwned();
+    expect(inspector.element.querySelector('[data-testid="block-port-labels-input"]')).toBeNull();
+    dispose();
+  });
+
+  it('端口标签开关只回调 onPortLabelsChange；setPortLabelsVisible 外部回写同值 no-op', () => {
+    const values: boolean[] = [];
+    const { inspector, dispose } = mountOwned({
+      portLabelsVisible: false,
+      onPortLabelsChange: (visible) => values.push(visible),
+    });
+    const input = inspector.element.querySelector(
+      '[data-testid="block-port-labels-input"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.type).toBe('checkbox');
+    expect(input.checked).toBe(false);
+    act(() => {
+      input.click();
+    });
+    expect(values).toEqual([true]);
+    expect(input.checked).toBe(true);
+
+    act(() => inspector.setPortLabelsVisible(false));
+    expect(input.checked).toBe(false);
+    act(() => inspector.setPortLabelsVisible(false));
+    expect(values).toEqual([true]);
+    dispose();
+  });
+
   it('setParams 同值 no-op 不打断焦点；不同值同步函数体且不产生 Command', () => {
     const { commands, inspector, dispose } = mountOwned();
     const editor = inspector.bodyEditor!;

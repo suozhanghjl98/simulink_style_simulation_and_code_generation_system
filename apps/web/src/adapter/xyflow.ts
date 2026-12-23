@@ -76,6 +76,8 @@ export interface FlowNodeData extends Record<string, unknown> {
   focusedPort?: string;
   /** 拖动/缩放到非法位置时的预览标记：节点渲染半透明红色覆盖层，不写入 store */
   dragInvalid?: boolean;
+  /** 是否显示输入/输出端口名文字（缺省仅 Compute 显示） */
+  portLabelsVisible?: boolean;
 }
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -114,6 +116,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
     ...portAnchors(ports, flow.width, flow.height),
     ...(flow.anchors ?? {}),
   };
+  const showPortLabels = flow.portLabelsVisible !== false;
   return createElement(
     'div',
     {
@@ -145,19 +148,22 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       const anchor = anchors[port.name] ?? { x: 0, y: 0 };
       // 聚焦端口按 port.name 匹配（端口清单只来自 BlockSpec.ports）
       const portFocused = focusedPort !== undefined && focusedPort === port.name;
+      const portLabel = showPortLabels
+        ? createElement(
+            'span',
+            {
+              key: `label:${port.direction}:${port.name}`,
+              className: `ode-port-label ode-port-label-${isOut ? 'out' : 'in'}`,
+              style: { top: anchor.y, ...(isOut ? { right: 6 } : { left: 6 }) },
+              'data-port-name': port.name,
+              ...(portFocused ? { 'data-port-focused': 'true' } : {}),
+            },
+            port.name,
+          )
+        : null;
       return [
-        // 内部紧邻端口的端口名文字
-        createElement(
-          'span',
-          {
-            key: `label:${port.direction}:${port.name}`,
-            className: `ode-port-label ode-port-label-${isOut ? 'out' : 'in'}`,
-            style: { top: anchor.y, ...(isOut ? { right: 6 } : { left: 6 }) },
-            'data-port-name': port.name,
-            ...(portFocused ? { 'data-port-focused': 'true' } : {}),
-          },
-          port.name,
-        ),
+        // 内部紧邻端口的端口名文字（隐藏时仅不渲染文字，端口与锚点不变）
+        ...(portLabel ? [portLabel] : []),
         // 明显的黑色小三角；inline top/left 让三角中心落在锚点上
         createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
           key: `handle:${port.direction}:${port.name}`,
@@ -300,6 +306,10 @@ export function toFlowNodes(
         ...(data.style !== undefined ? { style: data.style } : {}),
         ...(data.icon !== undefined ? { icon: data.icon } : {}),
         ...(data.collapsed !== undefined ? { collapsed: data.collapsed } : {}),
+        portLabelsVisible:
+          typeof data.portLabelsVisible === 'boolean'
+            ? data.portLabelsVisible
+            : data.blockType === 'Compute' || data.type === 'Compute',
         ...(isFocused ? { focused: true } : {}),
         ...(isFocused && focusedPort !== undefined && focusedPort.length > 0
           ? { focusedPort }
@@ -817,6 +827,13 @@ export function createFlowBridge(
     onEvent({ type: 'select', ids: [node.id], edgeIds: [] });
   };
 
+  // 双击子模块实例进入其内部作用域（事件折成 enter-subsystem，由装配层切换临时 UI 状态）
+  const handleNodeDoubleClick: NonNullable<
+    ReactFlowProps<FlowNode, FlowEdge>['onNodeDoubleClick']
+  > = (_event, node) => {
+    onEvent({ type: 'enter-subsystem', id: node.id });
+  };
+
   const handleEdgeClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onEdgeClick']> = (
     _event,
     edge,
@@ -857,6 +874,7 @@ export function createFlowBridge(
         onNodeDragStart: handleNodeDragStart,
         onNodeDragStop: handleNodeDragStop,
         onNodeClick: handleNodeClick,
+        onNodeDoubleClick: handleNodeDoubleClick,
         onEdgeClick: handleEdgeClick,
         onPaneClick: handlePaneClick,
         isValidConnection: handleIsValidConnection,

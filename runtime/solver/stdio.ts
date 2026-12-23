@@ -612,6 +612,9 @@ export class SolverRuntimeCore implements SolverRuntime {
     if (config.order !== undefined && (!Number.isInteger(config.order) || config.order < 1 || config.order > 4)) {
       badParam('SolverConfig.order 必须为 1..4 的整数', '/solverConfig/order');
     }
+    if (config.adaptiveRollback !== undefined && typeof config.adaptiveRollback !== 'boolean') {
+      badParam('SolverConfig.adaptiveRollback 必须为布尔值', '/solverConfig/adaptiveRollback');
+    }
     const deps = await this.runtimeDeps();
     const requestedH = config.h ?? config.step ?? (plan.tick ?? plan.tickTable)?.h;
     let normalized: ExecutablePlan = plan;
