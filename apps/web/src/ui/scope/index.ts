@@ -16,8 +16,11 @@ export { ScopeSignalTree } from './signalTree';
 export type { ScopeSignalTreeProps } from './signalTree';
 export {
   CURVE_COLORS,
+  PANEL_DEFAULT_HEIGHT,
   PANEL_MAX_COUNT,
+  PANEL_MAX_HEIGHT,
   PANEL_MIN_COUNT,
+  PANEL_MIN_HEIGHT,
   createPlotWorkspaceStore,
 } from './plotWorkspace';
 export type {

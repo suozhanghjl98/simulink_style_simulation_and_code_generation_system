@@ -17,7 +17,9 @@ import uPlot from 'uplot';
 import type { ScopeController } from './scopeController';
 import {
   PANEL_MAX_COUNT,
+  PANEL_MAX_HEIGHT,
   PANEL_MIN_COUNT,
+  PANEL_MIN_HEIGHT,
   createPlotWorkspaceStore,
   type AxisRangeConfig,
   type CurveStyle,
@@ -56,7 +58,8 @@ function useScopeRevision(scope: ScopeController): number {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-const PANEL_HEIGHT = 220;
+/** 单个 marker 路径最多包含的点数，避免密集数据一次性构造过大的 Path2D。 */
+const MAX_MARKERS_PER_PATH = 256;
 
 let cachedCanvasSupport: boolean | undefined;
 
@@ -186,6 +189,8 @@ export function PlotPanelsBoard(props: { services: PlotScopeServices }): ReactEl
  * uPlot 默认点样式会在同一个 Path2D 上同时 fill + stroke 并附带裁剪路径，
  * 新建画布上会触发 Chromium 合成层不刷新：画布位图已有内容，页面却持续显示空白，
  * 直到出现其它绘制才恢复。因此 marker 单独走仅填充路径。
+ * 数据过密时按屏幕像素间距与最大点数抽稀采样：既保证计算点可分辨，也避免
+ * 每帧绘制数千个圆点造成卡顿或再次触发画布不刷新。
  */
 function buildMarkerPaths(
   self: uPlot,
@@ -200,7 +205,35 @@ function buildMarkerPaths(
   const size = self.series[seriesIdx].points?.size ?? 4;
   const radius = Math.max(size / 2, 0.5) * uPlot.pxRatio;
   const fill = new Path2D();
-  for (let index = idx0; index <= idx1; index += 1) {
+  const count = Math.max(0, idx1 - idx0 + 1);
+  if (count === 0) return { stroke: null, fill, clip: null, flags: 0 };
+
+  let stride = Math.max(1, Math.ceil(count / MAX_MARKERS_PER_PATH));
+  if (count > 1) {
+    const startValue = xData[idx0];
+    const endValue = xData[idx1];
+    if (
+      startValue != null &&
+      endValue != null &&
+      Number.isFinite(startValue) &&
+      Number.isFinite(endValue)
+    ) {
+      const startPx = self.valToPos(startValue, xScale, true);
+      const endPx = self.valToPos(endValue, xScale, true);
+      const spanPx = Math.abs(endPx - startPx);
+      if (Number.isFinite(spanPx)) {
+        if (spanPx <= 0) {
+          stride = Math.max(stride, count);
+        } else {
+          const spacingPx = spanPx / (count - 1);
+          const minGapPx = Math.max(size * 1.5, 8) * uPlot.pxRatio;
+          stride = Math.max(stride, Math.ceil(minGapPx / spacingPx));
+        }
+      }
+    }
+  }
+
+  for (let index = idx0; index <= idx1; index += stride) {
     const xValue = xData[index];
     const yValue = yData[index];
     if (
@@ -265,7 +298,7 @@ function buildUPlotOptions(
   ];
   return {
     width,
-    height: PANEL_HEIGHT,
+    height: panel.height,
     legend: { show: panel.showLegend },
     scales: {
       x: { time: false, ...(xManual ? { range: xManual } : {}) },
@@ -341,6 +374,8 @@ function PlotPanelCard(props: {
   const lastPointsRef = useRef(0);
   const savedViewRef = useRef<SavedView | undefined>(undefined);
   const plotRangeKeyRef = useRef('');
+  const appliedDataKeyRef = useRef('');
+  const resizeDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
   panelRef.current = panel;
   catalogRef.current = catalog;
   const structureKey = panelStructureKey(panel, catalog, scope);
@@ -430,6 +465,7 @@ function PlotPanelCard(props: {
     }
     plotRef.current = plot;
     plotRangeKeyRef.current = rangeKey;
+    appliedDataKeyRef.current = `${String(revision)}|${structureKey}`;
     savedViewRef.current = undefined;
     host.style.backgroundColor = currentPanel.background || '#ffffff';
     lastPointsRef.current = data[0]?.length ?? 0;
@@ -450,7 +486,7 @@ function PlotPanelCard(props: {
         const width = Math.floor(host.clientWidth);
         if (!current || width < 120 || Math.abs(width - current.width) <= 1) return;
         runProgrammatic(() => {
-          current.setSize({ width, height: PANEL_HEIGHT });
+          current.setSize({ width, height: panelRef.current.height });
         });
       });
       observer.observe(host);
@@ -473,6 +509,10 @@ function PlotPanelCard(props: {
   useEffect(() => {
     const plot = plotRef.current;
     if (!plot) return;
+    const dataKey = `${String(revision)}|${structureKey}`;
+    // 重建 uPlot 时已用最新数据完成装配与首绘；不要再用尚未提交的比例尺覆盖恢复的视图。
+    if (appliedDataKeyRef.current === dataKey) return;
+    appliedDataKeyRef.current = dataKey;
     const data = buildPanelPlotData(scope, panelRef.current);
     const total = data[0]?.length ?? 0;
     if (total === 0 && lastPointsRef.current > 0) {
@@ -582,6 +622,48 @@ function PlotPanelCard(props: {
     };
   }, [panel.tool, structureKey, scope]);
 
+  // 面板高度变化：仅调整现有 uPlot 尺寸，不重建实例，保持当前坐标范围。
+  useEffect(() => {
+    const plot = plotRef.current;
+    const host = hostRef.current;
+    if (!plot || !host) return;
+    const height = panelRef.current.height;
+    if (Math.abs(plot.height - height) <= 0.5) return;
+    const width = Math.max(120, Math.floor(host.clientWidth || plot.width));
+    runProgrammatic(() => {
+      plot.setSize({ width, height });
+    });
+  }, [panel.height, structureKey]);
+
+  // 拖动面板底部手柄：调整高度并限制在上下界内。
+  useEffect(() => {
+    const onMouseMove = (event: MouseEvent): void => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      const height = Math.round(
+        Math.min(
+          PANEL_MAX_HEIGHT,
+          Math.max(PANEL_MIN_HEIGHT, drag.startHeight + event.clientY - drag.startY),
+        ),
+      );
+      if (height !== panelRef.current.height) {
+        plotWorkspace.updatePanel(panel.id, { height });
+      }
+    };
+    const onMouseUp = (): void => {
+      if (!resizeDragRef.current) return;
+      resizeDragRef.current = null;
+      if (typeof document !== 'undefined') document.body.style.cursor = '';
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      if (typeof document !== 'undefined') document.body.style.cursor = '';
+    };
+  }, [plotWorkspace, panel.id]);
+
   const resetView = (): void => {
     const plot = plotRef.current;
     if (!plot) return;
@@ -596,6 +678,45 @@ function PlotPanelCard(props: {
   };
 
   const title = panel.title.trim() !== '' ? panel.title : `面板 ${String(index + 1)}`;
+  const hasCurves = panel.curves.length > 0;
+  const chartElement = hasCurves
+    ? createElement('div', {
+        className: 'plot-panel-chart',
+        'data-testid': `plot-chart-${panel.id}`,
+        style: { height: `${String(panel.height)}px` },
+        ref: hostRef,
+      })
+    : createElement(
+        'div',
+        { className: 'plot-panel-empty', 'data-testid': `plot-panel-empty-${panel.id}` },
+        '该面板尚未选择曲线：选中此面板后，在左侧「波形选择」勾选要绘制的曲线。',
+      );
+  const resizeHandle = hasCurves
+    ? createElement('div', {
+        className: 'plot-panel-resize-handle',
+        'data-testid': `plot-resize-${panel.id}`,
+        role: 'separator',
+        'aria-orientation': 'horizontal',
+        'aria-label': '拖动调节绘图面板高度',
+        'aria-valuemin': PANEL_MIN_HEIGHT,
+        'aria-valuemax': PANEL_MAX_HEIGHT,
+        'aria-valuenow': panel.height,
+        title: '上下拖动调节绘图面板高度',
+        onMouseDown: (event: {
+          button: number;
+          clientY: number;
+          preventDefault(): void;
+          stopPropagation(): void;
+        }) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          plotWorkspace.selectPanel(panel.id);
+          resizeDragRef.current = { startY: event.clientY, startHeight: panelRef.current.height };
+          if (typeof document !== 'undefined') document.body.style.cursor = 'ns-resize';
+        },
+      })
+    : null;
   return createElement(
     'section',
     {
@@ -654,17 +775,8 @@ function PlotPanelCard(props: {
         '重置缩放',
       ),
     ),
-    panel.curves.length === 0
-      ? createElement(
-          'div',
-          { className: 'plot-panel-empty', 'data-testid': `plot-panel-empty-${panel.id}` },
-          '该面板尚未选择曲线：选中此面板后，在左侧「波形选择」勾选要绘制的曲线。',
-        )
-      : createElement('div', {
-          className: 'plot-panel-chart',
-          'data-testid': `plot-chart-${panel.id}`,
-          ref: hostRef,
-        }),
+    chartElement,
+    resizeHandle,
   );
 }
 

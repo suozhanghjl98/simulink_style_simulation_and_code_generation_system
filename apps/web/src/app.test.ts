@@ -385,6 +385,24 @@ describe('T27 装配层接线', () => {
       expect(resetButton?.disabled).toBe(false);
       await fireClick(resetButton);
       expect(app.plotWorkspace.getActivePanel().id).toBe('panel-2');
+
+      // 面板高度：拖动底部手柄调节面板 2，绘图区与记录值同步变化
+      const resizeHandle = q('[data-testid="plot-resize-panel-2"]');
+      expect(resizeHandle).not.toBeNull();
+      await act(async () => {
+        resizeHandle?.dispatchEvent(
+          new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientY: 300 }),
+        );
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('mousemove', { clientY: 420 }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('mouseup', { clientY: 420 }));
+      });
+      expect(app.plotWorkspace.getState().panels[1].height).toBe(340);
+      expect((q('[data-testid="plot-chart-panel-2"]') as HTMLElement).style.height).toBe('340px');
+      expect(resizeHandle?.getAttribute('aria-valuenow')).toBe('340');
       // 有曲线的面板 1 工具按钮可用
       expect(q<HTMLButtonElement>('[data-testid="plot-tool-box-panel-1"]')?.disabled).toBe(false);
     } finally {

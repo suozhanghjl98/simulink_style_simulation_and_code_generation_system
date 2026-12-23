@@ -38,6 +38,8 @@ export interface PlotPanel {
   showGrid: boolean;
   showLegend: boolean;
   background: string;
+  /** 绘图区高度（CSS px），可拖动面板底部手柄调节 */
+  height: number;
   tool: PlotTool;
   curves: CurveStyle[];
 }
@@ -56,6 +58,7 @@ export interface PlotPanelPatch {
   showGrid?: boolean;
   showLegend?: boolean;
   background?: string;
+  height?: number;
   tool?: PlotTool;
 }
 
@@ -95,6 +98,9 @@ export const CURVE_COLORS: readonly string[] = Object.freeze([
 
 export const PANEL_MIN_COUNT = 1;
 export const PANEL_MAX_COUNT = 12;
+export const PANEL_DEFAULT_HEIGHT = 220;
+export const PANEL_MIN_HEIGHT = 160;
+export const PANEL_MAX_HEIGHT = 720;
 
 const LINE_STYLES: readonly LineDashStyle[] = ['solid', 'dashed', 'dotted', 'dash-dot'];
 const TOOLS: readonly PlotTool[] = ['box', 'x', 'y', 'pan'];
@@ -115,6 +121,11 @@ function normalizeWidth(value: unknown, fallback: number): number {
 function normalizeMarkerSize(value: unknown, fallback: number): number {
   if (!isFiniteNumber(value)) return fallback;
   return Math.round(clamp(value, 1, 12) * 10) / 10;
+}
+
+function normalizePanelHeight(value: unknown, fallback: number): number {
+  if (!isFiniteNumber(value)) return fallback;
+  return Math.round(clamp(value, PANEL_MIN_HEIGHT, PANEL_MAX_HEIGHT));
 }
 
 function normalizeLineStyle(value: unknown, fallback: LineDashStyle): LineDashStyle {
@@ -178,6 +189,7 @@ function createDefaultPanel(id: string, title: string): PlotPanel {
     showGrid: true,
     showLegend: true,
     background: '#ffffff',
+    height: PANEL_DEFAULT_HEIGHT,
     tool: 'box',
     curves: [],
   };
@@ -277,6 +289,10 @@ export function createPlotWorkspaceStore(): PlotWorkspaceStore {
         ...(patch.showGrid !== undefined ? { showGrid: patch.showGrid } : {}),
         ...(patch.showLegend !== undefined ? { showLegend: patch.showLegend } : {}),
         ...(patch.background !== undefined ? { background: patch.background } : {}),
+        height:
+          patch.height !== undefined
+            ? normalizePanelHeight(patch.height, panel.height)
+            : panel.height,
         ...(patch.tool !== undefined ? { tool: normalizeTool(patch.tool, panel.tool) } : {}),
         xRange: normalizeAxisRange(panel.xRange, patch.xRange),
         yRange: normalizeAxisRange(panel.yRange, patch.yRange),

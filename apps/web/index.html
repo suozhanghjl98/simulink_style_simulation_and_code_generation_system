@@ -269,9 +269,20 @@
       .plot-tool-button.is-active:hover:not(:disabled) { color: #fff; }
       .plot-tool-button:disabled { opacity: .45; cursor: not-allowed; }
       .plot-panel-chart {
-        width: 100%; min-height: 220px; border: 1px solid var(--line); border-radius: 6px;
+        width: 100%; flex: 0 0 auto; border: 1px solid var(--line); border-radius: 6px;
         overflow: hidden; background: #fff;
       }
+      .plot-panel-resize-handle {
+        display: flex; align-items: center; justify-content: center; flex: 0 0 auto;
+        height: 12px; margin: -2px 0 -4px; border-radius: 4px; cursor: ns-resize;
+        touch-action: none; user-select: none;
+      }
+      .plot-panel-resize-handle::before {
+        content: ''; width: 44px; height: 4px; border-radius: 999px; background: #cbd5e1;
+        transition: background .15s;
+      }
+      .plot-panel-resize-handle:hover::before,
+      .plot-panel-resize-handle:active::before { background: var(--accent); }
       .plot-panel-empty {
         padding: 18px 12px; border: 1px dashed var(--line); border-radius: 6px;
         background: #fbfcff; color: var(--muted); font-size: 12px; line-height: 1.6; text-align: center;

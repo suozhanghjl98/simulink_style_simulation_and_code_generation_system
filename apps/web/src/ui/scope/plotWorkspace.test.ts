@@ -6,8 +6,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   CURVE_COLORS,
+  PANEL_DEFAULT_HEIGHT,
   PANEL_MAX_COUNT,
+  PANEL_MAX_HEIGHT,
   PANEL_MIN_COUNT,
+  PANEL_MIN_HEIGHT,
   createPlotWorkspaceStore,
 } from './plotWorkspace';
 import { buildSignalCatalog } from './signals';
@@ -35,6 +38,7 @@ describe('plotWorkspace：面板与曲线状态', () => {
     expect(panel.showGrid).toBe(true);
     expect(panel.showLegend).toBe(true);
     expect(panel.background).toBe('#ffffff');
+    expect(panel.height).toBe(PANEL_DEFAULT_HEIGHT);
     expect(panel.tool).toBe('box');
     expect(panel.curves).toEqual([]);
   });
@@ -120,6 +124,7 @@ describe('plotWorkspace：面板与曲线状态', () => {
       showGrid: false,
       showLegend: false,
       background: '#fff4e6',
+      height: 360.4,
     });
     let panel = store.getActivePanel();
     expect(panel.title).toBe('相轨迹');
@@ -128,6 +133,7 @@ describe('plotWorkspace：面板与曲线状态', () => {
     expect(panel.showGrid).toBe(false);
     expect(panel.showLegend).toBe(false);
     expect(panel.background).toBe('#fff4e6');
+    expect(panel.height).toBe(360);
 
     store.updatePanel('panel-1', { xRange: { mode: 'manual', min: -1, max: 5 } });
     store.updatePanel('panel-1', { yRange: { mode: 'manual', min: -2 } });
@@ -143,6 +149,14 @@ describe('plotWorkspace：面板与曲线状态', () => {
     // 非有限数被忽略为未设置
     store.updatePanel('panel-1', { yRange: { min: Number.NaN, max: Number.POSITIVE_INFINITY } });
     expect(store.getActivePanel().yRange).toEqual({ mode: 'manual', min: undefined, max: undefined });
+
+    // 面板高度按上下界钳制，非有限值回退为当前值
+    store.updatePanel('panel-1', { height: 10 });
+    expect(store.getActivePanel().height).toBe(PANEL_MIN_HEIGHT);
+    store.updatePanel('panel-1', { height: 9999 });
+    expect(store.getActivePanel().height).toBe(PANEL_MAX_HEIGHT);
+    store.updatePanel('panel-1', { height: Number.NaN });
+    expect(store.getActivePanel().height).toBe(PANEL_MAX_HEIGHT);
 
     // 非法工具与未知面板忽略
     store.updatePanel('panel-1', { tool: 'zoom' as PlotTool });

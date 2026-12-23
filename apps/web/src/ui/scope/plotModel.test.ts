@@ -45,6 +45,7 @@ function panelOf(patch: Partial<PlotPanel> = {}): PlotPanel {
     showGrid: true,
     showLegend: true,
     background: '#ffffff',
+    height: 220,
     tool: 'box',
     curves: [],
     ...patch,
@@ -150,6 +151,7 @@ describe('plotModel 纯函数', () => {
     const key = panelStructureKey(base, catalog, scope);
     expect(panelStructureKey({ ...base, title: '改名' }, catalog, scope)).toBe(key);
     expect(panelStructureKey({ ...base, tool: 'pan' }, catalog, scope)).toBe(key);
+    expect(panelStructureKey({ ...base, height: 360 }, catalog, scope)).toBe(key);
     expect(panelStructureKey({ ...base, xLabel: 't' }, catalog, scope)).not.toBe(key);
     expect(panelStructureKey({ ...base, yLabel: 'y' }, catalog, scope)).not.toBe(key);
     expect(panelStructureKey({ ...base, background: '#000000' }, catalog, scope)).not.toBe(key);
