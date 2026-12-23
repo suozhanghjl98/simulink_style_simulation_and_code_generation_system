@@ -127,9 +127,50 @@ export function defaultGridLayout(
   return layout;
 }
 
+/** 多端口纵向外推的目标间隔：强制 2 个网格单位（40px） */
+const PORT_SPACING = 2 * GRID_SIZE;
+
+/**
+ * 同侧端口纵向坐标：全部落在网格点（GRID_SIZE 整数倍）且位于 [0, h] 内。
+ * - 单端口居中并吸附到最近网格点；
+ * - 多端口优先采用 2 个网格单位间隔（40px）并按整体竖向居中：
+ *   能放下时相邻端口间隔恒为 2*GRID_SIZE；
+ * - 节点高度不足以按 2 格摆放时（极端多端口/被压矮），退化为
+ *   `floor(h / (n-1))` 的整数倍网格间隔，仍保证端点在格点上且不越界。
+ */
+function sidePortYs(count: number, h: number): number[] {
+  if (count <= 0) return [];
+  const maxGridSteps = Math.max(0, Math.floor(h / GRID_SIZE));
+  if (count === 1) {
+    const centerUnits = Math.max(
+      0,
+      Math.min(maxGridSteps, Math.round(h / 2 / GRID_SIZE)),
+    );
+    return [centerUnits * GRID_SIZE];
+  }
+  const targetUnits = Math.round(PORT_SPACING / GRID_SIZE);
+  const stepUnits = Math.min(targetUnits, Math.floor(maxGridSteps / (count - 1)));
+  if (stepUnits >= 1) {
+    const spanUnits = (count - 1) * stepUnits;
+    const slackUnits = maxGridSteps - spanUnits;
+    const startUnits = Math.max(0, Math.min(slackUnits, Math.round(slackUnits / 2)));
+    return Array.from(
+      { length: count },
+      (_, index) => (startUnits + index * stepUnits) * GRID_SIZE,
+    );
+  }
+  // 极端情况下格点槽位少于端口数：按网格索引均匀取样（仍保持格点与边界内）
+  return Array.from(
+    { length: count },
+    (_, index) => Math.round((index * maxGridSteps) / (count - 1)) * GRID_SIZE,
+  );
+}
+
 /**
  * 端口锚点：`BlockSpec.ports` 的单一来源，绝不自定义端口名。
- * 入口在左边界 (x=0)、出口在右边界 (x=w)，纵向按端口数均分。
+ * 入口在左边界 (x=0)、出口在右边界 (x=w)，纵向坐标全部落在网格点上；
+ * 多输入/多输出同侧端口按 2 个网格单位（40px）间隔居中排布，
+ * 使端口端点与连线路由路径都落在同一套 20px 格点上。
  * 返回值是相对节点左上角的坐标，与缩放/平移无关。
  */
 export function portAnchors(
@@ -140,11 +181,11 @@ export function portAnchors(
   const anchors: Record<string, Point> = {};
   for (const direction of ['in', 'out'] as const) {
     const side = ports.filter((port) => port.direction === direction);
+    const ys = sidePortYs(side.length, h);
     side.forEach((port, index) => {
-      const y = Math.round(((index + 1) / (side.length + 1)) * h);
       anchors[port.name] = {
         x: direction === 'in' ? 0 : w,
-        y,
+        y: ys[index] ?? 0,
       };
     });
   }

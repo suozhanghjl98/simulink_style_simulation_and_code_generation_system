@@ -137,7 +137,7 @@ describe('端口锚点：x 为 0/w，y 落在 [0,h]', () => {
     }
   });
 
-  it('多个同侧端口纵向均分且不越界', () => {
+  it('多个同侧端口按 2 个网格单位间隔分布在格点上且不越界', () => {
     const anchors = portAnchors(
       [
         { name: 'a', direction: 'in', type: 'real' },
@@ -147,10 +147,44 @@ describe('端口锚点：x 为 0/w，y 落在 [0,h]', () => {
       DEFAULT_NODE_WIDTH,
       DEFAULT_NODE_HEIGHT,
     );
-    expect(anchors.a).toEqual({ x: 0, y: 27 });
-    expect(anchors.b).toEqual({ x: 0, y: 53 });
+    expect(anchors.a).toEqual({ x: 0, y: 20 });
+    expect(anchors.b).toEqual({ x: 0, y: 60 });
     expect(anchors.c).toEqual({ x: DEFAULT_NODE_WIDTH, y: 40 });
+    expect(anchors.b.y - anchors.a.y).toBe(2 * GRID_SIZE);
     for (const anchor of Object.values(anchors)) {
+      expect(anchor.y % GRID_SIZE).toBe(0);
+      expect(anchor.y).toBeGreaterThanOrEqual(0);
+      expect(anchor.y).toBeLessThanOrEqual(DEFAULT_NODE_HEIGHT);
+    }
+  });
+
+  it('多输入多输出端点的 y 全部在格点上，相邻间隔 2 个网格单位（40px）', () => {
+    const ports = [
+      { name: 'a', direction: 'in' as const, type: 'real' as const },
+      { name: 'b', direction: 'in' as const, type: 'real' as const },
+      { name: 'c', direction: 'in' as const, type: 'real' as const },
+      { name: 's', direction: 'out' as const, type: 'real' as const },
+      { name: 'd', direction: 'out' as const, type: 'real' as const },
+      { name: 'q', direction: 'out' as const, type: 'real' as const },
+    ];
+    // 高 120：3 个端口按 40px 间隔居中于 [20, 60, 100]
+    const anchors = portAnchors(ports, DEFAULT_NODE_WIDTH, 120);
+    expect(['a', 'b', 'c'].map((name) => anchors[name].y)).toEqual([20, 60, 100]);
+    expect(['s', 'd', 'q'].map((name) => anchors[name].y)).toEqual([20, 60, 100]);
+    for (const anchor of Object.values(anchors)) {
+      expect(anchor.y % GRID_SIZE).toBe(0);
+      expect(anchor.y).toBeGreaterThanOrEqual(0);
+      expect(anchor.y).toBeLessThanOrEqual(120);
+    }
+    // 默认高 80 的 2 进 2 出：上下间隔均为 40px 且落在格点
+    const twoByTwo = portAnchors(ports.slice(0, 2).concat(ports.slice(3, 5)), DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT);
+    expect([twoByTwo.a.y, twoByTwo.b.y]).toEqual([20, 60]);
+    expect([twoByTwo.s.y, twoByTwo.d.y]).toEqual([20, 60]);
+    expect(twoByTwo.b.y - twoByTwo.a.y).toBe(2 * GRID_SIZE);
+    // 3 进/3 出在默认 80 高下贴边但不越界、仍在格点（极端紧凑时放宽间隔）
+    const compact = portAnchors(ports, DEFAULT_NODE_WIDTH, DEFAULT_NODE_HEIGHT);
+    for (const anchor of Object.values(compact)) {
+      expect(anchor.y % GRID_SIZE).toBe(0);
       expect(anchor.y).toBeGreaterThanOrEqual(0);
       expect(anchor.y).toBeLessThanOrEqual(DEFAULT_NODE_HEIGHT);
     }

@@ -332,6 +332,13 @@ function assertEdgesGridOrthogonal(edges, label) {
         assert(px === x || py === y, `${label}：连线应保持正交`);
       }
     }
+    const [sx, sy] = edge.pts[0];
+    const [sx2, sy2] = edge.pts[1];
+    assert(sy2 === sy && sx2 - sx >= 20 - 1e-6, `${label}：边 ${edge.id} 输出引线应向右至少延伸一格`);
+    const n = edge.pts.length;
+    const [ex, ey] = edge.pts[n - 1];
+    const [ex2, ey2] = edge.pts[n - 2];
+    assert(ey2 === ey && ex - ex2 >= 20 - 1e-6, `${label}：边 ${edge.id} 输入引线应从左侧至少延伸一格`);
   }
 }
 
@@ -346,7 +353,7 @@ async function resizeHandleCenter(position) {
   );
 }
 
-await scenario('初始状态：工具条/诊断/4 节点 4 连线；中心固有标签与底部名称样式', async () => {
+await scenario('初始状态：工具条/诊断/7 节点 7 连线；中心固有标签与底部名称样式', async () => {
   await loadFresh('initial');
   const disabled = JSON.parse(
     await evaluate(`JSON.stringify([...document.querySelectorAll('[data-testid="canvas-toolbar"] button')].map((b) => [b.getAttribute('data-testid'), b.disabled]))`),
@@ -358,7 +365,7 @@ await scenario('初始状态：工具条/诊断/4 节点 4 连线；中心固有
   assert(status === '待编译', `初始编译状态应为待编译，实际 ${status}`);
   assert((await evaluate(`document.querySelectorAll('[data-testid="model-diagnostic-item"]').length`)) === 0, '初始诊断应为空');
   const state = await getState();
-  assert(state.views.length === 4 && state.lines.length === 4, '单摆 demo 应为 4 节点 4 连线');
+  assert(state.views.length === 7 && state.lines.length === 7, '单摆 demo（含 3 个观测器）应为 7 节点 7 连线');
   const labels = JSON.parse(
     await evaluate(`JSON.stringify([...document.querySelectorAll('.react-flow__node')].map((el) => {
       const block = el.querySelector('.ode-block');
@@ -379,7 +386,7 @@ await scenario('初始状态：工具条/诊断/4 节点 4 连线；中心固有
       };
     }))`),
   );
-  const displayNames = { Integrator: '∫', ZOH: 'ZOH', UnitDelay: '1/z', Compute: 'func' };
+  const displayNames = { Integrator: '∫', ZOH: 'ZOH', UnitDelay: '1/z', Compute: 'func', Observer: '观测器' };
   for (const node of labels) {
     assert(node.typeText === displayNames[node.blockType], `${node.id} 中心应显示类型名 ${displayNames[node.blockType]}，实际 ${node.typeText}`);
     assert(node.typeCenterOffset < 2, `${node.id} 固有标签应水平居中`);
@@ -391,7 +398,7 @@ await scenario('初始状态：工具条/诊断/4 节点 4 连线；中心固有
   assert((await evaluate(`document.querySelectorAll('.react-flow__resize-control').length`)) === 0, '未选中时不应显示缩放手柄');
 });
 
-await scenario('拖块：网格吸附、实时重路由、一次撤销复原、语义哈希不变', async () => {
+await scenario('拖块：非法位置拒绝、合法拖动网格吸附/重路由/一次撤销复原/语义哈希不变', async () => {
   await loadFresh('drag');
   const before = await getState();
   const rect = await nodeRect('i_omega');
@@ -400,29 +407,45 @@ await scenario('拖块：网格吸附、实时重路由、一次撤销复原、�
   );
   const cx = rect.x + rect.w / 2;
   const cy = rect.y + rect.h / 2;
-  await drag(cx, cy, cx, cy + 100 * zoom, 14);
+  // 向下拖向观测器：y>=240 会与观测器冲突/线路塞不下，必须被拒绝并停在上一个可行格点 y=220
+  await drag(cx, cy, cx, cy + 120 * zoom, 14);
+  await WAIT(500);
+  const blocked = await getState();
+  const blockedNode = blocked.views.find((item) => item.id === 'i_omega');
+  assert(blockedNode.x === 480 && blockedNode.y === 220, `线路塞不下时应拒绝越界位置并停在 (480,220)，实际 (${blockedNode.x},${blockedNode.y})`);
+  assert(blocked.hash === before.hash, '被拒绝的拖动不应改变语义哈希');
+  assert(blocked.undo - before.undo === 1, `受阻拖动只应产生 1 条历史，实际 +${blocked.undo - before.undo}`);
+  const notice = await evaluate(`document.querySelector('[data-testid="canvas-notice"]')?.textContent || ''`);
+  assert(notice.length > 0, '拒绝拖动时应显示提示');
+  assertEdgesGridOrthogonal(await edgeGeometry(), '受阻拖动后');
+  await evaluate(`document.querySelector('[data-testid="undo-button"]').click()`);
+  await WAIT(400);
+  assert((await getState()).views.find((item) => item.id === 'i_omega').y === 200, '撤销一次应回到拖前坐标');
+  // 合法上移 120：途经位置均可严格路由，最终吸附到 y=80
+  await drag(cx, cy, cx, cy - 120 * zoom, 14);
   await WAIT(500);
   const moved = await getState();
   const node = moved.views.find((item) => item.id === 'i_omega');
-  assert(node.x === 480 && node.y === 300, `i_omega 应吸附到 (480,300)，实际 (${node.x},${node.y})`);
+  assert(node.x === 480 && node.y === 80, `i_omega 应吸附到 (480,80)，实际 (${node.x},${node.y})`);
   assert(moved.hash === before.hash, '拖块不应改变语义哈希');
   assert(moved.undo - before.undo === 1, `一次拖拽应只产生 1 条历史，实际 +${moved.undo - before.undo}`);
   const edges = await edgeGeometry();
-  assert(edges.length === 4, `拖块后仍应有 4 条边，实际 ${edges.length}`);
+  assert(edges.length === 7, `拖块后仍应有 7 条边，实际 ${edges.length}`);
   assertEdgesGridOrthogonal(edges, '拖块');
   await evaluate(`document.querySelector('[data-testid="undo-button"]').click()`);
   await WAIT(400);
   assert((await getState()).views.find((item) => item.id === 'i_omega').y === 200, '撤销一次应回到拖前坐标');
   await evaluate(`document.querySelector('[data-testid="redo-button"]').click()`);
   await WAIT(400);
-  assert((await getState()).views.find((item) => item.id === 'i_omega').y === 300, '重做应回到拖后坐标');
+  assert((await getState()).views.find((item) => item.id === 'i_omega').y === 80, '重做应回到拖后坐标');
 });
 
 await scenario('模块缩放：选中显示手柄、拖拽改尺寸吸附网格、单条撤销、连线重排', async () => {
   await loadFresh('resize');
   const before = await getState();
-  await clickNode('sin_th');
-  assert((await evaluate(`document.querySelector('.react-flow__node[data-id="sin_th"]')?.classList.contains('selected')`)), '选中节点应带 selected 样式');
+  // 选观测器：右下扩展 40x40 仍保留模块净距且全部连线可严格路由
+  await clickNode('obs_theta');
+  assert((await evaluate(`document.querySelector('.react-flow__node[data-id="obs_theta"]')?.classList.contains('selected')`)), '选中节点应带 selected 样式');
   const controls = await evaluate(`document.querySelectorAll('.react-flow__resize-control').length`);
   assert(controls === 8, `选中后应显示 8 个缩放控制（4 边+4 角），实际 ${controls}`);
   const pivot = await resizeHandleCenter('bottom.right');
@@ -430,7 +453,7 @@ await scenario('模块缩放：选中显示手柄、拖拽改尺寸吸附网格�
   await drag(pivot.x, pivot.y, pivot.x + 40, pivot.y + 40, 12);
   await WAIT(600);
   const after = await getState();
-  const sized = after.views.find((item) => item.id === 'sin_th');
+  const sized = after.views.find((item) => item.id === 'obs_theta');
   assert(sized.w > 160 && sized.h > 80, `拖拽后宽高应增大，实际 ${sized.w}x${sized.h}`);
   assert(sized.w % 20 === 0 && sized.h % 20 === 0, `缩放尺寸应吸附 20px 网格，实际 ${sized.w}x${sized.h}`);
   assert(after.hash === before.hash, '缩放只改变 view，不应改变语义哈希');
@@ -439,13 +462,13 @@ await scenario('模块缩放：选中显示手柄、拖拽改尺寸吸附网格�
     await evaluate(`JSON.stringify(window.__p0.services().store.getHistory().undo.at(-1).cmd.payload)`),
   );
   assert(typeof history.coalesce === 'string' && history.coalesce.startsWith('resize-'), '缩放历史应携带 resize 合并 token');
-  const canvasNode = await evaluate(`JSON.stringify(window.__p0.services().adapter.getCanvas().nodes.find((n) => n.id === 'sin_th'))`);
+  const canvasNode = await evaluate(`JSON.stringify(window.__p0.services().adapter.getCanvas().nodes.find((n) => n.id === 'obs_theta'))`);
   assert(JSON.parse(canvasNode).w === sized.w && JSON.parse(canvasNode).h === sized.h, '画布几何应同步新的尺寸');
   assertEdgesGridOrthogonal(await edgeGeometry(), '缩放后');
   await evaluate(`document.querySelector('[data-testid="undo-button"]').click()`);
   await WAIT(450);
   const undone = await getState();
-  assert(undone.views.find((item) => item.id === 'sin_th').w === 160 && undone.views.find((item) => item.id === 'sin_th').h === 80, '撤销一次应恢复 160x80');
+  assert(undone.views.find((item) => item.id === 'obs_theta').w === 160 && undone.views.find((item) => item.id === 'obs_theta').h === 80, '撤销一次应恢复 160x80');
 });
 
 await scenario('拖入新增与复制模块：落点网格/无重叠/参数深拷贝/一次撤销', async () => {

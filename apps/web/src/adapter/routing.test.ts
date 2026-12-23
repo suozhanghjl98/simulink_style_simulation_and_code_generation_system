@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { CanvasEdge, CanvasNode, PortSpec } from '@ode/contracts';
 import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, GRID_SIZE, portAnchors } from './geometry';
 import {
+  evaluateOrthogonalRouting,
+  isRoutingFeasible,
   pathIntersectsRect,
   routeOrthogonalEdges,
   segmentsOverlap,
 } from './routing';
 import type { RoutedEdge } from './routing';
+import { isCanvasMoveFeasible } from './xyflow';
 
 type Pt = readonly [number, number];
 
@@ -52,17 +55,61 @@ function assertOrthogonal(points: readonly Pt[]): void {
   }
 }
 
+/**
+ * 中间折点网格对齐：端口引线拐点（紧邻起终锚点的第 2/倒数第 2 点）允许保留
+ * 端口的非格点 y（x 仍须在网格列上），其余中间折点必须全部落在格点。
+ */
 function assertGridInterior(points: readonly Pt[], grid: number = GRID_SIZE): void {
-  for (let i = 1; i < points.length - 1; i += 1) {
+  const last = points.length - 1;
+  for (let i = 1; i < last; i += 1) {
+    const leadCorner =
+      (i === 1 && Math.abs(points[i][1] - points[0][1]) < 1e-9) ||
+      (i === last - 1 && Math.abs(points[i][1] - points[last][1]) < 1e-9);
     expect(Math.abs(points[i][0] % grid)).toBe(0);
-    expect(Math.abs(points[i][1] % grid)).toBe(0);
+    if (!leadCorner) expect(Math.abs(points[i][1] % grid)).toBe(0);
   }
+}
+
+/** 端口引线：输出锚点先向右、输入锚点从左侧接入，均至少沿端口方向延伸一格 */
+function assertLeadExtensions(points: readonly Pt[], grid: number = GRID_SIZE): void {
+  expect(points.length).toBeGreaterThanOrEqual(2);
+  const start = points[0];
+  const afterStart = points[1];
+  expect(Math.abs(afterStart[1] - start[1])).toBeLessThan(1e-9);
+  expect(afterStart[0] - start[0]).toBeGreaterThanOrEqual(grid - 1e-9);
+  const end = points[points.length - 1];
+  const beforeEnd = points[points.length - 2];
+  expect(Math.abs(beforeEnd[1] - end[1])).toBeLessThan(1e-9);
+  expect(end[0] - beforeEnd[0]).toBeGreaterThanOrEqual(grid - 1e-9);
 }
 
 function assertNoOverlap(a: RoutedEdge, b: RoutedEdge): void {
   for (const [p1, p2] of segments(a.points)) {
     for (const [q1, q2] of segments(b.points)) {
       expect(segmentsOverlap(p1, p2, q1, q2)).toBe(false);
+    }
+  }
+}
+
+/**
+ * 非端口引线段与所有模块保持至少 margin 净距：跳过首段（源端口法向引线）对源模块、
+ * 末段对目标模块的检查（端口引线必须抵达锚点），其余线段含桩线竖直段一律检查。
+ */
+function assertMarginClear(
+  points: readonly Pt[],
+  nodes: readonly CanvasNode[],
+  margin: number,
+  sourceId: string,
+  targetId: string,
+): void {
+  const lastSegment = points.length - 1;
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1];
+    const b = points[i];
+    for (const n of nodes) {
+      if (i === 1 && n.id === sourceId) continue;
+      if (i === lastSegment && n.id === targetId) continue;
+      expect(segmentDistance(a, b, plainRect(n))).toBeGreaterThanOrEqual(margin - 1e-9);
     }
   }
 }
@@ -178,11 +225,12 @@ describe('routeOrthogonalEdges', () => {
     expect(result[0].points[result[0].points.length - 1]).toEqual(anchorOf(b, 'u', false));
     assertOrthogonal(result[0].points);
     assertGridInterior(result[0].points);
+    assertLeadExtensions(result[0].points);
     expect(pathIntersectsRect(result[0].points, plainRect(a))).toBe(false);
     expect(pathIntersectsRect(result[0].points, plainRect(b))).toBe(false);
   });
 
-  it('多端口锚点：y 不在格点上时首末端点仍精确，中间折点全部对齐', () => {
+  it('多端口锚点：端点全部落在格点、同侧间隔两格，路由折点全部对齐', () => {
     const ports: PortSpec[] = [
       { name: 'u1', direction: 'in', type: 'real' },
       { name: 'u2', direction: 'in', type: 'real' },
@@ -191,15 +239,20 @@ describe('routeOrthogonalEdges', () => {
     ];
     const a = node('a', 40, 40, { ports });
     const b = node('b', 400, 40, { ports });
+    const anchors = portAnchors(ports, a.w!, a.h!);
+    expect(Object.values(anchors).every((anchor) => anchor.y % GRID_SIZE === 0)).toBe(true);
+    expect(anchors.y2.y - anchors.y1.y).toBe(2 * GRID_SIZE);
+    expect(anchors.u2.y - anchors.u1.y).toBe(2 * GRID_SIZE);
     const result = routeOrthogonalEdges(
       [a, b],
       [edge('e1', 'a', 'b', { sourceHandle: 'y2', targetHandle: 'u2' })],
     );
     expect(result[0].points[0]).toEqual(anchorOf(a, 'y2', true));
     expect(result[0].points[result[0].points.length - 1]).toEqual(anchorOf(b, 'u2', false));
-    expect(result[0].points[0][1] % GRID_SIZE).not.toBe(0);
+    expect(result[0].points[0][1] % GRID_SIZE).toBe(0);
     assertOrthogonal(result[0].points);
     assertGridInterior(result[0].points);
+    assertLeadExtensions(result[0].points);
   });
 
   it('同一信号（同源端口）的两条边：不互相排斥，允许共线重叠', () => {
@@ -359,6 +412,7 @@ describe('routeOrthogonalEdges', () => {
     expect(pathIntersectsRect(points, plainRect(b))).toBe(false);
     // 必须从源出口先向右/上下绕行，而不是直接横穿源节点
     expect(points[1][0]).toBeGreaterThanOrEqual(points[0][0]);
+    assertLeadExtensions(points);
   });
 
   it('确定性：两次调用深度相等，且入参未被修改', () => {
@@ -521,6 +575,145 @@ describe('routeOrthogonalEdges', () => {
       assertGridInterior(routed.points);
       expect(routed.points.length).toBeGreaterThanOrEqual(2);
     }
+  });
+
+  it('输入/输出引线至少沿端口方向延伸一格（含多端口与降级路径）', () => {
+    const { nodes, edges } = demoLayout();
+    const result = routeOrthogonalEdges(nodes, edges);
+    for (const routed of result) {
+      assertOrthogonal(routed.points);
+      assertGridInterior(routed.points);
+      assertLeadExtensions(routed.points);
+    }
+    const ports: PortSpec[] = [
+      { name: 'u1', direction: 'in', type: 'real' },
+      { name: 'u2', direction: 'in', type: 'real' },
+      { name: 'y1', direction: 'out', type: 'real' },
+      { name: 'y2', direction: 'out', type: 'real' },
+    ];
+    const multiPort = routeOrthogonalEdges(
+      [node('a', 40, 40, { ports }), node('b', 400, 40, { ports })],
+      [edge('e1', 'a', 'b', { sourceHandle: 'y2', targetHandle: 'u2' })],
+    );
+    // 多端口端点本身在格点上，整条路径（含端点）均落在网格
+    expect(multiPort[0].points.every(([x, y]) => x % GRID_SIZE === 0 && y % GRID_SIZE === 0)).toBe(true);
+    assertOrthogonal(multiPort[0].points);
+    assertGridInterior(multiPort[0].points);
+    assertLeadExtensions(multiPort[0].points);
+    // 降级路径也必须保留至少一格的端口引线
+    const degraded = routeOrthogonalEdges(
+      [
+        node('a', 40, 40),
+        node('b', 400, 40),
+        node('wall', 180, -800, { w: 40, h: 2000 }),
+      ],
+      [edge('e1', 'a', 'b')],
+    );
+    assertOrthogonal(degraded[0].points);
+    assertGridInterior(degraded[0].points);
+    assertLeadExtensions(degraded[0].points);
+  });
+
+  it('桩线竖直段也遵守模块 margin：观测器输入线不贴无输出观测器的右边缘', () => {
+    // 源模块右边缘 x=620 距观测器右边缘 x=640 仅 20：若桩线只按对侧原始矩形判定，
+    // 会在 x=640 沿观测器右边缘长距离贴边走；新规则要求竖直段至少留出一格 margin。
+    const source = node('src', 460, 200);
+    const observer = node('obs', 480, 320, {
+      ports: [{ name: 'u', direction: 'in', type: 'real' }],
+    });
+    const result = routeOrthogonalEdges([source, observer], [edge('e1', 'src', 'obs')]);
+    const points = result[0].points;
+    expect(isRoutingFeasible([source, observer], [edge('e1', 'src', 'obs')])).toBe(true);
+    assertOrthogonal(points);
+    assertGridInterior(points);
+    assertLeadExtensions(points);
+    assertMarginClear(points, [source, observer], GRID_SIZE, source.id, observer.id);
+    // 明确不得存在贴着观测器右边缘 x=640 的竖段
+    for (let i = 1; i < points.length; i += 1) {
+      const [a, b] = [points[i - 1], points[i]];
+      if (Math.abs(a[0] - b[0]) < 1e-9 && Math.abs(a[0] - 640) < 1e-9) {
+        const lo = Math.min(a[1], b[1]);
+        const hi = Math.max(a[1], b[1]);
+        expect(hi <= 320 || lo >= 400).toBe(true);
+      }
+    }
+    // 更大 margin 时桩线竖直段同样外推（而非贴模块一格走）
+    const farA = node('a', 40, 40);
+    const farB = node('b', 600, 200);
+    const big = routeOrthogonalEdges([farA, farB], [edge('e1', 'a', 'b')], {
+      margin: 3 * GRID_SIZE,
+    });
+    expect(isRoutingFeasible([farA, farB], [edge('e1', 'a', 'b')], { margin: 3 * GRID_SIZE })).toBe(true);
+    assertOrthogonal(big[0].points);
+    assertGridInterior(big[0].points);
+    assertLeadExtensions(big[0].points);
+    assertMarginClear(big[0].points, [farA, farB], 3 * GRID_SIZE, farA.id, farB.id);
+  });
+
+  it('兜底路由也不得让引线折返覆盖端口方向（输出仍先向右至少一格）', () => {
+    // 加宽后的 a 右边界 x=240 紧邻上方模块 b 的净距带左侧 x=240：严格搜索无可用起点桩线，
+    // 只能走忽略障碍兜底；仍必须保持输出向右、输入从左侧接入至少一格。
+    const wide = node('a', 40, 200, { w: 200, h: 120 });
+    const blocker = node('b', 260, 200);
+    const target = node('c', 40, 320);
+    const result = routeOrthogonalEdges([wide, blocker, target], [edge('e1', 'a', 'c')]);
+    const points = result[0].points;
+    assertOrthogonal(points);
+    assertGridInterior(points);
+    assertLeadExtensions(points);
+    expect(points[1][0] - points[0][0]).toBeGreaterThanOrEqual(GRID_SIZE);
+  });
+
+  it('evaluateOrthogonalRouting / isRoutingFeasible：可行布局为真，堵塞布局为假', () => {
+    const { nodes, edges } = demoLayout();
+    const demo = evaluateOrthogonalRouting(nodes, edges);
+    expect(demo.feasible).toBe(true);
+    expect(demo.edges.map((item) => item.id)).toEqual(['L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6']);
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+
+    // 一堵跨越整个画布的墙：主搜索无可用通道 → 降级但仍返回合法路径
+    const dense = [
+      node('a', 40, 40),
+      node('b', 400, 40),
+      node('wall', 180, -800, { w: 40, h: 2000 }),
+    ];
+    expect(isRoutingFeasible(dense, [edge('e1', 'a', 'b')])).toBe(false);
+    const degraded = routeOrthogonalEdges(dense, [edge('e1', 'a', 'b')]);
+    expect(degraded[0].points.length).toBeGreaterThanOrEqual(2);
+    assertOrthogonal(degraded[0].points);
+    assertLeadExtensions(degraded[0].points);
+  });
+
+  it('isCanvasMoveFeasible：保留净距且可严格路由的移动可接受，挤压/阻塞布局被拒绝', () => {
+    const { nodes, edges } = demoLayout();
+    const canvas = { nodes, edges };
+    // 单节点上移一格（下方留出净距且连线仍严格可路由）→ 接受
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'i1', x: 260, y: 180 }])).toBe(true);
+    // 与相邻模块重叠/净距不足一格 → 拒绝
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'i1', x: 40, y: 140 }])).toBe(false);
+    expect(isCanvasMoveFeasible(canvas, [{ id: 'i1', x: 200, y: 200 }])).toBe(false);
+    // 缩放候选同样校验：观测器增大后仍有净距且可严格路由 → 接受
+    const pair = {
+      nodes: [node('src', 460, 200), node('obs', 480, 320, {
+        ports: [{ name: 'u', direction: 'in', type: 'real' }],
+      })],
+      edges: [edge('e1', 'src', 'obs')],
+    };
+    expect(isCanvasMoveFeasible(pair, [{ id: 'obs', w: 200, h: 120 }])).toBe(true);
+    // 源模块加高到与下方观测器贴死（净距不足一格）→ 拒绝
+    expect(isCanvasMoveFeasible(pair, [{ id: 'src', h: 120 }])).toBe(false);
+    // 布局中已有连线被阻塞（整墙挡住唯一通道）→ 严格路由不可行，拖动被拒绝
+    const walled = {
+      nodes: [
+        node('a', 40, 40),
+        node('b', 400, 40),
+        node('c', 400, 300),
+        node('wall', 180, -800, { w: 40, h: 2000 }),
+      ],
+      edges: [edge('e1', 'a', 'b')],
+    };
+    // 被移动节点本身与其它节点保持了净距，但既有连线无法在完整约束内塞下
+    expect(isCanvasMoveFeasible(walled, [{ id: 'c', x: 400, y: 260 }])).toBe(false);
   });
 
   it('净距叠加：非起终节点的网格段净距至少 clearance + margin，且不退化', () => {

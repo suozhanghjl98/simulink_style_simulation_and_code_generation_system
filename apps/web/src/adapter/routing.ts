@@ -161,6 +161,15 @@ export function pathIntersectsRect(
   return false;
 }
 
+function inflateRect(rect: RectLike, pad: number): RectLike {
+  return {
+    x: rect.x - pad,
+    y: rect.y - pad,
+    w: rect.w + 2 * pad,
+    h: rect.h + 2 * pad,
+  };
+}
+
 function nodeRect(node: { x: number; y: number; w?: number; h?: number }): RectLike {
   return {
     x: node.x,
@@ -264,9 +273,18 @@ function absolutePoint(index: number, ctx: GridContext): [number, number] {
   return coordsOf(index, ctx);
 }
 
+interface StubObstacles {
+  /** 该侧锚点所属模块：仅端口法向引线可穿越，其余桩线段保持 margin 净距 */
+  own: RectLike[];
+  /** 其它模块：对侧端点保持 margin，非端点叠加 clearance + margin */
+  others: RectLike[];
+}
+
 interface EdgeObstacles {
-  /** 桩线（锚点 -> 格点）专用障碍 */
-  stubRects: RectLike[];
+  /** 起点（源端口）桩线专用障碍 */
+  startStub: StubObstacles;
+  /** 终点（目标端口）桩线专用障碍 */
+  endStub: StubObstacles;
   /** A* 单位网格段专用障碍 */
   gridRects: RectLike[];
   /** 只加软成本的额外缓冲 */
@@ -274,10 +292,13 @@ interface EdgeObstacles {
 }
 
 /**
- * 障碍按用途分三类，净距规则：
- * - stubRects（桩线）：起终节点必须用**原始矩形**（边界相切允许），否则桩线从端口
- *   锚点出发就会被自身的 margin 挡住，全部路由退化；其它节点沿用既有 clearance
- *   膨胀，保持原有语义（margin 只约束网格段，不约束桩线）。
+ * 障碍按用途分类，净距规则：
+ * - startStub / endStub（端口桩线）：
+ *   · 仅「锚点 -> 第一格外推拐点」的法向引线可穿越锚点所属模块自身的 margin 带
+ *     （否则引线无法从端口出发）；该侧其余桩线段对锚点模块同样按 margin 膨胀，
+ *     避免长距离贴边竖直走。
+ *   · 对侧端点模块按 margin 膨胀（输入/输出引线不得穿入或紧贴对侧模块的净距带），
+ *     非端点模块按 clearance + margin 膨胀，与网格段保持同一净距语义。
  * - gridRects（网格段）：**所有节点**（含起终节点）按 margin 膨胀，使正交网格段
  *   不进入模块四周的可见净距带；非起终节点再叠加 clearance，膨胀量取
  *   `clearance + margin` 而不是两者取大——既有 clearance 缓冲与模块净距带是两层
@@ -290,22 +311,22 @@ function edgeObstacles(
   sourceId: string,
   targetId: string,
 ): EdgeObstacles {
-  const stubRects: RectLike[] = [];
+  const startStub: StubObstacles = { own: [], others: [] };
+  const endStub: StubObstacles = { own: [], others: [] };
   const gridRects: RectLike[] = [];
   const softRects: RectLike[] = [];
-  const inflate = (rect: RectLike, pad: number): RectLike => ({
-    x: rect.x - pad,
-    y: rect.y - pad,
-    w: rect.w + 2 * pad,
-    h: rect.h + 2 * pad,
-  });
   for (const rect of ctx.obstacles) {
-    const own = rect.id === sourceId || rect.id === targetId;
-    stubRects.push(inflate(rect, own ? 0 : ctx.clearance));
-    gridRects.push(inflate(rect, own ? ctx.margin : ctx.clearance + ctx.margin));
-    if (own) softRects.push(inflate(rect, ctx.margin + ctx.grid));
+    const isSource = rect.id === sourceId;
+    const isTarget = rect.id === targetId;
+    const own = isSource || isTarget;
+    if (isSource) startStub.own.push(inflateRect(rect, ctx.margin));
+    else startStub.others.push(inflateRect(rect, isTarget ? ctx.margin : ctx.clearance + ctx.margin));
+    if (isTarget) endStub.own.push(inflateRect(rect, ctx.margin));
+    else endStub.others.push(inflateRect(rect, isSource ? ctx.margin : ctx.clearance + ctx.margin));
+    gridRects.push(inflateRect(rect, own ? ctx.margin : ctx.clearance + ctx.margin));
+    if (own) softRects.push(inflateRect(rect, ctx.margin + ctx.grid));
   }
-  return { stubRects, gridRects, softRects };
+  return { startStub, endStub, gridRects, softRects };
 }
 
 /** 预计算被障碍阻断的单位网格段；H 段从 (ix,iy) 向右，V 段从 (ix,iy) 向下 */
@@ -356,17 +377,17 @@ function buildStub(
   columnX: number,
   rowY: number,
   grid: number,
-  blocked: (a: Pt, b: Pt) => boolean,
+  blocked: (a: Pt, b: Pt, lead: boolean) => boolean,
 ): Stub | null {
   const points: Pt[] = [anchor];
   const mid: Pt = [columnX, anchor[1]];
   const end: Pt = [columnX, rowY];
   if (Math.abs(anchor[0] - columnX) > EPS) {
-    if (blocked(points[points.length - 1], mid)) return null;
+    if (blocked(points[points.length - 1], mid, true)) return null;
     points.push(mid);
   }
   if (Math.abs(anchor[1] - rowY) > EPS) {
-    if (blocked(points[points.length - 1], end)) return null;
+    if (blocked(points[points.length - 1], end, false)) return null;
     points.push(end);
   }
   let dir: Dir = 0;
@@ -477,30 +498,21 @@ function createHeap(): {
 }
 
 /**
- * 桩线可落的竖直列（格点索引）。k=0 是端口边界所在的原列，随后沿端口法线
- * 向外逐格扩展，至少覆盖 margin 净距带并额外留出并行通道：
- * 同一端口的多条边因此能把接入桩线分到不同列，避免共线重叠，也让桩线本身
- * 尽量走在模块净距带之外。
+ * 桩线可落的竖直列（格点索引）。从端口边界向外至少跨出一格（k>=1），
+ * 再按 margin 净距带继续外推并额外留出并行通道：
+ * - 每个输入/输出端口的引线都先沿端口方向直行至少一格，再允许转弯；
+ * - 同一端口的多条边因此能把接入桩线分到不同列，避免共线重叠，也让桩线本身
+ *   尽量走在模块净距带之外。
+ * 端口锚点 y 不在格点上时，引出拐点允许保留锚点 y（x 仍在格点列上）。
  */
 function stubColumns(ctx: GridContext, baseIx: number, outward: number): number[] {
   const extra = Math.ceil(ctx.margin / ctx.grid) + 4;
   const result: number[] = [];
-  for (let k = 0; k <= extra; k += 1) {
+  for (let k = 1; k <= extra; k += 1) {
     const ix = clampIx(baseIx + outward * k, ctx);
     if (!result.includes(ix)) result.push(ix);
   }
   return result;
-}
-
-/**
- * 外推列会多出一段水平桩线 [columnX, anchor.y]。若锚点 y 不在格点上，该折点
- * 会违背「中间折点全部量化到 grid」的契约，因此这类锚点只允许端口所在的原列。
- */
-function columnUsable(anchor: Pt, columnIx: number, ctx: GridContext): boolean {
-  const columnX = columnIx * ctx.grid;
-  if (Math.abs(anchor[0] - columnX) <= EPS) return true;
-  const rows = anchor[1] / ctx.grid;
-  return Math.abs(rows - Math.round(rows)) <= EPS;
 }
 
 /**
@@ -521,20 +533,27 @@ function searchPath(
   const startIx = clampIx(Math.round(start[0] / grid), ctx);
   const endIx = clampIx(Math.round(end[0] / grid), ctx);
   const endIyApprox = end[1] / grid;
-  // 桩线只被 stubRects 阻挡（own 节点为原始矩形），网格段只被 gridRects 阻挡
-  // （所有节点含 margin 净距带）。二者分开，才能让桩线抵达锚点的同时把连线推离模块。
-  const isBlocked = strict
-    ? (a: Pt, b: Pt): boolean => stubIsBlocked(a, b, obstacles.stubRects)
-    : (): boolean => false;
+  // 桩线：法向引线可穿越锚点自身模块，其余段对锚点模块与所有其它模块保持净距；
+  // 网格段只被 gridRects 阻挡（所有节点含 margin 净距带）。二者分开，才能让桩线
+  // 抵达锚点的同时把连线推离模块。
+  const startBlocked = (a: Pt, b: Pt, lead: boolean): boolean => {
+    if (!strict) return false;
+    if (stubIsBlocked(a, b, obstacles.startStub.others)) return true;
+    return !lead && stubIsBlocked(a, b, obstacles.startStub.own);
+  };
+  const endBlocked = (a: Pt, b: Pt, lead: boolean): boolean => {
+    if (!strict) return false;
+    if (stubIsBlocked(a, b, obstacles.endStub.others)) return true;
+    return !lead && stubIsBlocked(a, b, obstacles.endStub.own);
+  };
   const { blockedH, blockedV } = strict
     ? blockedSegments(ctx, obstacles.gridRects)
     : { blockedH: new Uint8Array(0), blockedV: new Uint8Array(0) };
 
   const startCandidates = new Map<number, { stub: Stub; penalty: number }>();
   for (const columnIx of stubColumns(ctx, startIx, START_OUTWARD)) {
-    if (!columnUsable(start, columnIx, ctx)) continue;
     for (let iy = loY; iy <= hiY; iy += 1) {
-      const stub = buildStub(start, columnIx * grid, iy * grid, grid, isBlocked);
+      const stub = buildStub(start, columnIx * grid, iy * grid, grid, startBlocked);
       if (!stub) continue;
       const index = indexOf(columnIx, iy, ctx);
       if (!startCandidates.has(index)) {
@@ -547,9 +566,8 @@ function searchPath(
   }
   const endCandidates = new Map<number, EndCandidate>();
   for (const columnIx of stubColumns(ctx, endIx, END_OUTWARD)) {
-    if (!columnUsable(end, columnIx, ctx)) continue;
     for (let iy = loY; iy <= hiY; iy += 1) {
-      const stub = buildStub(end, columnIx * grid, iy * grid, grid, isBlocked);
+      const stub = buildStub(end, columnIx * grid, iy * grid, grid, endBlocked);
       if (!stub) continue;
       const index = indexOf(columnIx, iy, ctx);
       if (!endCandidates.has(index)) {
@@ -728,12 +746,65 @@ function registerOccupancy(ctx: GridContext, result: SearchResult, group: number
   }
 }
 
-/** 最终降级路径：锚点 -> 竖直桩线 -> 一条水平通道 -> 竖直桩线 -> 锚点 */
-function degradedPath(start: Pt, end: Pt, grid: number): Array<[number, number]> {
-  const sx = Math.round(start[0] / grid) * grid;
-  const tx = Math.round(end[0] / grid) * grid;
-  const gy = Math.round(start[1] / grid) * grid;
-  return compress([start, [sx, gy], [tx, gy], end]);
+/**
+ * 最终降级路径：锚点 -> 沿端口方向直行一格 -> 模块上方网格通道 -> 反向接入锚点。
+ * 即使主搜索完全失败 (含反向反馈边)，输入/输出引线仍满足「按端口方向至少延伸一格」，
+ * 且不会因共线压缩把引线并入直穿线。
+ */
+function degradedPath(start: Pt, end: Pt, grid: number, margin: number): Array<[number, number]> {
+  // 引出/接入距离至少覆盖端口方向一格，并尽量让出模块 margin 净距带（取整到网格列）
+  const span = Math.max(grid, Math.ceil((margin - 1e-9) / grid) * grid);
+  const sx = start[0] + span;
+  const tx = end[0] - span;
+  // 通道放在锚点行上方，留出 margin 与一个纵向半高缓冲（典型端口位于模块中部），取整到格点
+  const lift = margin + 2 * grid;
+  const lane = Math.floor((Math.min(start[1], end[1]) - lift) / grid) * grid;
+  return compress([
+    start,
+    [sx, start[1]],
+    [sx, lane],
+    [tx, lane],
+    [tx, end[1]],
+    end,
+  ]);
+}
+
+/**
+ * 兜底路径是否仍遵守模块 margin 净距带：仅允许首段（源端口法向引线）穿越源模块、
+ * 末段（目标端口法向引线）穿越目标模块，其余线段不得进入任何节点按 margin 膨胀后的内部。
+ */
+function pathRespectsMargin(
+  points: readonly Pt[],
+  ctx: GridContext,
+  sourceId: string,
+  targetId: string,
+): boolean {
+  if (points.length < 2) return true;
+  const rects = ctx.obstacles.map((rect) => ({ id: rect.id, rect: inflateRect(rect, ctx.margin) }));
+  const lastSegment = points.length - 1;
+  for (let i = 1; i < points.length; i += 1) {
+    const a = points[i - 1];
+    const b = points[i];
+    for (const item of rects) {
+      if (i === 1 && item.id === sourceId) continue;
+      if (i === lastSegment && item.id === targetId) continue;
+      if (segmentIntersectsRect(a, b, item.rect)) return false;
+    }
+  }
+  return true;
+}
+
+/** 端口引线样式：输出先向右、输入从左侧接入，均至少沿端口方向延伸一格 */
+function hasLeadExtensions(points: readonly Pt[], grid: number): boolean {
+  if (points.length < 2) return false;
+  const start = points[0];
+  const afterStart = points[1];
+  if (Math.abs(afterStart[1] - start[1]) > EPS || afterStart[0] - start[0] < grid - EPS) {
+    return false;
+  }
+  const end = points[points.length - 1];
+  const beforeEnd = points[points.length - 2];
+  return Math.abs(beforeEnd[1] - end[1]) <= EPS && end[0] - beforeEnd[0] >= grid - EPS;
 }
 
 function resolveAnchor(node: CanvasNode | undefined, handle: string | undefined, out: boolean): Pt {
@@ -800,15 +871,26 @@ function signalGroups(
   return groups;
 }
 
+export interface RoutingResult {
+  /** 与输入边一一对应的路由结果（边按 id 排序） */
+  edges: RoutedEdge[];
+  /**
+   * 是否所有边都在完整约束下（节点障碍 + 净距带 + 端口至少一格引出 + 已占用通道惩罚）
+   * 找到了严格路径。任一严格搜索失败（落到忽略障碍/降级通道）即为 false。
+   */
+  feasible: boolean;
+}
+
 /**
- * 纯函数：按 edge.id 稳定排序，逐条路由，返回与输入边一一对应的结果。
- * 找不到无冲突路径时按「忽略障碍 -> 简单三段通道」逐级降级，绝不抛错。
+ * 纯函数：按 edge.id 稳定排序，逐条路由。
+ * 找不到无冲突路径时按「忽略障碍 -> 简单通道」逐级降级，绝不抛错；
+ * 同时以 `feasible` 报告是否存在任何降级，供交互层拒绝不可行布局。
  */
-export function routeOrthogonalEdges(
+export function evaluateOrthogonalRouting(
   nodes: readonly CanvasNode[],
   edges: readonly CanvasEdge[],
   options: RoutingOptions = {},
-): RoutedEdge[] {
+): RoutingResult {
   const grid = finiteOrDefault(options.grid, GRID_SIZE, 1);
   const clearance = finiteOrDefault(options.clearance, grid, 0);
   const margin = finiteOrDefault(options.margin, grid, 0);
@@ -817,8 +899,9 @@ export function routeOrthogonalEdges(
   const ctx = makeContext(nodes, edges.length, grid, clearance, margin);
   const ordered = [...edges].sort((a, b) => compareId(a.id, b.id));
   const groups = signalGroups(ordered, byId);
+  let feasible = true;
 
-  return ordered.map((edge) => {
+  const routed = ordered.map((edge) => {
     const group = groups.get(edge.id) ?? 0;
     const source = byId.get(edge.source);
     const target = byId.get(edge.target);
@@ -826,10 +909,46 @@ export function routeOrthogonalEdges(
     const end = resolveAnchor(target, edge.targetHandle, false);
     const obstacles = edgeObstacles(ctx, edge.source, edge.target);
 
-    const found = searchPath(ctx, start, end, obstacles, true, group)
-      ?? searchPath(ctx, start, end, obstacles, false, group);
-    const points = found ? assemble(found, ctx) : degradedPath(start, end, grid);
-    if (found) registerOccupancy(ctx, found, group);
+    const strict = searchPath(ctx, start, end, obstacles, true, group);
+    const found = strict ?? searchPath(ctx, start, end, obstacles, false, group);
+    if (!strict) feasible = false;
+    let points: Array<[number, number]>;
+    let usedFound = false;
+    if (found) {
+      const candidate = assemble(found, ctx);
+      // 严格路径必然满足引线与 margin；忽略障碍的兜底路径若折返覆盖引线或侵入
+      // 任一模块的 margin 净距带，则退回四周留距的降级通道（margin 始终生效）。
+      const styled = hasLeadExtensions(candidate, grid);
+      const marginOk = strict || pathRespectsMargin(candidate, ctx, edge.source, edge.target);
+      if (styled && marginOk) {
+        points = candidate;
+        usedFound = true;
+      } else {
+        points = degradedPath(start, end, grid, margin);
+      }
+    } else {
+      points = degradedPath(start, end, grid, margin);
+    }
+    if (usedFound) registerOccupancy(ctx, found!, group);
     return { id: edge.id, points };
   });
+  return { edges: routed, feasible };
+}
+
+/** 纯函数：按 edge.id 稳定排序，逐条路由，返回与输入边一一对应的结果 */
+export function routeOrthogonalEdges(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  options: RoutingOptions = {},
+): RoutedEdge[] {
+  return evaluateOrthogonalRouting(nodes, edges, options).edges;
+}
+
+/** 当前布局下所有连线能否在完整约束内严格塞下（不降级、不穿模块净距带） */
+export function isRoutingFeasible(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  options: RoutingOptions = {},
+): boolean {
+  return evaluateOrthogonalRouting(nodes, edges, options).feasible;
 }

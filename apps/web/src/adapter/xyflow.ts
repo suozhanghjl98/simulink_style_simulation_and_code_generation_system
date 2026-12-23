@@ -19,6 +19,7 @@ import {
   BackgroundVariant,
   BaseEdge,
   Handle,
+  NodeChangeset,
   NodeResizer,
   Position,
   ReactFlow,
@@ -29,7 +30,6 @@ import {
   type EdgeTypes,
   type FinalConnectionState,
   type Node,
-  type NodeChangeset,
   type NodeProps,
   type NodeTypes,
   type OnConnect,
@@ -49,8 +49,10 @@ import {
   GRID_SIZE,
   gridAlignedRect,
   portAnchors,
+  quantizeToGrid,
 } from './geometry';
 import type { Point } from './geometry';
+import { isRoutingFeasible } from './routing';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
 export interface FlowNodeData extends Record<string, unknown> {
@@ -420,6 +422,63 @@ export interface FlowBridge {
 }
 
 const INVALID_CONNECTION_NOTICE = '只能从输出端口连接到输入端口';
+const MOVE_REJECTED_NOTICE = '线路空间不足，无法调整到该位置';
+
+/** 两节点矩形是否重叠或相距不足一个网格净距（与新增模块落位规则一致） */
+function rectsConflict(
+  a: { x: number; y: number; w?: number; h?: number },
+  b: { x: number; y: number; w?: number; h?: number },
+  grid: number,
+): boolean {
+  const aw = a.w ?? DEFAULT_NODE_WIDTH;
+  const ah = a.h ?? DEFAULT_NODE_HEIGHT;
+  const bw = b.w ?? DEFAULT_NODE_WIDTH;
+  const bh = b.h ?? DEFAULT_NODE_HEIGHT;
+  return !(
+    a.x + aw + grid <= b.x ||
+    a.x >= b.x + bw + grid ||
+    a.y + ah + grid <= b.y ||
+    a.y >= b.y + bh + grid
+  );
+}
+
+/**
+ * 候选拖动是否可接受：
+ * - 被移动模块与其它模块至少保持一个网格净距（不重叠、不贴死）；
+ * - 在候选几何下，全部连线仍能在完整路由约束（节点障碍、净距带、端口至少一格
+ *   引出、通道占用）内找到严格路径，不能落到忽略障碍或降级通道。
+ * 纯函数，不读写画布库状态；位置按网格量化，与真正写入 view 的坐标一致。
+ */
+export function isCanvasMoveFeasible(
+  canvas: CanvasModel,
+  patches: readonly NodeGeometryPatch[],
+  grid: number = GRID_SIZE,
+): boolean {
+  if (patches.length === 0) return true;
+  const byId = new Map<string, NodeGeometryPatch>();
+  for (const patch of patches) byId.set(patch.id, patch);
+  const moved = new Set<string>();
+  const nodes: CanvasNode[] = canvas.nodes.map((node) => {
+    const patch = byId.get(node.id);
+    if (!patch) return node;
+    moved.add(node.id);
+    return {
+      ...node,
+      ...(finite(patch.x) ? { x: quantizeToGrid(patch.x, grid) } : {}),
+      ...(finite(patch.y) ? { y: quantizeToGrid(patch.y, grid) } : {}),
+      ...(finite(patch.w) ? { w: Math.max(grid, quantizeToGrid(patch.w, grid)) } : {}),
+      ...(finite(patch.h) ? { h: Math.max(grid, quantizeToGrid(patch.h, grid)) } : {}),
+    };
+  });
+  for (const node of nodes) {
+    if (!moved.has(node.id)) continue;
+    for (const other of nodes) {
+      if (other.id === node.id) continue;
+      if (rectsConflict(node, other, grid)) return false;
+    }
+  }
+  return isRoutingFeasible(nodes, canvas.edges, { grid });
+}
 
 /**
  * 创建库桥接。非 DOM 容器或缺 ResizeObserver 的环境（如 node 环境单测）
@@ -473,7 +532,41 @@ export function createFlowBridge(
       dragSeq += 1;
       activeDragToken = `resize-${dragSeq}`;
     }
-    for (const event of flowEventsFromNodeChanges(changes, activeDragToken)) onEvent(event);
+    // 模块拖动/缩放：位置与尺寸变化先合并为候选布局做净距 + 严格可路由校验，
+    // 任一候选不满足则整次几何变更拒绝（不写 store、不产生历史）。
+    const patchesById = new Map<string, NodeGeometryPatch>();
+    for (const change of list) {
+      if (change.type === 'position' && change.position != null) {
+        const position = change.position as { x?: unknown; y?: unknown };
+        const patch = patchesById.get(change.id) ?? { id: change.id };
+        if (finite(position.x)) patch.x = position.x;
+        if (finite(position.y)) patch.y = position.y;
+        patchesById.set(change.id, patch);
+      } else if (change.type === 'dimensions' && change.dimensions != null) {
+        const dimensions = change.dimensions as { width?: unknown; height?: unknown };
+        const patch = patchesById.get(change.id) ?? { id: change.id };
+        if (finite(dimensions.width)) patch.w = dimensions.width;
+        if (finite(dimensions.height)) patch.h = dimensions.height;
+        patchesById.set(change.id, patch);
+      }
+    }
+    let emitted: typeof changes | undefined = changes;
+    if (patchesById.size > 0) {
+      const patches = [...patchesById.values()];
+      if (!isCanvasMoveFeasible(latestCanvas, patches)) {
+        notify(MOVE_REJECTED_NOTICE);
+        const remaining = list.filter((change) => {
+          if (change.type === 'position' && change.position != null) return false;
+          if (change.type === 'dimensions' && change.dimensions != null) return false;
+          return true;
+        });
+        emitted =
+          remaining.length > 0 ? new NodeChangeset<FlowNode>(remaining) : undefined;
+      }
+    }
+    if (emitted !== undefined) {
+      for (const event of flowEventsFromNodeChanges(emitted, activeDragToken)) onEvent(event);
+    }
     if (resizeEnded && resizing) {
       resizing = false;
       activeDragToken = undefined;
