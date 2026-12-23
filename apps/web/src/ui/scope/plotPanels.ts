@@ -180,6 +180,46 @@ export function PlotPanelsBoard(props: { services: PlotScopeServices }): ReactEl
   );
 }
 
+/**
+ * 计算点 marker 的 Path2D 构造：只生成实心圆点并单次填充，不带描边与裁剪路径。
+ *
+ * uPlot 默认点样式会在同一个 Path2D 上同时 fill + stroke 并附带裁剪路径，
+ * 新建画布上会触发 Chromium 合成层不刷新：画布位图已有内容，页面却持续显示空白，
+ * 直到出现其它绘制才恢复。因此 marker 单独走仅填充路径。
+ */
+function buildMarkerPaths(
+  self: uPlot,
+  seriesIdx: number,
+  idx0: number,
+  idx1: number,
+): uPlot.Series.Points.Paths {
+  const xData = self.data[0];
+  const yData = self.data[seriesIdx];
+  const xScale = self.series[0].scale ?? 'x';
+  const yScale = self.series[seriesIdx].scale ?? 'y';
+  const size = self.series[seriesIdx].points?.size ?? 4;
+  const radius = Math.max(size / 2, 0.5) * uPlot.pxRatio;
+  const fill = new Path2D();
+  for (let index = idx0; index <= idx1; index += 1) {
+    const xValue = xData[index];
+    const yValue = yData[index];
+    if (
+      xValue == null ||
+      yValue == null ||
+      !Number.isFinite(xValue) ||
+      !Number.isFinite(yValue)
+    ) {
+      continue;
+    }
+    const x = self.valToPos(xValue, xScale, true);
+    const y = self.valToPos(yValue, yScale, true);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    fill.moveTo(x + radius, y);
+    fill.arc(x, y, radius, 0, Math.PI * 2);
+  }
+  return { stroke: null, fill, clip: null, flags: 0 };
+}
+
 function buildUPlotOptions(
   panel: PlotPanel,
   catalog: SignalCatalog,
@@ -215,9 +255,10 @@ function buildUPlotOptions(
         points: {
           show: spec.showMarkers,
           size: spec.markerSize,
-          width: 1,
+          width: 0,
+          paths: buildMarkerPaths,
           stroke: spec.color,
-          fill: panel.background || '#ffffff',
+          fill: spec.color,
         },
       };
     }),
