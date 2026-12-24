@@ -201,6 +201,26 @@ describe('端口锚点：x 为 0/w，y 落在 [0,h]', () => {
       expect(anchor.y).toBeLessThanOrEqual(DEFAULT_NODE_HEIGHT);
     }
   });
+
+  it('奇数个网格高度与薄型节点的端口绝对坐标仍在格点上', () => {
+    const single = [
+      { name: 'in', direction: 'in' as const, type: 'real' as const },
+      { name: 'out', direction: 'out' as const, type: 'real' as const },
+    ];
+    for (const h of [60, 100, 140]) {
+      const anchors = portAnchors(single, DEFAULT_NODE_WIDTH, h);
+      for (const anchor of Object.values(anchors)) {
+        expect(anchor.y % GRID_SIZE).toBe(0);
+        expect(anchor.y).toBeGreaterThanOrEqual(0);
+        expect(anchor.y).toBeLessThanOrEqual(h);
+      }
+    }
+    // 薄型节点 30 高：顶边 y 带非整格偏移（中心格线 - 15），相对 y=15 后绝对坐标落回格点
+    const thin = portAnchors(single, COMPACT_NODE_WIDTH, THIN_NODE_HEIGHT);
+    expect(thin.in.y).toBe(15);
+    expect(thin.in.y % GRID_SIZE).toBe(15);
+    expect((100 - THIN_NODE_HEIGHT / 2 + thin.in.y) % GRID_SIZE).toBe(0);
+  });
 });
 
 describe('受控画布节点：量化几何 + 注册表端口', () => {

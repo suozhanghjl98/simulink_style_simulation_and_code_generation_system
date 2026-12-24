@@ -224,33 +224,53 @@ export function defaultGridLayout(
 const PORT_SPACING = 2 * GRID_SIZE;
 
 /**
- * 同侧端口纵向坐标（相对节点左上角）：位于 [0, h] 内。
- * - 单端口恒取节点垂直中心 h/2（薄型节点 h=1.5 格时该值恰为半格，配合节点中心
- *   落在格线上，端口绝对坐标仍落在格线/格点上）；
+ * 同侧端口纵向坐标（相对节点左上角）：位于 [0, h] 内，且绝对坐标恒落在格点上。
+ * - 单端口取最接近节点垂直中心的格点（高度为奇数个网格时也不会落在两格之间）；
+ * - 薄型节点（h=1.5 格）顶边不在格线上，按 `h/2 mod GRID_SIZE` 的相位补偿，
+ *   单端口相对 y=15，配合节点中心落在格线上，绝对坐标仍为格点；
  * - 多端口优先采用 2 个网格单位间隔（40px）并按整体竖向居中（全部落在网格点上）：
  *   能放下时相邻端口间隔恒为 2*GRID_SIZE；
  * - 节点高度不足以按 2 格摆放时（极端多端口/被压矮），退化为
- *   `floor(h / (n-1))` 的整数倍网格间隔，仍保证端点在格点上且不越界。
+ *   整数倍网格间隔，仍保证端点在格点上且不越界。
  */
+/**
+ * 端口纵向相对偏移落在网格上的相位：
+ * - 普通节点顶边对齐格线（h 为 GRID_SIZE 整数倍），相对偏移取 GRID_SIZE 整数倍；
+ * - 薄型节点高 1.5 格（h 非整数倍），顶边 y = 中心格线 - h/2，故相对偏移需取
+ *   h/2 (mod GRID_SIZE) 才能让绝对坐标落回格点（h=30 时相对偏移为 15）。
+ */
+function portPhase(h: number): number {
+  if (h % GRID_SIZE === 0) return 0;
+  return ((h / 2) % GRID_SIZE + GRID_SIZE) % GRID_SIZE;
+}
+
 function sidePortYs(count: number, h: number): number[] {
   if (count <= 0) return [];
-  if (count === 1) return [h / 2];
-  const maxGridSteps = Math.max(0, Math.floor(h / GRID_SIZE));
+  const phase = portPhase(h);
+  // 可用格点槽位：phase + k*GRID_SIZE，且不超过节点底边
+  const slotCount = Math.max(1, Math.floor((h - phase) / GRID_SIZE) + 1);
+  if (count === 1) {
+    // 取最接近垂直中心的格点，保证高度为奇数个网格时也不落到格点之间
+    const centerSlot = Math.round((h / 2 - phase) / GRID_SIZE);
+    const slot = Math.max(0, Math.min(slotCount - 1, centerSlot));
+    return [phase + slot * GRID_SIZE];
+  }
   const targetUnits = Math.round(PORT_SPACING / GRID_SIZE);
-  const stepUnits = Math.min(targetUnits, Math.floor(maxGridSteps / (count - 1)));
+  const maxSlotStep = Math.floor((slotCount - 1) / (count - 1));
+  const stepUnits = Math.min(targetUnits, maxSlotStep);
   if (stepUnits >= 1) {
     const spanUnits = (count - 1) * stepUnits;
-    const slackUnits = maxGridSteps - spanUnits;
+    const slackUnits = slotCount - 1 - spanUnits;
     const startUnits = Math.max(0, Math.min(slackUnits, Math.round(slackUnits / 2)));
     return Array.from(
       { length: count },
-      (_, index) => (startUnits + index * stepUnits) * GRID_SIZE,
+      (_, index) => phase + (startUnits + index * stepUnits) * GRID_SIZE,
     );
   }
-  // 极端情况下格点槽位少于端口数：按网格索引均匀取样（仍保持格点与边界内）
+  // 极端情况下格点槽位少于端口数：按槽位索引均匀取样（仍保持格点与边界内）
   return Array.from(
     { length: count },
-    (_, index) => Math.round((index * maxGridSteps) / (count - 1)) * GRID_SIZE,
+    (_, index) => phase + Math.round((index * (slotCount - 1)) / (count - 1)) * GRID_SIZE,
   );
 }
 
