@@ -1,0 +1,813 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-auto-adjust",
+  "kind": "template",
+  "name": "优化布线（自动微调）演示",
+  "description": "由示例 demo-auto-adjust.json 导入的模板（点击「自动微调」测试连线弯折消除）",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template",
+    "auto-adjust"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_auto_adjust",
+    "name": "优化布线（自动微调）演示",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "a0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "a1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "a2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "b0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "b1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "b2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "b3",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "c0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "c2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "d0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "d1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "d2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "d3",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "e0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "e1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_0_0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_0_1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_0_2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_0_3",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_1_0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_1_1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_1_2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_1_3",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_2_0",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_2_1",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_2_2",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        },
+        {
+          "id": "f_2_3",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u):\n    return u"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "LA0",
+          "from": {
+            "block": "a0",
+            "port": "y"
+          },
+          "to": {
+            "block": "a1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LA1",
+          "from": {
+            "block": "a1",
+            "port": "y"
+          },
+          "to": {
+            "block": "a2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LB0",
+          "from": {
+            "block": "b0",
+            "port": "y"
+          },
+          "to": {
+            "block": "b1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LB1",
+          "from": {
+            "block": "b1",
+            "port": "y"
+          },
+          "to": {
+            "block": "b2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LB2",
+          "from": {
+            "block": "b2",
+            "port": "y"
+          },
+          "to": {
+            "block": "b3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LC0",
+          "from": {
+            "block": "c0",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LC1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LD0",
+          "from": {
+            "block": "d0",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LD1",
+          "from": {
+            "block": "d0",
+            "port": "y"
+          },
+          "to": {
+            "block": "d2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LD2",
+          "from": {
+            "block": "d0",
+            "port": "y"
+          },
+          "to": {
+            "block": "d3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LE0",
+          "from": {
+            "block": "e0",
+            "port": "y"
+          },
+          "to": {
+            "block": "e1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_0_0",
+          "from": {
+            "block": "f_0_0",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_0_1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_0_1",
+          "from": {
+            "block": "f_0_1",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_0_2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_0_2",
+          "from": {
+            "block": "f_0_2",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_0_3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_1_0",
+          "from": {
+            "block": "f_1_0",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_1_1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_1_1",
+          "from": {
+            "block": "f_1_1",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_1_2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_1_2",
+          "from": {
+            "block": "f_1_2",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_1_3",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_2_0",
+          "from": {
+            "block": "f_2_0",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_2_1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_2_1",
+          "from": {
+            "block": "f_2_1",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_2_2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "LF_2_2",
+          "from": {
+            "block": "f_2_2",
+            "port": "y"
+          },
+          "to": {
+            "block": "f_2_3",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": []
+      },
+      "config": {
+        "solver": "ode45",
+        "stopTime": 1,
+        "dt": 0.01
+      },
+      "outputs": []
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "a0",
+          "x": 40,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "a0"
+        },
+        {
+          "id": "a1",
+          "x": 260,
+          "y": 220,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "a1"
+        },
+        {
+          "id": "a2",
+          "x": 480,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "a2"
+        },
+        {
+          "id": "b0",
+          "x": 40,
+          "y": 400,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "b0"
+        },
+        {
+          "id": "b1",
+          "x": 260,
+          "y": 420,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "b1"
+        },
+        {
+          "id": "b2",
+          "x": 480,
+          "y": 400,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "b2"
+        },
+        {
+          "id": "b3",
+          "x": 700,
+          "y": 420,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "b3"
+        },
+        {
+          "id": "c0",
+          "x": 40,
+          "y": 600,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "c0"
+        },
+        {
+          "id": "c1",
+          "x": 260,
+          "y": 600,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "c1"
+        },
+        {
+          "id": "c2",
+          "x": 480,
+          "y": 600,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "c2"
+        },
+        {
+          "id": "d0",
+          "x": 40,
+          "y": 860,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "d0"
+        },
+        {
+          "id": "d1",
+          "x": 260,
+          "y": 820,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "d1"
+        },
+        {
+          "id": "d2",
+          "x": 480,
+          "y": 900,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "d2"
+        },
+        {
+          "id": "d3",
+          "x": 700,
+          "y": 840,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "d3"
+        },
+        {
+          "id": "e0",
+          "x": 40,
+          "y": 1080,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "e0"
+        },
+        {
+          "id": "e1",
+          "x": 260,
+          "y": 1160,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "e1"
+        },
+        {
+          "id": "f_0_0",
+          "x": 40,
+          "y": 1340,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f00"
+        },
+        {
+          "id": "f_0_1",
+          "x": 300,
+          "y": 1360,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f01"
+        },
+        {
+          "id": "f_0_2",
+          "x": 560,
+          "y": 1340,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f02"
+        },
+        {
+          "id": "f_0_3",
+          "x": 820,
+          "y": 1360,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f03"
+        },
+        {
+          "id": "f_1_0",
+          "x": 40,
+          "y": 1500,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f10"
+        },
+        {
+          "id": "f_1_1",
+          "x": 300,
+          "y": 1520,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f11"
+        },
+        {
+          "id": "f_1_2",
+          "x": 560,
+          "y": 1500,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f12"
+        },
+        {
+          "id": "f_1_3",
+          "x": 820,
+          "y": 1520,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f13"
+        },
+        {
+          "id": "f_2_0",
+          "x": 40,
+          "y": 1660,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f20"
+        },
+        {
+          "id": "f_2_1",
+          "x": 300,
+          "y": 1680,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f21"
+        },
+        {
+          "id": "f_2_2",
+          "x": 560,
+          "y": 1660,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f22"
+        },
+        {
+          "id": "f_2_3",
+          "x": 820,
+          "y": 1680,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "f23"
+        }
+      ],
+      "edges": [
+        {
+          "id": "LA0"
+        },
+        {
+          "id": "LA1"
+        },
+        {
+          "id": "LB0"
+        },
+        {
+          "id": "LB1"
+        },
+        {
+          "id": "LB2"
+        },
+        {
+          "id": "LC0"
+        },
+        {
+          "id": "LC1"
+        },
+        {
+          "id": "LD0"
+        },
+        {
+          "id": "LD1"
+        },
+        {
+          "id": "LD2"
+        },
+        {
+          "id": "LE0"
+        },
+        {
+          "id": "LF_0_0"
+        },
+        {
+          "id": "LF_0_1"
+        },
+        {
+          "id": "LF_0_2"
+        },
+        {
+          "id": "LF_1_0"
+        },
+        {
+          "id": "LF_1_1"
+        },
+        {
+          "id": "LF_1_2"
+        },
+        {
+          "id": "LF_2_0"
+        },
+        {
+          "id": "LF_2_1"
+        },
+        {
+          "id": "LF_2_2"
+        }
+      ],
+      "annotations": [
+        {
+          "id": "title",
+          "text": "优化布线（画布自动微调）演示 — 点击工具条「自动微调」观察连线弯折消除，支持一步撤销",
+          "x": 40,
+          "y": 60
+        },
+        {
+          "id": "a",
+          "text": "A 单链路 20px 高度差：仅移动 a1 归零",
+          "x": 40,
+          "y": 140
+        },
+        {
+          "id": "b",
+          "text": "B 四节点串联 20px 交替偏差：多步对齐",
+          "x": 40,
+          "y": 340
+        },
+        {
+          "id": "c",
+          "text": "C 已对齐区域：连通区域筛除，不发生任何位移",
+          "x": 40,
+          "y": 540
+        },
+        {
+          "id": "d",
+          "text": "D 单源扇出：±40px 偏差（阈值内），分支各自归位",
+          "x": 40,
+          "y": 700
+        },
+        {
+          "id": "e",
+          "text": "E 超出 40px 微调阈值（80px 高度差）：不大幅移动模块，保持不动",
+          "x": 40,
+          "y": 1000
+        },
+        {
+          "id": "f",
+          "text": "F 12 节点网格（3 条独立链路）：验证连通区域筛除与性能",
+          "x": 40,
+          "y": 1260
+        }
+      ]
+    }
+  }
+}

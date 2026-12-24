@@ -57,7 +57,12 @@ import {
   thinNodeRect,
 } from './geometry';
 import type { Point, Rect } from './geometry';
-import { isRoutingFeasible, sameSignalJunctionPoints } from './routing';
+import {
+  evaluateOrthogonalRouting,
+  isRoutingFeasible,
+  sameSignalJunctionPoints,
+  type RoutedEdge,
+} from './routing';
 import { resolveNodeAppearance } from './nodeAppearance';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
@@ -617,19 +622,12 @@ function nodeIsThin(node: CanvasNode): boolean {
   return node.data?.thin === true || isThinCanvasNode(node);
 }
 
-/**
- * 候选拖动是否可接受：
- * - 被移动模块与其它模块至少保持一个网格净距（不重叠、不贴死）；
- * - 在候选几何下，全部连线仍能在完整路由约束（节点障碍、净距带、端口至少一格
- *   引出、通道占用）内找到严格路径，不能落到忽略障碍或降级通道。
- * 纯函数，不读写画布库状态；位置按网格量化，与真正写入 view 的坐标一致。
- */
-export function isCanvasMoveFeasible(
+/** 按与 toFlowNodes / 拖动门禁完全一致的规则应用几何补丁，返回量化后的节点几何 */
+export function applyNodeGeometryPatches(
   canvas: CanvasModel,
   patches: readonly NodeGeometryPatch[],
   grid: number = GRID_SIZE,
-): boolean {
-  if (patches.length === 0) return true;
+): { nodes: CanvasNode[]; moved: Set<string> } {
   const byId = new Map<string, NodeGeometryPatch>();
   for (const patch of patches) byId.set(patch.id, patch);
   const moved = new Set<string>();
@@ -665,6 +663,27 @@ export function isCanvasMoveFeasible(
       h: Math.max(minHeight, nextH),
     };
   });
+  return { nodes, moved };
+}
+
+export interface CanvasMoveEvaluation {
+  feasible: boolean;
+  /** 量化后的节点几何；仅 feasible 为 true 时用于评分 */
+  nodes: CanvasNode[];
+  /** 已求得的路由结果；仅 feasible 为 true 时与输入边一一对应且完整 */
+  routed: readonly RoutedEdge[];
+}
+
+/**
+ * 候选拖动评估：净距 + 全部连线严格可路由，并复用同一次路由结果供评分使用。
+ * 与 `isCanvasMoveFeasible` 完全同口径，避免「校验一遍、评分再算一遍」的重复全量路由。
+ */
+export function evaluateCanvasMove(
+  canvas: CanvasModel,
+  patches: readonly NodeGeometryPatch[],
+  grid: number = GRID_SIZE,
+): CanvasMoveEvaluation {
+  const { nodes, moved } = applyNodeGeometryPatches(canvas, patches, grid);
   for (const node of nodes) {
     if (!moved.has(node.id)) continue;
     const nodeThin = nodeIsThin(node);
@@ -672,10 +691,32 @@ export function isCanvasMoveFeasible(
       if (other.id === node.id) continue;
       // 薄型参与的冲突判定额外间距为 0（仅禁止矩形相交）；普通节点之间仍保留一格净距
       const gap = nodeThin || nodeIsThin(other) ? 0 : grid;
-      if (rectsConflict(node, other, gap)) return false;
+      if (rectsConflict(node, other, gap)) {
+        return { feasible: false, nodes, routed: [] };
+      }
     }
   }
-  return isRoutingFeasible(nodes, canvas.edges, { grid });
+  const routed = evaluateOrthogonalRouting(nodes, canvas.edges, {
+    grid,
+    stopOnInfeasible: true,
+  });
+  return { feasible: routed.feasible, nodes, routed: routed.edges };
+}
+
+/**
+ * 候选拖动是否可接受：
+ * - 被移动模块与其它模块至少保持一个网格净距（不重叠、不贴死）；
+ * - 在候选几何下，全部连线仍能在完整路由约束（节点障碍、净距带、端口至少一格
+ *   引出、通道占用）内找到严格路径，不能落到忽略障碍或降级通道。
+ * 纯函数，不读写画布库状态；位置按网格量化，与真正写入 view 的坐标一致。
+ */
+export function isCanvasMoveFeasible(
+  canvas: CanvasModel,
+  patches: readonly NodeGeometryPatch[],
+  grid: number = GRID_SIZE,
+): boolean {
+  if (patches.length === 0) return true;
+  return evaluateCanvasMove(canvas, patches, grid).feasible;
 }
 
 /**

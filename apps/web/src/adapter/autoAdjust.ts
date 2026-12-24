@@ -7,10 +7,19 @@
  * 口径（保守优先）：
  * - 只调整纵向、按网格量化；单模块相对原位置的累计位移不超过 maxShift（默认 2 格 = 40px）；
  * - 只处理自动路由且端口垂直偏差不超过 maxMismatch（默认 2 格 = 40px）的连线；
- * - 每个候选位置必须通过 `isCanvasMoveFeasible`（模块净距 + 全部连线严格可路由），
+ * - 每个候选位置必须通过 `evaluateCanvasMove`（模块净距 + 全部连线严格可路由），
  *   因此微调后画布的拖动门禁与微调前完全一致，不会把布局锁死；
  * - 评分以「总弯折数」为主，端口偏差为辅，累计位移为代价；仅当评分严格下降时采纳，
- *   保证不会为了对齐而平白移动模块，且结果确定、可一步撤销。
+ *   且结果在一次评估预算内确定、可一步撤销。
+ *
+ * 性能策略：
+ * 1. 连通区域筛除：按 eligible 连线求弱连通分量，筛除已对齐/无 eligible 连线的区域；
+ *    候选只在单个分量内生成，分量之间不组合，避免跨区域噪声候选挤占预算；
+ * 2. 复用可行性校验已算出的全量路由结果评分，避免同一几何路由两遍；
+ * 3. 候选以规范化偏移键去重，并跨轮缓存已评估状态；
+ * 4. 按「受影响边的端口偏差降幅」估计局部收益并排序，仅对高收益候选做全量校验；
+ * 5. 评估次数随画布边数自适应，并设时间上限与零弯折/零偏差早停。
+ *    严格可行性判定始终针对整个画布，不做近似；超时或预算耗尽时返回当前最优方案。
  */
 import type { CanvasEdge, CanvasModel, CanvasNode } from '@ode/contracts';
 import {
@@ -21,8 +30,8 @@ import {
   quantizeToGrid,
   thinNodeRect,
 } from './geometry';
-import { evaluateOrthogonalRouting, resolveAnchor } from './routing';
-import { isCanvasMoveFeasible } from './xyflow';
+import { evaluateOrthogonalRouting, resolveAnchor, type RoutedEdge } from './routing';
+import { evaluateCanvasMove } from './xyflow';
 import type { NodeGeometryPatch } from './events';
 
 export interface AutoAdjustOptions {
@@ -34,8 +43,12 @@ export interface AutoAdjustOptions {
   maxShift?: number;
   /** 迭代轮数上限，默认 6 */
   maxRounds?: number;
-  /** 可行性校验次数上限，默认 240 */
+  /** 可行性校验次数上限（同时受规模自适应上限约束），默认不超过 240 */
   maxEvaluations?: number;
+  /** 单分量单轮最多全量校验的高收益候选数，默认 6；留出预算给后续轮次与其余分量 */
+  topK?: number;
+  /** 时间预算上限（毫秒），默认 600；超时返回当前最优，避免大画布卡顿 */
+  timeBudgetMs?: number;
   /** 含手工折点的连线 ID：不参与对齐候选，也不计入端口偏差评分 */
   manualEdgeIds?: ReadonlySet<string>;
 }
@@ -45,11 +58,20 @@ export interface AutoAdjustResult {
   patches: NodeGeometryPatch[];
   bendsBefore: number;
   bendsAfter: number;
-  /**  eligible 连线的端口垂直偏差合计（px） */
+  /** eligible 连线的端口垂直偏差合计（px） */
   mismatchBefore: number;
   mismatchAfter: number;
   evaluations: number;
+  /** 筛除后实际参与候选生成的连通区域数 */
+  activeComponents: number;
   changed: boolean;
+}
+
+interface Component {
+  key: string;
+  nodeIds: Set<string>;
+  edges: CanvasEdge[];
+  mismatch: number;
 }
 
 const EPS = 1e-9;
@@ -61,6 +83,13 @@ interface Metrics {
   bends: number;
   mismatch: number;
   score: number;
+}
+
+interface Candidate {
+  offsets: Map<string, number>;
+  key: string;
+  gain: number;
+  move: number;
 }
 
 function bendCount(points: readonly (readonly [number, number])[]): number {
@@ -90,62 +119,88 @@ function offsetMapPatches(
   return patches;
 }
 
-/** 与 isCanvasMoveFeasible 同口径的几何应用，供评分使用 */
-function canvasWithOffsets(
-  canvas: CanvasModel,
+/** 与 isCanvasMoveFeasible 同口径的纵向位移后节点 y */
+function shiftedY(node: CanvasNode, dy: number, grid: number): number {
+  if (isThinCanvasNode(node)) {
+    return thinNodeRect(
+      {
+        x: node.x,
+        y: node.y + dy,
+        w: node.w ?? DEFAULT_NODE_WIDTH,
+        h: THIN_NODE_HEIGHT,
+      },
+      grid,
+    ).y;
+  }
+  return quantizeToGrid(node.y + dy, grid);
+}
+
+function shiftedNode(node: CanvasNode, offsets: ReadonlyMap<string, number>, grid: number): CanvasNode {
+  const dy = offsets.get(node.id);
+  if (dy === undefined || Math.abs(dy) <= EPS) return node;
+  return { ...node, y: shiftedY(node, dy, grid) };
+}
+
+function anchorMismatch(
+  edge: CanvasEdge,
+  nodeById: ReadonlyMap<string, CanvasNode>,
   offsets: ReadonlyMap<string, number>,
   grid: number,
-): CanvasModel {
-  const nodes: CanvasNode[] = canvas.nodes.map((node) => {
-    const dy = offsets.get(node.id) ?? 0;
-    if (Math.abs(dy) <= EPS) return node;
-    if (isThinCanvasNode(node)) {
-      return {
-        ...node,
-        ...thinNodeRect(
-          {
-            x: node.x,
-            y: node.y + dy,
-            w: node.w ?? DEFAULT_NODE_WIDTH,
-            h: THIN_NODE_HEIGHT,
-          },
-          grid,
-        ),
-      };
-    }
-    return { ...node, y: quantizeToGrid(node.y + dy, grid) };
-  });
-  return { nodes, edges: canvas.edges };
+): number {
+  const source = nodeById.get(edge.source);
+  const target = nodeById.get(edge.target);
+  if (!source || !target) return 0;
+  const from = resolveAnchor(shiftedNode(source, offsets, grid), edge.sourceHandle, true);
+  const to = resolveAnchor(shiftedNode(target, offsets, grid), edge.targetHandle, false);
+  return Math.abs(to[1] - from[1]);
+}
+
+/** 规范化键：以网格整数为单位、按 id 排序，保证等价偏移组合可被去重与缓存 */
+function offsetKey(offsets: ReadonlyMap<string, number>, grid: number): string {
+  const entries: Array<[string, number]> = [];
+  for (const [id, dy] of offsets) {
+    const steps = Math.round(dy / grid);
+    if (steps !== 0) entries.push([id, steps]);
+  }
+  if (entries.length === 0) return '';
+  entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return entries.map(([id, steps]) => `${id}:${steps}`).join('|');
+}
+
+function moveCost(offsets: ReadonlyMap<string, number>, grid: number): number {
+  let move = 0;
+  for (const dy of offsets.values()) move += Math.abs(dy) / grid;
+  return move;
 }
 
 function evaluateMetrics(
-  canvas: CanvasModel,
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  routed: readonly RoutedEdge[],
   offsets: ReadonlyMap<string, number>,
   countedEdges: ReadonlySet<string>,
   eligibleEdges: ReadonlySet<string>,
   grid: number,
 ): Metrics {
-  const routed = evaluateOrthogonalRouting(canvas.nodes, canvas.edges, { grid });
-  const edgeById = new Map<string, CanvasEdge>(canvas.edges.map((edge) => [edge.id, edge]));
-  const nodeById = new Map<string, CanvasNode>(canvas.nodes.map((node) => [node.id, node]));
+  const nodeById = new Map<string, CanvasNode>(nodes.map((node) => [node.id, node]));
+  const routedById = new Map<string, readonly (readonly [number, number])[]>(
+    routed.map((item) => [item.id, item.points]),
+  );
   let bends = 0;
   let mismatch = 0;
-  for (const item of routed.edges) {
-    if (!countedEdges.has(item.id)) continue;
-    bends += bendCount(item.points);
-    if (!eligibleEdges.has(item.id)) continue;
-    const edge = edgeById.get(item.id);
-    if (!edge) continue;
+  for (const edge of edges) {
+    if (!countedEdges.has(edge.id)) continue;
+    const points = routedById.get(edge.id);
+    if (points) bends += bendCount(points);
+    if (!eligibleEdges.has(edge.id)) continue;
     const from = resolveAnchor(nodeById.get(edge.source), edge.sourceHandle, true);
     const to = resolveAnchor(nodeById.get(edge.target), edge.targetHandle, false);
     mismatch += Math.abs(to[1] - from[1]);
   }
-  let move = 0;
-  for (const dy of offsets.values()) move += Math.abs(dy) / grid;
   return {
     bends,
     mismatch,
-    score: BEND_WEIGHT * bends + MISMATCH_WEIGHT * mismatch + MOVE_WEIGHT * move,
+    score: BEND_WEIGHT * bends + MISMATCH_WEIGHT * mismatch + MOVE_WEIGHT * moveCost(offsets, grid),
   };
 }
 
@@ -167,6 +222,64 @@ function setOffset(
   return same ? undefined : next;
 }
 
+/** 按 eligible 连线求弱连通分量；孤立节点与已对齐分量不产生候选 */
+function buildComponents(
+  canvas: CanvasModel,
+  eligibleEdges: ReadonlySet<string>,
+  nodeById: ReadonlyMap<string, CanvasNode>,
+  offsets: ReadonlyMap<string, number>,
+  grid: number,
+): Component[] {
+  const parent = new Map<string, string>();
+  const find = (id: string): string => {
+    let root = id;
+    while (parent.get(root) !== root) root = parent.get(root)!;
+    let cursor = id;
+    while (parent.get(cursor) !== cursor) {
+      const next = parent.get(cursor)!;
+      parent.set(cursor, root);
+      cursor = next;
+    }
+    return root;
+  };
+  const union = (a: string, b: string): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  for (const edge of canvas.edges) {
+    if (!eligibleEdges.has(edge.id)) continue;
+    if (edge.source === edge.target) continue;
+    if (!parent.has(edge.source)) parent.set(edge.source, edge.source);
+    if (!parent.has(edge.target)) parent.set(edge.target, edge.target);
+    union(edge.source, edge.target);
+  }
+  const byRoot = new Map<string, Component>();
+  for (const edge of canvas.edges) {
+    if (!eligibleEdges.has(edge.id)) continue;
+    const root = find(edge.source);
+    let comp = byRoot.get(root);
+    if (!comp) {
+      comp = { key: root, nodeIds: new Set(), edges: [], mismatch: 0 };
+      byRoot.set(root, comp);
+    }
+    comp.edges.push(edge);
+    comp.nodeIds.add(edge.source);
+    comp.nodeIds.add(edge.target);
+    comp.mismatch += anchorMismatch(edge, nodeById, offsets, grid);
+  }
+  // 筛除已对齐分量（当前端口偏差全为 0）；按「单条边平均偏差」降序、边数升序优先处理，
+  // 让高价值的小分量先获得预算，避免大分量独占评估次数
+  return [...byRoot.values()]
+    .filter((comp) => comp.mismatch > EPS)
+    .sort(
+      (a, b) =>
+        b.mismatch / b.edges.length - a.mismatch / a.edges.length ||
+        a.edges.length - b.edges.length ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    );
+}
+
 /**
  * 规划小幅纵向位移以消除连线小弯折。
  * 返回空 `patches` 表示当前布局已无可行的改善（或本身已不可路由）。
@@ -179,12 +292,17 @@ export function planAutoAdjust(
   const maxMismatch = options.maxMismatch ?? 2 * grid;
   const maxShift = options.maxShift ?? 2 * grid;
   const maxRounds = options.maxRounds ?? 6;
-  const maxEvaluations = options.maxEvaluations ?? 240;
+  const topK = options.topK ?? 6;
+  const timeBudgetMs = options.timeBudgetMs ?? 600;
+  const adaptiveEvaluations = Math.max(32, 16 + 4 * Math.min(canvas.edges.length, 64));
+  const maxEvaluations = Math.min(options.maxEvaluations ?? 240, adaptiveEvaluations);
   const manualEdgeIds = options.manualEdgeIds;
+  const start = performance.now();
 
   const nodeById = new Map<string, CanvasNode>(canvas.nodes.map((node) => [node.id, node]));
   const countedEdges = new Set<string>();
   const eligibleEdges = new Set<string>();
+  const incidentEdgesByNode = new Map<string, CanvasEdge[]>();
   for (const edge of canvas.edges) {
     if (manualEdgeIds?.has(edge.id)) continue;
     if (!nodeById.has(edge.source) || !nodeById.has(edge.target)) continue;
@@ -193,79 +311,150 @@ export function planAutoAdjust(
     const to = resolveAnchor(nodeById.get(edge.target), edge.targetHandle, false);
     if (Math.abs(to[1] - from[1]) <= maxMismatch + EPS) {
       eligibleEdges.add(edge.id);
+      for (const id of [edge.source, edge.target]) {
+        const list = incidentEdgesByNode.get(id);
+        if (list) list.push(edge);
+        else incidentEdgesByNode.set(id, [edge]);
+      }
     }
   }
 
-  const baseline = evaluateMetrics(canvas, new Map(), countedEdges, eligibleEdges, grid);
+  const baselineRouted = evaluateOrthogonalRouting(canvas.nodes, canvas.edges, { grid });
+  const initialComponents = buildComponents(canvas, eligibleEdges, nodeById, new Map(), grid);
+  const baseline = evaluateMetrics(
+    canvas.nodes,
+    canvas.edges,
+    baselineRouted.edges,
+    new Map(),
+    countedEdges,
+    eligibleEdges,
+    grid,
+  );
   let current = new Map<string, number>();
   let currentMetrics = baseline;
   let evaluations = 0;
-  const incidentNodes = new Set<string>();
+  const evaluatedKeys = new Set<string>(['']);
+  const activeComponents = initialComponents.length;
 
-  for (let round = 0; round < maxRounds && evaluations < maxEvaluations; round += 1) {
-    const candidates: Array<Map<string, number>> = [];
-    const add = (next: Map<string, number> | undefined): void => {
-      if (next) candidates.push(next);
-    };
-
-    for (const edge of canvas.edges) {
-      if (!eligibleEdges.has(edge.id)) continue;
-      incidentNodes.add(edge.source);
-      incidentNodes.add(edge.target);
-      if (edge.source === edge.target) continue;
-      const from = resolveAnchor(nodeById.get(edge.source), edge.sourceHandle, true);
-      const to = resolveAnchor(nodeById.get(edge.target), edge.targetHandle, false);
-      const deltaGrid = Math.round((to[1] - from[1]) / grid);
-      if (deltaGrid === 0) continue;
-      const sCur = current.get(edge.source) ?? 0;
-      const tCur = current.get(edge.target) ?? 0;
-      const delta = deltaGrid * grid;
-      // 三种对齐策略：移动源、移动目标、两端各分担一部分
-      const halfA = Math.trunc(deltaGrid / 2);
-      const halfB = deltaGrid - halfA;
-      add(setOffset(current, edge.source, sCur + delta, maxShift));
-      add(setOffset(current, edge.target, tCur - delta, maxShift));
-      if (halfA !== 0 || halfB !== 0) {
-        const sNext = setOffset(current, edge.source, sCur + halfA * grid, maxShift);
-        add(sNext && setOffset(sNext, edge.target, tCur - halfB * grid, maxShift));
-        const sNext2 = setOffset(current, edge.source, sCur + halfB * grid, maxShift);
-        add(sNext2 && setOffset(sNext2, edge.target, tCur - halfA * grid, maxShift));
+  /** 局部收益估计：只重算偏移变化节点关联边的端口垂直偏差降幅 */
+  const localGain = (candidate: ReadonlyMap<string, number>): number => {
+    const affected = new Set<string>();
+    for (const [id, dy] of candidate) {
+      if ((current.get(id) ?? 0) !== dy) affected.add(id);
+    }
+    if (affected.size === 0) return 0;
+    const seenEdges = new Set<string>();
+    let gain = 0;
+    for (const id of affected) {
+      for (const edge of incidentEdgesByNode.get(id) ?? []) {
+        if (seenEdges.has(edge.id)) continue;
+        seenEdges.add(edge.id);
+        gain +=
+          anchorMismatch(edge, nodeById, current, grid) -
+          anchorMismatch(edge, nodeById, candidate, grid);
       }
     }
-    // 单模块 ±1 格探测：为被净距/通道阻挡的对齐提供过渡步
-    for (const id of incidentNodes) {
-      const v = current.get(id) ?? 0;
-      add(setOffset(current, id, v + grid, maxShift));
-      add(setOffset(current, id, v - grid, maxShift));
-    }
+    return gain;
+  };
 
-    let bestOffsets: Map<string, number> | undefined;
-    let bestMetrics = currentMetrics;
-    for (const candidate of candidates) {
-      if (evaluations >= maxEvaluations) break;
-      const patches = offsetMapPatches(canvas, candidate);
-      evaluations += 1;
-      if (!isCanvasMoveFeasible(canvas, patches, grid)) continue;
-      const metrics = evaluateMetrics(
-        canvasWithOffsets(canvas, candidate, grid),
-        candidate,
-        countedEdges,
-        eligibleEdges,
-        grid,
+  for (let round = 0; round < maxRounds && evaluations < maxEvaluations; round += 1) {
+    if (performance.now() - start > timeBudgetMs) break;
+    const components = buildComponents(canvas, eligibleEdges, nodeById, current, grid);
+    if (components.length === 0) break;
+    let improved = false;
+
+    for (const comp of components) {
+      if (evaluations >= maxEvaluations || performance.now() - start > timeBudgetMs) break;
+      const candidates = new Map<string, Candidate>();
+      const add = (next: Map<string, number> | undefined): void => {
+        if (!next) return;
+        const key = offsetKey(next, grid);
+        if (evaluatedKeys.has(key) || candidates.has(key)) return;
+        candidates.set(key, { offsets: next, key, gain: 0, move: moveCost(next, grid) });
+      };
+
+      // 只在本连通分量内生成对齐候选与 ±1 格过渡步
+      for (const edge of comp.edges) {
+        if (edge.source === edge.target) continue;
+        const from = resolveAnchor(shiftedNode(nodeById.get(edge.source)!, current, grid), edge.sourceHandle, true);
+        const to = resolveAnchor(shiftedNode(nodeById.get(edge.target)!, current, grid), edge.targetHandle, false);
+        const deltaGrid = Math.round((to[1] - from[1]) / grid);
+        if (deltaGrid === 0) continue;
+        const sCur = current.get(edge.source) ?? 0;
+        const tCur = current.get(edge.target) ?? 0;
+        const delta = deltaGrid * grid;
+        const halfA = Math.trunc(deltaGrid / 2);
+        const halfB = deltaGrid - halfA;
+        add(setOffset(current, edge.source, sCur + delta, maxShift));
+        add(setOffset(current, edge.target, tCur - delta, maxShift));
+        if (halfA !== 0 || halfB !== 0) {
+          const sNext = setOffset(current, edge.source, sCur + halfA * grid, maxShift);
+          add(sNext && setOffset(sNext, edge.target, tCur - halfB * grid, maxShift));
+          const sNext2 = setOffset(current, edge.source, sCur + halfB * grid, maxShift);
+          add(sNext2 && setOffset(sNext2, edge.target, tCur - halfA * grid, maxShift));
+        }
+      }
+      for (const id of comp.nodeIds) {
+        const v = current.get(id) ?? 0;
+        add(setOffset(current, id, v + grid, maxShift));
+        add(setOffset(current, id, v - grid, maxShift));
+      }
+
+      const ranked = [...candidates.values()];
+      for (const candidate of ranked) candidate.gain = localGain(candidate.offsets);
+      ranked.sort(
+        (a, b) =>
+          b.gain - a.gain ||
+          a.move - b.move ||
+          (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
       );
-      if (metrics.score >= bestMetrics.score - EPS) continue;
-      bestOffsets = candidate;
-      bestMetrics = metrics;
+
+      let bestOffsets: Map<string, number> | undefined;
+      let bestMetrics = currentMetrics;
+      const limit = Math.min(ranked.length, topK);
+      for (let i = 0; i < limit; i += 1) {
+        if (evaluations >= maxEvaluations || performance.now() - start > timeBudgetMs) break;
+        const candidate = ranked[i]!;
+        evaluatedKeys.add(candidate.key);
+        evaluations += 1;
+        const patches = offsetMapPatches(canvas, candidate.offsets);
+        const move = evaluateCanvasMove(canvas, patches, grid);
+        if (!move.feasible) continue;
+        const metrics = evaluateMetrics(
+          move.nodes,
+          canvas.edges,
+          move.routed,
+          candidate.offsets,
+          countedEdges,
+          eligibleEdges,
+          grid,
+        );
+        if (metrics.score >= bestMetrics.score - EPS) continue;
+        bestOffsets = candidate.offsets;
+        bestMetrics = metrics;
+      }
+      if (bestOffsets) {
+        current = bestOffsets;
+        currentMetrics = bestMetrics;
+        improved = true;
+        if (bestMetrics.bends === 0 && bestMetrics.mismatch === 0) break;
+      }
     }
-    if (!bestOffsets) break;
-    current = bestOffsets;
-    currentMetrics = bestMetrics;
+    if (!improved) break;
   }
 
   const patches = offsetMapPatches(canvas, current);
   const finalMetrics = patches.length > 0
     ? currentMetrics
-    : evaluateMetrics(canvas, new Map(), countedEdges, eligibleEdges, grid);
+    : evaluateMetrics(
+        canvas.nodes,
+        canvas.edges,
+        baselineRouted.edges,
+        new Map(),
+        countedEdges,
+        eligibleEdges,
+        grid,
+      );
   return {
     patches,
     bendsBefore: baseline.bends,
@@ -273,6 +462,7 @@ export function planAutoAdjust(
     mismatchBefore: baseline.mismatch,
     mismatchAfter: patches.length > 0 ? finalMetrics.mismatch : baseline.mismatch,
     evaluations,
+    activeComponents,
     changed: patches.length > 0 && finalMetrics.bends < baseline.bends,
   };
 }

@@ -46,6 +46,12 @@ export interface RoutingOptions {
    * 端口桩线不受此约束。设为 0 可关闭净距带。
    */
   margin?: number;
+  /**
+   * 仅用于可行性判定：遇到第一条严格搜索失败的连线即停止，避免继续为其余连线做 A* 搜索。
+   * 开启后返回的 `edges` 可能不完整（长度小于输入边数），不得用于渲染或评分；
+   * `feasible` 语义不变。`evaluateOrthogonalRouting` 默认关闭，保持一一对应契约。
+   */
+  stopOnInfeasible?: boolean;
 }
 
 type Pt = readonly [number, number];
@@ -1291,7 +1297,8 @@ export function evaluateOrthogonalRouting(
   };
   let feasible = true;
 
-  const routed = ordered.map((edge) => {
+  const routed: RoutedEdge[] = [];
+  for (const edge of ordered) {
     const group = groups.get(edge.id) ?? 0;
     const source = byId.get(edge.source);
     const target = byId.get(edge.target);
@@ -1301,8 +1308,11 @@ export function evaluateOrthogonalRouting(
 
     const straight = straightByGroup.get(group);
     const strict = searchPath(ctx, start, end, obstacles, true, group, straight);
+    if (!strict) {
+      feasible = false;
+      if (options.stopOnInfeasible) break;
+    }
     const found = strict ?? searchPath(ctx, start, end, obstacles, false, group, straight);
-    if (!strict) feasible = false;
     let points: Array<[number, number]>;
     let usedFound = false;
     if (found) {
@@ -1323,8 +1333,8 @@ export function evaluateOrthogonalRouting(
     if (usedFound) registerOccupancy(ctx, found!, group);
     // 登记本边所有直穿顶点，供同信号后续分支避免 X 形自我交叉
     recordStraightVertices(groupStraight(group), points, ctx);
-    return { id: edge.id, points };
-  });
+    routed.push({ id: edge.id, points });
+  }
   return { edges: routed, feasible };
 }
 
@@ -1343,5 +1353,5 @@ export function isRoutingFeasible(
   edges: readonly CanvasEdge[],
   options: RoutingOptions = {},
 ): boolean {
-  return evaluateOrthogonalRouting(nodes, edges, options).feasible;
+  return evaluateOrthogonalRouting(nodes, edges, { ...options, stopOnInfeasible: true }).feasible;
 }
