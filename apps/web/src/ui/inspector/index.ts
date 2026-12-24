@@ -93,7 +93,9 @@ export function createInspector(options: InspectorOptions): Inspector {
     portLabelsInput = input;
   }
 
-  // 模块外观颜色设置：只回调外部写入 view，不自行改语义
+  // 模块外观颜色设置：只回调外部写入 view，不自行改语义；
+  // 位于检查器最底部，用 <details> 默认折叠（无 open 属性），避免占用首屏空间
+  let appearanceSection: HTMLDetailsElement | undefined;
   type AppearanceKey = 'background' | 'border' | 'text';
   const appearanceFields: ReadonlyArray<{ key: AppearanceKey; label: string; testId: string }> = [
     { key: 'background', label: '填充色', testId: 'block-appearance-background' },
@@ -125,10 +127,10 @@ export function createInspector(options: InspectorOptions): Inspector {
   };
   if (options.onAppearanceChange) {
     const onAppearanceChange = options.onAppearanceChange;
-    const section = doc.createElement('div');
+    const section = doc.createElement('details');
     section.setAttribute('data-testid', 'block-appearance');
     section.className = 'inspector-appearance';
-    const title = doc.createElement('p');
+    const title = doc.createElement('summary');
     title.className = 'inspector-appearance-title';
     title.textContent = '外观';
     section.appendChild(title);
@@ -173,7 +175,7 @@ export function createInspector(options: InspectorOptions): Inspector {
     section.appendChild(reset);
     resetAppearanceButton = reset;
     syncAppearanceInputs();
-    element.appendChild(section);
+    appearanceSection = section;
   }
 
   const paramPanel = createParamPanel({
@@ -212,6 +214,9 @@ export function createInspector(options: InspectorOptions): Inspector {
     },
   });
   element.appendChild(diagnosticsPanel.element);
+
+  // 外观设置位于检查器最下面（默认折叠）
+  if (appearanceSection) element.appendChild(appearanceSection);
 
   // 上次同步成功的参数快照（用于 bodyEditor 同值 no-op）
   let lastParams: Record<string, unknown> = { ...options.params };

@@ -299,6 +299,10 @@ describe('createInspector / 诊断定位', () => {
     });
     const section = inspector.element.querySelector('[data-testid="block-appearance"]');
     expect(section).not.toBeNull();
+    // 外观区位于检查器最底部，<details> 默认折叠
+    expect(section!.tagName).toBe('DETAILS');
+    expect((section as HTMLDetailsElement).open).toBe(false);
+    expect(inspector.element.lastElementChild).toBe(section);
     const background = section!.querySelector(
       '[data-testid="block-appearance-background"]',
     ) as HTMLInputElement;
