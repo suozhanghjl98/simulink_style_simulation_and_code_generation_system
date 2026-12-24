@@ -13,6 +13,8 @@ import {
   foldEvent,
   isCanvasMoveFeasible,
   isRoutingFeasible,
+  planAutoAdjust,
+  DEFAULT_NODE_HEIGHT,
   GRID_SIZE,
   type EditorAdapterHandle,
 } from './adapter';
@@ -2994,6 +2996,61 @@ describe('建模页检查器宽度上限放开', () => {
       expect(page?.style.gridTemplateColumns).toContain('1200px');
       await drag(1000, -2000);
       expect(page?.style.gridTemplateColumns).toContain('1200px');
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('画布自动微调', () => {
+  it('点击工具条自动微调：小幅对齐端口并消除弯折，语义不变且一步可撤销', async () => {
+    const base = emptyModelDocument();
+    const doc: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'src', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+          { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        ],
+        lines: [{ id: 'L0', from: { block: 'src', port: 'y' }, to: { block: 'dst', port: 'u' } }],
+      },
+      view: {
+        nodes: [
+          { id: 'src', x: 40, y: 200, w: 160, h: 80 },
+          { id: 'dst', x: 260, y: 220, w: 160, h: 80 },
+        ],
+        edges: [{ id: 'L0' }],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      const hashBefore = app.store.getSemanticHash();
+      const canvas = buildCanvasModel(doc.semantic, doc.view, blockRegistry);
+      const plan = planAutoAdjust(canvas);
+      expect(plan.changed).toBe(true);
+
+      await fireClick(q('[data-testid="auto-adjust-button"]'));
+      const after = app.store.getDocument();
+      expect(after.semantic).toEqual(doc.semantic);
+      expect(app.store.getSemanticHash()).toBe(hashBefore);
+      expect(app.store.getHistory().undo.length).toBe(1);
+      const afterCanvas = buildCanvasModel(after.semantic, after.view, blockRegistry);
+      expect(buildCanvasModel(after.semantic, after.view, blockRegistry).edges[0]?.points).toEqual([]);
+      const src = afterCanvas.nodes.find((node) => node.id === 'src')!;
+      const dst = afterCanvas.nodes.find((node) => node.id === 'dst')!;
+      expect(src.y + (src.h ?? DEFAULT_NODE_HEIGHT) / 2)
+        .toBe(dst.y + (dst.h ?? DEFAULT_NODE_HEIGHT) / 2);
+      for (const patch of plan.patches) {
+        expect(Math.abs(patch.y! - canvas.nodes.find((node) => node.id === patch.id)!.y))
+          .toBeLessThanOrEqual(2 * GRID_SIZE);
+      }
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('自动微调完成');
+
+      await fireClick(q('[data-testid="undo-button"]'));
+      const restored = app.store.getDocument();
+      expect(restored.view?.nodes?.find((node) => node.id === 'dst')?.y).toBe(220);
+      expect(restored.view?.nodes?.find((node) => node.id === 'src')?.y).toBe(200);
     } finally {
       await dispose();
     }

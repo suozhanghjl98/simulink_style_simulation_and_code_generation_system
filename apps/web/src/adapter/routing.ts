@@ -1065,7 +1065,11 @@ function hasLeadExtensions(points: readonly Pt[], grid: number): boolean {
   return Math.abs(beforeEnd[1] - end[1]) <= EPS && end[0] - beforeEnd[0] >= grid - EPS;
 }
 
-function resolveAnchor(node: CanvasNode | undefined, handle: string | undefined, out: boolean): Pt {
+export function resolveAnchor(
+  node: CanvasNode | undefined,
+  handle: string | undefined,
+  out: boolean,
+): Pt {
   const w = node?.w ?? DEFAULT_NODE_WIDTH;
   const h = node?.h ?? DEFAULT_NODE_HEIGHT;
   const ports = node?.ports ?? [];
