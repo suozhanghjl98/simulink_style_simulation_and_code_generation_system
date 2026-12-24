@@ -4,6 +4,10 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Command, ModelDocument } from '@ode/contracts';
+import { INPORT_OUTPUT_PORT, OUTPORT_INPUT_PORT } from '../../../../packages/blockspecs/src/blockPorts';
+import { blockRegistry } from '../../../../packages/blockspecs/src/index';
+import { selectCanvasModel } from '../adapter/selector';
+import { isRoutingFeasible } from '../adapter/routing';
 import { createAppStore } from './appStore';
 import { createSelectionStore } from './ephemeralStore';
 
@@ -212,6 +216,95 @@ describe('pack-subsystem：打包为子模块', () => {
     expect(() =>
       store.dispatch({ kind: 'pack-subsystem', target: 'semantic', payload: { ids: ['z1'] } }),
     ).toThrow(/both/);
+  });
+
+  it('未选中任何模块时在空白位置创建空白子模块（定义/视图均为空，一步撤销/重做）', () => {
+    const store = createAppStore(baseDoc());
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'pack-subsystem',
+      target: 'both',
+      payload: { ids: [], definitionId: 'dBlank', instanceId: 'subBlank' },
+    });
+    const doc = store.getDocument();
+    expect(doc.semantic.subsystems?.dBlank).toEqual({ blocks: [], lines: [] });
+    expect(doc.view?.subsystems?.dBlank).toEqual({ nodes: [], edges: [], annotations: [] });
+    expect(doc.semantic.blocks.find((b) => b.id === 'subBlank')).toMatchObject({
+      type: 'Subsystem',
+      params: { definition: 'dBlank' },
+    });
+    const node = doc.view?.nodes?.find((n) => n.id === 'subBlank');
+    expect(node?.x).toBeGreaterThanOrEqual(0);
+    expect(node?.y).toBeGreaterThanOrEqual(0);
+    expect(node?.x % 20).toBe(0);
+    expect(node?.y % 20).toBe(0);
+    // 与已有节点保持至少一格净距
+    for (const other of before.view?.nodes ?? []) {
+      const overlap = !(
+        node!.x + node!.w + 20 <= other.x ||
+        node!.x >= other.x + (other.w ?? 160) + 20 ||
+        node!.y + node!.h + 20 <= other.y ||
+        node!.y >= other.y + (other.h ?? 80) + 20
+      );
+      expect(overlap).toBe(false);
+    }
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getDocument()).toEqual(doc);
+  });
+
+  it('内部模块保持打包前的绝对位置，输入/输出线在另一端的锚点与原本完全一致', () => {
+    const before = baseDoc();
+    const beforeCanvas = selectCanvasModel(before.semantic, before.view, blockRegistry);
+    const anchorAbs = (
+      canvas: ReturnType<typeof selectCanvasModel>,
+      blockId: string,
+      port: string,
+    ): [number, number] => {
+      const node = canvas.nodes.find((n) => n.id === blockId)!;
+      const anchors = node.data.anchors as Record<string, { x: number; y: number }>;
+      const rel = anchors[port];
+      return [node.x + rel.x, node.y + rel.y];
+    };
+    const origZ1In = anchorAbs(beforeCanvas, 'z1', 'u');
+    const origZ1Out = anchorAbs(beforeCanvas, 'z1', 'y');
+    const origSrcOut = anchorAbs(beforeCanvas, 'src', 'y');
+    const origDstIn = anchorAbs(beforeCanvas, 'dst', 'u');
+
+    const store = createAppStore(before);
+    pack(store, ['z1']);
+    const doc = store.getDocument();
+    const def = doc.semantic.subsystems!.d1;
+    const defView = doc.view!.subsystems!.d1;
+    const defCanvas = selectCanvasModel(def, defView, blockRegistry);
+    const rootCanvas = selectCanvasModel(doc.semantic, doc.view, blockRegistry);
+
+    // 内部块在定义视图中的坐标与打包前画板坐标完全一致
+    const z1Before = before.view.nodes!.find((n) => n.id === 'z1')!;
+    const z1Node = defView.nodes!.find((n) => n.id === 'z1');
+    expect(z1Node).toMatchObject({ x: z1Before.x, y: z1Before.y, w: 160, h: 80 });
+
+    const inLabel = def.blocks.find((b) => b.type === 'Inport')!;
+    const outLabel = def.blocks.find((b) => b.type === 'Outport')!;
+    const inAnchor = anchorAbs(defCanvas, inLabel.id, INPORT_OUTPUT_PORT);
+    const outAnchor = anchorAbs(defCanvas, outLabel.id, OUTPORT_INPUT_PORT);
+    // 输入线在内部目标一侧的端点、输出线在内部源一侧的端点均为原绝对坐标
+    expect(anchorAbs(defCanvas, 'z1', 'u')).toEqual(origZ1In);
+    expect(anchorAbs(defCanvas, 'z1', 'y')).toEqual(origZ1Out);
+    // 标签锚点与原跨界端点同高，且留出 2 格水平通道保证严格可路由
+    expect(inAnchor[1]).toBe(origZ1In[1]);
+    expect(inAnchor[0]).toBe(origZ1In[0] - 40);
+    expect(outAnchor[1]).toBe(origZ1Out[1]);
+    expect(outAnchor[0]).toBe(origZ1Out[0] + 40);
+
+    // 父级输入/输出线的另一端（子模块端口）恰好落在原本的内部端点位置
+    expect(anchorAbs(rootCanvas, 'sub1', 'in1')).toEqual(origZ1In);
+    expect(anchorAbs(rootCanvas, 'sub1', 'out1')).toEqual(origZ1Out);
+    expect(anchorAbs(rootCanvas, 'src', 'y')).toEqual(origSrcOut);
+    expect(anchorAbs(rootCanvas, 'dst', 'u')).toEqual(origDstIn);
+    expect(isRoutingFeasible(defCanvas.nodes, defCanvas.edges)).toBe(true);
+    expect(isRoutingFeasible(rootCanvas.nodes, rootCanvas.edges)).toBe(true);
   });
 });
 

@@ -762,17 +762,9 @@ export function createAppServices(
     const document = store.getDocument();
     const projection = currentProjection(document);
     const selectedIds = selectionStore.getState().selectedIds;
-    if (selectedIds.length === 0) {
-      showNotice('请先选择要打包的模块');
-      return false;
-    }
     const selected = selectedIds
       .map((id) => projection.blocks.find((block) => block.id === id))
       .filter((block): block is SemanticBlock => block !== undefined);
-    if (selected.length === 0) {
-      showNotice('请先选择要打包的模块');
-      return false;
-    }
     if (selected.some((block) => block.type === 'Inport' || block.type === 'Outport')) {
       showNotice('输入/输出标签不能打包为子模块');
       return false;
@@ -2383,7 +2375,8 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
   const selectedHasLabel = selectedBlocks.some(
     (block) => block.type === 'Inport' || block.type === 'Outport',
   );
-  const canPack = selection.selectedIds.length > 0 && selectedBlocks.length > 0 && !selectedHasLabel;
+  // 未选中任何模块时也可点击，在空白位置创建空白子模块；选中接口标签时禁用
+  const canPack = !selectedHasLabel && (selection.selectedIds.length === 0 || selectedBlocks.length > 0);
   const singleBlock = selection.selectedIds.length === 1 ? selectedBlocks[0] : undefined;
   const canEnter = singleBlock?.type === 'Subsystem';
   const canUnpack = canEnter;
@@ -2460,10 +2453,12 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         type: 'button',
         'data-testid': 'pack-subsystem-button',
         disabled: !canPack,
-        title: selectedHasLabel ? '输入/输出标签不能打包为子模块' : '将选中的模块与内部连线打包为子模块',
+        title: selectedHasLabel
+          ? '输入/输出标签不能打包为子模块'
+          : '将选中的模块与内部连线打包为子模块；未选中时在空白位置创建空白子模块',
         onClick: () => services.packSelection(),
       },
-      '打包为子模块',
+      '创建子模块',
     ),
     createElement(
       'button',

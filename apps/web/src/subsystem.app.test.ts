@@ -130,7 +130,9 @@ describe('子模块作用域地址栏（面包屑）', () => {
       expect(crumb0?.classList.contains('is-current')).toBe(true);
       expect(q('[data-testid="scope-crumb-1"]')).toBeNull();
       expect(q('[data-testid="subsystem-interface-palette"]')).toBeNull();
-      expect((q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
+      const createButton = q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement;
+      expect(createButton.textContent).toBe('创建子模块');
+      expect(createButton.disabled).toBe(false);
       expect((q('[data-testid="enter-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
       expect((q('[data-testid="unpack-subsystem-button"]') as HTMLButtonElement).disabled).toBe(true);
       // 根作用域块库含注册表全部普通块（不含子模块接口标签）
@@ -198,6 +200,71 @@ describe('打包为子模块与工具条入口', () => {
       expect(app.adapter.getCanvas().nodes.map((n) => n.id).sort()).toEqual(['dst', 'src', 'z1']);
       await fireClick(q('[data-testid="undo-button"]'));
       expect(app.store.getDocument()).toEqual(packed);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('未选中任何内容点击「创建子模块」：在空白位置创建空白子模块并可撤销', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      const button = q('[data-testid="pack-subsystem-button"]') as HTMLButtonElement;
+      expect(button.textContent).toBe('创建子模块');
+      expect(button.disabled).toBe(false);
+      await fireClick(button);
+      const doc = app.store.getDocument();
+      expect(doc.semantic.subsystems?.['sub-1']).toEqual({ blocks: [], lines: [] });
+      expect(doc.view?.subsystems?.['sub-1']?.nodes).toEqual([]);
+      expect(doc.semantic.blocks.find((b) => b.id === 'Subsystem-1')).toMatchObject({
+        type: 'Subsystem',
+        params: { definition: 'sub-1' },
+      });
+      const node = app.adapter.getCanvas().nodes.find((n) => n.id === 'Subsystem-1');
+      expect(node).toBeDefined();
+      expect(node!.x).toBeGreaterThanOrEqual(0);
+      expect(node!.y).toBeGreaterThanOrEqual(0);
+      expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-1']);
+      expect(q('[data-testid="enter-subsystem-button"]')!.hasAttribute('disabled')).toBe(false);
+      await fireClick(q('[data-testid="undo-button"]'));
+      expect(app.store.getDocument().semantic.subsystems).toBeUndefined();
+      expect(app.store.getDocument().semantic.blocks.map((b) => b.id).sort()).toEqual([
+        'dst',
+        'src',
+        'z1',
+      ]);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('打包后内部块保持画板绝对坐标，跨界连线另一侧端点位置不变', async () => {
+    const { app, dispose } = await mountApp();
+    const before = structuredClone(app.store.getDocument());
+    const anchorAbs = (blockId: string, port: string): [number, number] => {
+      const node = app.adapter.getCanvas().nodes.find((n) => n.id === blockId);
+      const anchors = node!.data!.anchors as Record<string, { x: number; y: number }>;
+      return [node!.x + anchors[port].x, node!.y + anchors[port].y];
+    };
+    const origZ1In = anchorAbs('z1', 'u');
+    const origZ1Out = anchorAbs('z1', 'y');
+    try {
+      await select(app, ['z1']);
+      await act(async () => {
+        expect(app.packSelection()).toBe(true);
+      });
+      const doc = app.store.getDocument();
+      expect(doc.view?.subsystems?.['sub-1']?.nodes?.find((n) => n.id === 'z1')).toMatchObject({
+        x: before.view!.nodes!.find((n) => n.id === 'z1')!.x,
+        y: before.view!.nodes!.find((n) => n.id === 'z1')!.y,
+      });
+      expect(anchorAbs('Subsystem-1', 'in1')).toEqual(origZ1In);
+      expect(anchorAbs('Subsystem-1', 'out1')).toEqual(origZ1Out);
+
+      await act(async () => {
+        expect(app.enterSubsystem('Subsystem-1')).toBe(true);
+      });
+      expect(anchorAbs('z1', 'u')).toEqual(origZ1In);
+      expect(anchorAbs('z1', 'y')).toEqual(origZ1Out);
     } finally {
       await dispose();
     }

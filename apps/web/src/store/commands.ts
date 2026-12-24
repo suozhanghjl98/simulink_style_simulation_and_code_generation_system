@@ -29,9 +29,17 @@ import {
   OUTPORT_INPUT_PORT,
   isStructuralBlockType,
   portLabelName,
+  resolveBlockPorts,
 } from '../../../../packages/blockspecs/src/blockPorts';
 import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
-import { defaultNodeSize } from '../adapter/geometry';
+import { blockRegistry } from '../../../../packages/blockspecs/src/index';
+import {
+  defaultNodeSize,
+  isThinBlockType,
+  minNodeHeightForPorts,
+  normalizedRect,
+  portAnchors,
+} from '../adapter/geometry';
 import { sanitizeNodeAppearance } from '../adapter/nodeAppearance';
 import { findMatchingFroms } from './gotoFrom';
 
@@ -362,10 +370,16 @@ function nearestFreeSlot(
   w: number,
   h: number,
   occupied: readonly SlotRect[],
+  bounds?: { minX?: number; minY?: number },
 ): { x: number; y: number } {
   const startX = quantize(desired.x);
   const startY = quantize(desired.y);
-  if (slotFree(startX, startY, w, h, occupied)) return { x: startX, y: startY };
+  const inBounds = (x: number, y: number): boolean =>
+    (bounds?.minX === undefined || x >= bounds.minX) &&
+    (bounds?.minY === undefined || y >= bounds.minY);
+  if (inBounds(startX, startY) && slotFree(startX, startY, w, h, occupied)) {
+    return { x: startX, y: startY };
+  }
   for (let ring = 1; ring <= 64; ring += 1) {
     const candidates: Array<{ x: number; y: number; dx: number; dy: number }> = [];
     for (let dy = -ring; dy <= ring; dy += 1) {
@@ -385,7 +399,7 @@ function nearestFreeSlot(
       return a.dy - b.dy;
     });
     for (const candidate of candidates) {
-      if (slotFree(candidate.x, candidate.y, w, h, occupied)) {
+      if (inBounds(candidate.x, candidate.y) && slotFree(candidate.x, candidate.y, w, h, occupied)) {
         return { x: candidate.x, y: candidate.y };
       }
     }
@@ -1518,7 +1532,6 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         );
         const idSet = new Set(requestedIds);
         const selected = scope.blocks.filter((block) => idSet.has(block.id));
-        if (selected.length === 0) break;
         // 选中了当前作用域的接口标签：禁止打包（保持原状，不产生任何 patch）
         if (
           selected.some((block) => block.type === 'Inport' || block.type === 'Outport')
@@ -1527,8 +1540,10 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         const selectedIds = new Set(selected.map((block) => block.id));
         const viewRef = scope.view();
+        const scopeSemantic = draft.semantic as unknown as Semantic;
 
-        // 计算选中块在父级中的几何（缺视图节点时按顺序网格占位）
+        // 计算选中块在父级中的几何（缺视图节点时按顺序网格占位）；
+        // 与 selector 同口径（网格对齐 + 薄型相位 + 端口最小高度），供精确端口锚点计算
         interface Rect { x: number; y: number; w: number; h: number }
         const rects = new Map<string, Rect>();
         let minX = Number.POSITIVE_INFINITY;
@@ -1539,12 +1554,20 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const node = (viewRef.nodes ?? []).find((item) => item.id === block.id);
           const fallbackX = quantize(index * (NODE_W + GRID));
           const defaultSize = defaultSizeOf(block as unknown as { type?: unknown; params?: unknown });
-          const rect: Rect = {
+          const raw: Rect = {
             x: quantize(node ? toIntOr(node.x, fallbackX) : fallbackX),
             y: quantize(node ? toIntOr(node.y, 0) : 0),
             w: Math.max(GRID, quantize(node ? toIntOr(node.w, defaultSize.w) : defaultSize.w)),
             h: Math.max(GRID, quantize(node ? toIntOr(node.h, defaultSize.h) : defaultSize.h)),
           };
+          const thin = isThinBlockType(String(block.type));
+          const normalized = normalizedRect(raw, raw, GRID, thin);
+          const ports = resolveBlockPorts(block, scopeSemantic, blockRegistry);
+          const requiredH = thin ? normalized.h : minNodeHeightForPorts(ports, defaultSize.h);
+          const rect: Rect =
+            normalized.h < requiredH
+              ? { ...normalized, y: normalized.y - (requiredH - normalized.h), h: requiredH }
+              : normalized;
           rects.set(block.id, rect);
           minX = Math.min(minX, rect.x);
           minY = Math.min(minY, rect.y);
@@ -1552,6 +1575,21 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           maxBottom = Math.max(maxBottom, rect.y + rect.h);
         });
         void maxBottom;
+
+        /** 原画板中某块端口的绝对锚点（与 adapter/routing.resolveAnchor 同口径） */
+        const anchorOf = (
+          blockId: string,
+          port: string,
+          isOut: boolean,
+        ): { x: number; y: number } => {
+          const rect = rects.get(blockId);
+          const block = scope.blocks.find((item) => item.id === blockId);
+          if (!rect || !block) return { x: minX, y: minY };
+          const ports = resolveBlockPorts(block, scopeSemantic, blockRegistry);
+          const anchors = portAnchors(ports, rect.w, rect.h);
+          const relative = anchors[port] ?? { x: isOut ? rect.w : 0, y: rect.h / 2 };
+          return { x: rect.x + relative.x, y: rect.y + relative.y };
+        };
 
         // 跨界连线分组：入界按外部源端点归并；出界按内部源端点归并
         interface IncomingGroup { source: { block: string; port: string }; targets: Array<{ block: string; port: string }> }
@@ -1622,7 +1660,32 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         const parentNewLines: Line[] = [];
         const inLabelNodes: ViewNode[] = [];
         const outLabelNodes: ViewNode[] = [];
-        let innerMaxRight = maxRight - minX + 120;
+        // 接口标签为薄型节点：宽 120、高 30，纵向中心落在格线上（输出/输入锚点 y = node.y + 15）
+        const LABEL_W = 120;
+        const LABEL_H = 30;
+        const LABEL_CENTER = LABEL_H / 2;
+        const LABEL_GAP = 2 * GRID;
+        // 输入标签统一置于选区左侧、输出标签置于选区右侧，与内部块端口保留 2 格通道，
+        // 使新连线在内部块一侧的端点保持打包前的绝对坐标，且严格路由可用
+        const inColumnX = quantize(minX - LABEL_GAP - LABEL_W);
+        const outColumnX = quantize(maxRight + LABEL_GAP);
+        const usedInYs: number[] = [];
+        const usedOutYs: number[] = [];
+        const nextLabelAnchorY = (desired: number, used: number[]): number => {
+          const base = quantize(desired);
+          for (let step = 0; step <= 80; step += 1) {
+            const candidates = step === 0 ? [base] : [base + step * GRID, base - step * GRID];
+            for (const candidate of candidates) {
+              if (used.every((y) => Math.abs(y - candidate) >= 2 * GRID)) {
+                used.push(candidate);
+                return candidate;
+              }
+            }
+          }
+          const fallback = base + (used.length + 1) * 2 * GRID;
+          used.push(fallback);
+          return fallback;
+        };
 
         incomingOrder.forEach((key, index) => {
           const group = incoming.get(key)!;
@@ -1633,8 +1696,18 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             type: 'Inport',
             params: { name, dtype: 'defaultFloat' },
           });
-          // 薄型接口标签：高 30，纵向中心与旧布局一致（60 + index*120 格线）→ y = 45 + index*120
-          inLabelNodes.push({ id: labelId, x: 0, y: 45 + index * 120, w: 120, h: 30 });
+          // 对齐原跨界连线在内部目标端口一侧的绝对纵坐标
+          const targetAnchors = group.targets
+            .map((target) => anchorOf(target.block, target.port, false))
+            .sort((a, b) => a.x - b.x || a.y - b.y);
+          const anchorY = nextLabelAnchorY(targetAnchors[0]?.y ?? minY + NODE_H / 2, usedInYs);
+          inLabelNodes.push({
+            id: labelId,
+            x: inColumnX,
+            y: anchorY - LABEL_CENTER,
+            w: LABEL_W,
+            h: LABEL_H,
+          });
           for (const target of group.targets) {
             defLines.push({
               id: uniqueLineId(defLineIds, 'line'),
@@ -1658,12 +1731,15 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             type: 'Outport',
             params: { name },
           });
+          // 对齐原跨界连线在内部源端口一侧的绝对纵坐标
+          const sourceAnchor = anchorOf(group.source.block, group.source.port, true);
+          const anchorY = nextLabelAnchorY(sourceAnchor.y, usedOutYs);
           outLabelNodes.push({
             id: labelId,
-            x: innerMaxRight + 80,
-            y: 45 + index * 120,
-            w: 120,
-            h: 30,
+            x: outColumnX,
+            y: anchorY - LABEL_CENTER,
+            w: LABEL_W,
+            h: LABEL_H,
           });
           defLines.push({
             id: uniqueLineId(defLineIds, 'line'),
@@ -1678,17 +1754,16 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             });
           }
         });
-        void innerMaxRight;
 
-        // 定义视图：内部块几何平移到 (80,40) 起点并保持网格对齐
+        // 定义视图：内部块保持打包前在画板中的绝对位置不变
         const innerNodes: ViewNode[] = [];
         for (const block of selected) {
           const rect = rects.get(block.id)!;
           const oldNode = (viewRef.nodes ?? []).find((item) => item.id === block.id);
           const innerNode: ViewNode = {
             id: block.id,
-            x: quantize(rect.x - minX + 80),
-            y: quantize(rect.y - minY + 40),
+            x: rect.x,
+            y: rect.y,
             w: rect.w,
             h: rect.h,
             ...(oldNode?.label !== undefined ? { label: oldNode.label } : {}),
@@ -1730,10 +1805,34 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           if (index >= 0) viewRef.nodes!.splice(index, 1);
         }
         removeEdgeIds(viewRef, removedLineIds);
+        let instanceX = quantize(minX);
+        let instanceY = quantize(minY);
+        if (selected.length === 0) {
+          // 未选中任何模块：在当前作用域的空白位置放置空白子模块实例
+          const occupied: SlotRect[] = (viewRef.nodes ?? []).map((node) => {
+            const block = scope.blocks.find((item) => item.id === node.id);
+            const fallback = defaultSizeOf(block as unknown as { type?: unknown; params?: unknown });
+            return {
+              x: quantize(toIntOr(node.x, 0)),
+              y: quantize(toIntOr(node.y, 0)),
+              w: Math.max(GRID, quantize(toIntOr(node.w, fallback.w))),
+              h: Math.max(GRID, quantize(toIntOr(node.h, fallback.h))),
+            };
+          });
+          const slot = nearestFreeSlot(
+            { x: 2 * GRID, y: 2 * GRID },
+            NODE_W,
+            NODE_H,
+            occupied,
+            { minX: 0, minY: 0 },
+          );
+          instanceX = slot.x;
+          instanceY = slot.y;
+        }
         viewRef.nodes!.push({
           id: instanceId,
-          x: quantize(minX),
-          y: quantize(minY),
+          x: instanceX,
+          y: instanceY,
           w: NODE_W,
           h: NODE_H,
         });
