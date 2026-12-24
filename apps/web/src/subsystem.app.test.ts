@@ -376,6 +376,47 @@ describe('双击进入与诊断回映源作用域', () => {
     }
   });
 
+  it('建模子页往返保持画布作用域，且双击进入子模块事件在切页后仍有效', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await act(async () => {
+        app.route.set('local-params');
+      });
+      expect(q('[data-testid="page-local-params"]')).not.toBeNull();
+      await act(async () => {
+        app.route.set('model');
+      });
+      // 画布重新挂载后不得回退到根作用域，面包屑与适配器作用域保持一致
+      expect(app.getScopeStack()).toHaveLength(0);
+      expect(app.adapter.getScope?.()).toBeUndefined();
+      expect(q('[data-testid="scope-crumb-0"]')?.getAttribute('aria-current')).toBe('location');
+
+      // 切页返回后，双击折出的 enter-subsystem 仍能订阅并生效
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'enter-subsystem', id: 'Subsystem-1' });
+      });
+      expect(app.getScopeStack()).toMatchObject([
+        { definitionId: 'sub-1', instanceId: 'Subsystem-1' },
+      ]);
+      expect(app.adapter.getScope?.()).toBe('sub-1');
+      expect(q('[data-testid="scope-crumb-1"]')?.getAttribute('aria-current')).toBe('location');
+
+      // 在子模块作用域内再次往返局部参数页，作用域保持不变
+      await act(async () => {
+        app.route.set('local-params');
+      });
+      await act(async () => {
+        app.route.set('model');
+      });
+      expect(app.adapter.getScope?.()).toBe('sub-1');
+      expect(app.getScopeStack()).toHaveLength(1);
+      expect(app.adapter.getCanvas().nodes.some((n) => n.id === 'z1')).toBe(true);
+    } finally {
+      await dispose();
+    }
+  });
+
   it('点击诊断自动切换面包屑到对应子模块并聚焦/选中内部块；根块诊断留在根', async () => {
     const { app, q, qAll, dispose } = await mountApp();
     try {
@@ -606,6 +647,40 @@ describe('模块设置精简（检查器）', () => {
       await select(app, [outLabel.id]);
       expect(q('#root_dtype')).toBeNull();
       expect(q('[data-testid="port-label-input"]')).not.toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('无可用参数时隐藏检查器参数框（Compute / 输出标签 / 无外部参数的子模块）', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await select(app, ['src']);
+      expect(q('[data-testid="param-panel"]')?.hidden).toBe(true);
+      expect(q('[data-testid="body-editor"]')).not.toBeNull();
+
+      await packZeta(app);
+      await select(app, ['Subsystem-1']);
+      expect(q('[data-testid="param-panel"]')?.hidden).toBe(true);
+      expect(q('[data-testid="subsystem-definition"]')?.textContent).toContain('sub-1');
+
+      await act(async () => {
+        expect(app.enterSubsystem('Subsystem-1')).toBe(true);
+      });
+      const outLabel = app.store.getDocument().semantic.subsystems!['sub-1'].blocks.find(
+        (b) => b.type === 'Outport',
+      )!;
+      await select(app, [outLabel.id]);
+      expect(q('[data-testid="param-panel"]')?.hidden).toBe(true);
+      expect(q('[data-testid="port-label-input"]')).not.toBeNull();
+
+      // 有可见参数时仍正常显示参数框
+      const inLabel = app.store.getDocument().semantic.subsystems!['sub-1'].blocks.find(
+        (b) => b.type === 'Inport',
+      )!;
+      await select(app, [inLabel.id]);
+      expect(q('[data-testid="param-panel"]')?.hidden).toBe(false);
+      expect(q('#root_dtype')).not.toBeNull();
     } finally {
       await dispose();
     }

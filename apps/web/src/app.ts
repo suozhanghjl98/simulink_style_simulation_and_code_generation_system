@@ -171,8 +171,10 @@ export interface AppServices {
   undo(): void;
   redo(): void;
   clearNotice(): void;
-  /** 重新绑定适配器提示通道（适配器 destroy 会清空订阅集合，重新 mount 后调用） */
-  resubscribeAdapterNotice(): void;
+  /** 画布重新挂载后将适配器作用域同步到当前导航栈 */
+  syncAdapterScope(): void;
+  /** 重新绑定适配器订阅（适配器 destroy 会清空订阅集合，重新 mount 后调用） */
+  resubscribeAdapter(): void;
   /** 当前工程文件名（保存与另存为默认名） */
   getProjectFilename(): string;
   /** 按当前工程文件名下载为格式化 JSON 文件 */
@@ -891,23 +893,23 @@ export function createAppServices(
       applyScopeChange();
     }),
   );
-  // 双击子模块实例折成的 enter-subsystem 命令：仅临时 UI 状态，不写文档
-  off.push(
-    adapter.subscribe((cmd) => {
+  // 适配器 destroy 会清空订阅集合；画布每次挂载（含切页返回）都需重新绑定命令与提示通道
+  let adapterCommandSubscription: (() => void) | undefined;
+  let noticeSubscription: (() => void) | undefined;
+  const resubscribeAdapter = (): void => {
+    adapterCommandSubscription?.();
+    adapterCommandSubscription = adapter.subscribe((cmd) => {
       if (cmd.kind !== 'enter-subsystem') return;
       const payload = (cmd.payload ?? {}) as Record<string, unknown>;
       const id = typeof payload.id === 'string' ? payload.id : '';
       if (id) enterSubsystem(id);
-    }),
-  );
-  let noticeSubscription: (() => void) | undefined;
-  const resubscribeAdapterNotice = (): void => {
+    });
     noticeSubscription?.();
     noticeSubscription = adapter.subscribeNotice((message) => {
       showNotice(message);
     });
   };
-  resubscribeAdapterNotice();
+  resubscribeAdapter();
   scope.configure(store.getDocument().semantic);
   plotWorkspace.syncCatalog(scope.getCatalog());
 
@@ -1287,7 +1289,10 @@ export function createAppServices(
       modelUi.setState({ activeDiagnostic: undefined, notice: undefined });
     },
     clearNotice,
-    resubscribeAdapterNotice,
+    syncAdapterScope() {
+      adapter.setScope?.(currentScopeId());
+    },
+    resubscribeAdapter,
     getProjectFilename: () => currentProjectFilename,
     saveProject,
     saveProjectAs,
@@ -1296,6 +1301,8 @@ export function createAppServices(
     route,
     dispose() {
       clearNoticeTimer();
+      adapterCommandSubscription?.();
+      adapterCommandSubscription = undefined;
       noticeSubscription?.();
       noticeSubscription = undefined;
       holder.reactRoot?.unmount();
@@ -1420,7 +1427,8 @@ function CanvasHost(props: { services: AppServices }): ReactElement {
     const host = services.holder.canvasHost;
     if (!host) return;
     services.adapter.mount(host, services.store, services.registry);
-    services.resubscribeAdapterNotice();
+    services.syncAdapterScope();
+    services.resubscribeAdapter();
     services.adapter.render(services.store.getDocument());
     services.applyPendingDiagnosticFocus();
     return () => services.adapter.destroy();

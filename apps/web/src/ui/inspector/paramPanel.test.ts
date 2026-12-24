@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** T20 参数面板：Schema 驱动、uiSchema 仅外观、调参产生纯语义 Command */
 import { act } from 'react';
-import type { Command } from '@ode/contracts';
+import type { BlockSpec, Command } from '@ode/contracts';
 import {
   COMPUTE_SPEC,
   INTEGRATOR_SPEC,
@@ -341,6 +341,27 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
       payload: { blockId: 'b1', params: { name: 'x_latched' } },
     });
     dispose();
+  });
+
+  it('无可见参数字段时隐藏参数框，但保留隐藏字段供诊断高亮定位', () => {
+    const compute = setup(COMPUTE_SPEC, { body: 'def f(u):\n    return u' });
+    expect(compute.panel.element.hidden).toBe(true);
+    expect(compute.panel.element.querySelector('form')).not.toBeNull();
+    expect(compute.panel.highlightField('/semantic/blocks/0/params/body')).toBe('body');
+    compute.dispose();
+
+    const emptySpec: BlockSpec = {
+      ...INTEGRATOR_SPEC,
+      params: {
+        ...INTEGRATOR_SPEC.params,
+        title: '子模块参数',
+        properties: {},
+        required: [],
+      },
+    };
+    const empty = setup(emptySpec, {});
+    expect(empty.panel.element.hidden).toBe(true);
+    empty.dispose();
   });
 
   it('JSON Pointer 定位到表单字段并高亮', () => {

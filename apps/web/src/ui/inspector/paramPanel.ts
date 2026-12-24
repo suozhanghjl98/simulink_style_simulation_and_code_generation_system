@@ -84,6 +84,18 @@ function cloneParams(params: Record<string, unknown>): Record<string, unknown> {
   return { ...params };
 }
 
+/** uiSchema 是否把字段完全隐藏（如 Compute 的 body 交给专用函数体编辑器） */
+function hiddenByUiSchema(ui: UiSchema | undefined): boolean {
+  if (!ui || typeof ui !== 'object') return false;
+  return ui['ui:widget'] === 'hidden' || ui['ui:field'] === 'hidden';
+}
+
+/** Schema 中是否存在至少一个可见的参数字段 */
+function hasVisibleFields(schema: RJSFSchema, uiSchema: UiSchema): boolean {
+  const properties = schema.properties ?? {};
+  return Object.keys(properties).some((name) => !hiddenByUiSchema(uiSchema[name]));
+}
+
 export function createParamPanel(options: ParamPanelOptions): ParamPanel {
   const doc = options.document ?? globalThis.document;
   if (!doc) throw new Error('createParamPanel requires a DOM document');
@@ -96,6 +108,9 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
   const element = doc.createElement('div');
   element.setAttribute('data-testid', 'param-panel');
   element.setAttribute('data-block-id', options.blockId);
+  // 无可见参数字段时整体隐藏（如 Compute 的 body 在专用编辑器、无外部局部参数的 Subsystem），
+  // 避免检查器出现只有「xxx 参数」标题的空参数框；DOM 仍保留供诊断字段高亮定位
+  element.hidden = !hasVisibleFields(schema, uiSchema);
   const root: Root = createRoot(element);
   /** 最后一次被接受（合法）并同步到表单/外部的参数值 */
   let current: Record<string, unknown> = cloneParams(options.params);
