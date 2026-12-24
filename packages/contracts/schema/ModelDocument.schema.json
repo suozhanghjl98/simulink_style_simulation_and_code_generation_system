@@ -320,11 +320,12 @@
     },
     "LocalParameterDecl": {
       "type": "object",
-      "description": "子模块局部参数声明：类型由定义内部固定，可带缺省值；实例只能给定数值",
+      "description": "子模块局部参数声明：类型由定义内部固定，可带缺省值；勾选 external 后才允许实例给定数值",
       "required": ["type"],
       "properties": {
         "type": { "$ref": "#/definitions/DtypeChoice" },
-        "default": { "type": "number" }
+        "default": { "type": "number" },
+        "external": { "type": "boolean", "description": "是否允许在子模块实例（外部）设置数值；缺省 false 表示仅定义内局部可见" }
       },
       "additionalProperties": false
     },
@@ -609,7 +610,7 @@
         },
         "parameters": {
           "type": "object",
-          "description": "局部参数声明表：name → { type, default? }；作用域限于该定义内部",
+          "description": "局部参数声明表：name → { type, default?, external? }；作用域限于该定义内部，仅 external=true 可在实例设置",
           "additionalProperties": {
             "$ref": "#/definitions/LocalParameterDecl"
           }

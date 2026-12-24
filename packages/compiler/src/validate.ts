@@ -816,6 +816,7 @@ function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undef
           parameters[paramKey] = {
             type: String(entry.type) as import('@ode/contracts').LocalParameterDecl['type'],
             ...(typeof entry.default === 'number' ? { default: entry.default } : {}),
+            ...(entry.external === true ? { external: true } : {}),
           };
         }
       }

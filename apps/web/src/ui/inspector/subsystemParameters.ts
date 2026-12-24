@@ -2,10 +2,11 @@
  * 子模块检查器的局部参数表单辅助（纯函数）。
  *
  * 局部参数的类型由子模块定义内部固定（SubsystemDef.parameters），
- * 实例检查器只按声明类型生成输入控件并编辑块参数 params.parameterValues：
+ * 所有参数在定义内部可见，但仅勾选 external（外部设置）的参数暴露到实例检查器，
+ * 按声明类型生成输入控件并编辑块参数 params.parameterValues：
  *  - 数值/整型按类型给出整数约束与取值范围提示；
  *  - bool 以 0/1 数值选择呈现（与语义层数值存储一致）；
- *  - 定义提供 default 时预填缺省值；无缺省值的参数必填。
+ *  - 定义提供 default 时预填缺省值；勾选外部设置且无缺省值的参数必填。
  */
 import type {
   DtypeChoice,
@@ -45,7 +46,7 @@ function typeLabel(choice: DtypeChoice): string {
   return DTYPE_CHOICE_LABELS[choice] ?? String(choice);
 }
 
-/** 定义局部参数表 → params.parameterValues 的 JSON Schema；无声明时返回 undefined */
+/** 定义局部参数表 → 仅 external=true 的参数生成 params.parameterValues 表单 Schema */
 export function subsystemParameterValuesSchema(
   declarations: Record<string, LocalParameterDecl> | undefined,
   config: SemanticConfig | undefined,
@@ -57,7 +58,7 @@ export function subsystemParameterValuesSchema(
   const required: string[] = [];
   for (const name of names) {
     const decl = declarations[name];
-    if (!decl || typeof decl !== 'object') continue;
+    if (!decl || typeof decl !== 'object' || decl.external !== true) continue;
     const declaredType = decl.type as DtypeChoice;
     const resolved = resolveLocalType(declaredType, config) ?? 'float64';
     const hasDefault = typeof decl.default === 'number' && Number.isFinite(decl.default);
@@ -101,8 +102,8 @@ export function subsystemParameterValuesSchema(
 }
 
 /**
- * 块参数 → 检查器表单初值：补入定义缺省值（未显式给定的参数才补），
- * 仅保留 parameterValues 字段以匹配局部参数表单 Schema。
+ * 块参数 → 检查器表单初值：仅保留勾选外部设置的参数，补入定义缺省值
+ * （未显式给定的参数才补），以匹配局部参数表单 Schema。
  */
 export function subsystemInspectorParams(
   blockParams: Record<string, unknown>,
@@ -112,15 +113,13 @@ export function subsystemInspectorParams(
   const names = Object.keys(declarations);
   if (names.length === 0) return {};
   const raw = isRecord(blockParams.parameterValues) ? blockParams.parameterValues : {};
-  const parameterValues: Record<string, unknown> = { ...raw };
+  const parameterValues: Record<string, unknown> = {};
   for (const name of names) {
     const decl = declarations[name];
-    if (!decl) continue;
-    if (
-      parameterValues[name] === undefined &&
-      typeof decl.default === 'number' &&
-      Number.isFinite(decl.default)
-    ) {
+    if (!decl || decl.external !== true) continue;
+    if (raw[name] !== undefined) {
+      parameterValues[name] = raw[name];
+    } else if (typeof decl.default === 'number' && Number.isFinite(decl.default)) {
       parameterValues[name] = decl.default;
     }
   }
@@ -134,6 +133,6 @@ export function subsystemParametersSignature(
   if (!declarations) return '';
   return Object.keys(declarations)
     .sort()
-    .map((name) => `${name}:${String(declarations[name]?.type)}:${String(declarations[name]?.default ?? '')}`)
+    .map((name) => `${name}:${String(declarations[name]?.type)}:${String(declarations[name]?.default ?? '')}:${declarations[name]?.external === true ? '1' : '0'}`)
     .join('|');
 }

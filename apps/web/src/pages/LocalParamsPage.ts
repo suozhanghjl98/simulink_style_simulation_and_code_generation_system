@@ -30,16 +30,22 @@ function definitionIdsOf(document: ModelDocument): string[] {
 function parameterStats(
   document: ModelDocument,
   definitionId: string,
-): { total: number; withDefault: number; required: number } {
+): { total: number; withDefault: number; external: number; required: number } {
   const table = document.semantic.subsystems?.[definitionId]?.parameters ?? {};
   const names = Object.keys(table);
   let withDefault = 0;
+  let external = 0;
+  let required = 0;
   for (const name of names) {
-    if (typeof table[name]?.default === 'number' && Number.isFinite(table[name]?.default)) {
-      withDefault += 1;
+    const decl = table[name];
+    const hasDefault = typeof decl?.default === 'number' && Number.isFinite(decl.default);
+    if (hasDefault) withDefault += 1;
+    if (decl?.external === true) {
+      external += 1;
+      if (!hasDefault) required += 1;
     }
   }
-  return { total: names.length, withDefault, required: names.length - withDefault };
+  return { total: names.length, withDefault, external, required };
 }
 
 export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
@@ -73,8 +79,9 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
     ['子模块定义数', `${String(definitionIds.length)} 个`],
     ['当前定义', activeDefinitionId || '(无)'],
     ['局部参数总数', `${String(stats.total)} 项`],
+    ['外部可设', `${String(stats.external)} 项`],
     ['有缺省值', `${String(stats.withDefault)} 项`],
-    ['实例必填', `${String(stats.required)} 项`],
+    ['外部必填', `${String(stats.required)} 项`],
     ['语义状态', needsCompile ? '待编译' : '已编译'],
   ];
 
@@ -94,13 +101,13 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
           createElement(
             'p',
             { className: 'local-params-desc' },
-            '局部参数由子模块定义声明；实例在建模画布选中 Subsystem 块时于检查器中给定数值。',
+            '局部参数由子模块定义声明且仅在定义内可见；勾选「外部设置」后，才可在实例检查器中给定数值。',
           ),
         ),
         createElement(
           'span',
           { className: 'local-params-count', 'data-testid': 'local-params-count' },
-          `共 ${String(stats.total)} 项 · 必填 ${String(stats.required)} 项`,
+          `共 ${String(stats.total)} 项 · 外部可设 ${String(stats.external)} 项`,
         ),
       ),
       definitionIds.length === 0
@@ -170,8 +177,9 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
           'ul',
           { className: 'help-list' },
           createElement('li', null, '参数名为标识符：字母或下划线开头，仅含字母、数字、下划线；同一定义内不可重名。'),
-          createElement('li', null, '类型在定义内部固定声明，实例不可改类型；缺省略值时实例必须给定数值。'),
-          createElement('li', null, '缺省值留空表示无缺省值；填写时须为有限数值。'),
+          createElement('li', null, '全部局部参数在定义内部可见，可遮蔽同名全局参数；类型在定义内部固定声明，实例不可改类型。'),
+          createElement('li', null, '勾选「外部设置」后参数才出现在 Subsystem 实例检查器中；未勾选者仅在定义内取缺省值，不可在实例赋值。'),
+          createElement('li', null, '勾选外部设置且缺省值留空时实例必须给定数值；未勾选外部设置时须填写缺省值（须为有限数值）。'),
           createElement('li', null, '新增、修改、删除均作为原子命令写入语义文档，可撤销与重做；类型范围与引用合法性由编译器诊断。'),
         ),
       ),

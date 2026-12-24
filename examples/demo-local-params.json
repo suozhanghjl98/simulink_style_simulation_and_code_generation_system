@@ -156,10 +156,12 @@
         "parameters": {
           "gain": {
             "type": "float64",
-            "default": 0.8
+            "default": 0.8,
+            "external": true
           },
           "steps": {
-            "type": "int32"
+            "type": "int32",
+            "external": true
           },
           "x0": {
             "type": "float64",

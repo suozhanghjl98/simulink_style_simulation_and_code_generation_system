@@ -108,17 +108,22 @@ export interface Semantic {
 export interface LocalParameterDecl {
   /** 局部参数类型：由子模块定义内部固定声明（支持与全局参数相同的 DtypeChoice） */
   type: DtypeChoice;
-  /** 缺省值（可选）；实例未给定时使用；无缺省值则实例必须给定 */
+  /** 缺省值（可选）；实例未给定时使用；勾选外部设置而无缺省值时实例必须给定 */
   default?: number;
+  /**
+   * 是否允许在子模块实例（外部）设置数值；缺省/未勾选表示仅定义内部可见。
+   * 勾选后由 Subsystem 块的 params.parameterValues 给定数值；不勾选则只能取定义内缺省值。
+   */
+  external?: boolean;
 }
 
 export interface SubsystemDef {
   /** 显示名称（可选；缺省回退实例 ID） */
   name?: string;
   /**
-   * 局部参数声明表：name → { type, default? }。
-   * 仅在所属子模块定义内部可见（可遮蔽同名全局参数）；类型由定义固定，
-   * 实例只能通过 Subsystem 块的 params.parameterValues 给定数值。
+   * 局部参数声明表：name → { type, default?, external? }。
+   * 全部参数仅在所属子模块定义内部可见（可遮蔽同名全局参数）；类型由定义固定，
+   * 仅 external=true 的参数暴露到 Subsystem 实例检查器，由 params.parameterValues 给定数值。
    */
   parameters?: Record<string, LocalParameterDecl>;
   blocks: SemanticBlock[];

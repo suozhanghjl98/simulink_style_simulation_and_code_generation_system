@@ -25,7 +25,7 @@ function makeDoc(): ModelDocument {
       config: { solver: { type: 'fixed-step-euler', h: 0.1 } },
       subsystems: {
         d1: {
-          parameters: { gain: { type: 'float32', default: 2 } },
+          parameters: { gain: { type: 'float32', default: 2, external: true } },
           blocks: [
             { id: 'i1', type: 'Inport', params: { name: 'in1' } },
             { id: 'o1', type: 'Outport', params: { name: 'out1' } },
@@ -98,10 +98,10 @@ describe('子模块局部参数：store 命令与工程文件', () => {
       kind: 'set-subsystem-parameters',
       target: 'semantic',
       scope: 'd1',
-      payload: { parameters: { gain: { type: 'float64' }, offset: { type: 'int32', default: 1 } } },
+      payload: { parameters: { gain: { type: 'float64', external: true }, offset: { type: 'int32', default: 1 } } },
     });
     expect(store.getDocument().semantic.subsystems?.d1.parameters).toEqual({
-      gain: { type: 'float64' },
+      gain: { type: 'float64', external: true },
       offset: { type: 'int32', default: 1 },
     });
     store.dispatch({
@@ -116,7 +116,7 @@ describe('子模块局部参数：store 命令与工程文件', () => {
     expect(store.getDocument().semantic.blocks[0]!.params.parameterValues).toBeUndefined();
     store.undo();
     expect(store.getDocument().semantic.subsystems?.d1.parameters).toEqual({
-      gain: { type: 'float32', default: 2 },
+      gain: { type: 'float32', default: 2, external: true },
     });
     store.redo();
     expect(store.getDocument().semantic.subsystems?.d1.parameters?.offset).toEqual({ type: 'int32', default: 1 });
@@ -128,7 +128,7 @@ describe('子模块局部参数：store 命令与工程文件', () => {
     const parsed = parseProject(serializeProject(doc));
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
-      expect(parsed.document.semantic.subsystems?.d1.parameters).toEqual({ gain: { type: 'float32', default: 2 } });
+      expect(parsed.document.semantic.subsystems?.d1.parameters).toEqual({ gain: { type: 'float32', default: 2, external: true } });
       expect(parsed.document.semantic.blocks[0]!.params.parameterValues).toEqual({ gain: 4 });
     }
   });
@@ -170,8 +170,27 @@ describe('子模块局部参数：UI 接线', () => {
       const defaultInput = row!.querySelector<HTMLInputElement>('[data-testid="subsystem-param-default"]');
       await fireInput(defaultInput, '7');
       expect(app.store.getSemantic().subsystems!.d1.parameters?.param1).toEqual({ type: 'int32', default: 7 });
-      // 非法缺省值不派发新命令并提示
+      // 新增参数默认未勾选外部设置，仅定义内局部可见
+      expect(app.store.getSemantic().subsystems!.d1.parameters?.param1).toEqual({ type: 'int32', default: 7 });
+      expect(row!.querySelector<HTMLInputElement>('[data-testid="subsystem-param-external"]')?.checked).toBe(false);
+      // 勾选外部设置后写入 external: true
+      await fireClick(row!.querySelector('[data-testid="subsystem-param-external"]'));
+      expect(app.store.getSemantic().subsystems!.d1.parameters?.param1).toEqual({
+        type: 'int32', default: 7, external: true,
+      });
+      // 取消勾选已有参数后 external 字段移除，仍保留缺省值
+      const gainExternal = q('[data-testid="subsystem-param-row"][data-param-name="gain"] [data-testid="subsystem-param-external"]');
+      expect(gainExternal?.getAttribute('type')).toBe('checkbox');
+      await fireClick(gainExternal);
+      expect(app.store.getSemantic().subsystems!.d1.parameters?.gain).toEqual({ type: 'float32', default: 2 });
+      // 未勾选外部设置时清空缺省值会被拦截并提示
+      const gainDefault = q('[data-testid="subsystem-param-row"][data-param-name="gain"] [data-testid="subsystem-param-default"]');
       const before = app.store.getHistory().undo.length;
+      await fireInput(gainDefault, '');
+      expect(app.store.getHistory().undo.length).toBe(before);
+      expect(q('[data-testid="subsystem-param-row"][data-param-name="gain"] [role="alert"]')?.textContent)
+        .toContain('未勾选外部设置时须填写缺省值');
+      // 非法缺省值不派发新命令并提示
       await fireInput(row!.querySelector('[data-testid="subsystem-param-default"]'), 'bad');
       expect(app.store.getHistory().undo.length).toBe(before);
       expect(row!.querySelector('[data-testid="subsystem-param-type"]')?.tagName).toBe('SELECT');
@@ -209,7 +228,7 @@ describe('子模块局部参数：UI 接线', () => {
       expect(qAll('[data-testid="subsystem-param-row"]').map((r) => r.getAttribute('data-param-name'))).toEqual(['bias']);
       await fireClick(q('[data-testid="subsystem-param-add"]'));
       expect(Object.keys(app.store.getSemantic().subsystems!.d2.parameters ?? {})).toEqual(['bias', 'param1']);
-      expect(app.store.getSemantic().subsystems!.d1.parameters).toEqual({ gain: { type: 'float32', default: 2 } });
+      expect(app.store.getSemantic().subsystems!.d1.parameters).toEqual({ gain: { type: 'float32', default: 2, external: true } });
       // 切回画布并进入 d2 实例，再回到局部参数页时按作用域栈顶自动聚焦 d2
       await act(async () => {
         app.route.set('model');
@@ -244,10 +263,19 @@ describe('子模块局部参数：UI 接线', () => {
           kind: 'set-subsystem-parameters',
           target: 'semantic',
           scope: 'd1',
-          payload: { parameters: { gain: { type: 'float32', default: 2 }, offset: { type: 'int32' } } },
+          payload: {
+            parameters: {
+              gain: { type: 'float32', default: 2, external: true },
+              offset: { type: 'int32', external: true },
+              localOnly: { type: 'float64', default: 0.5 },
+            },
+          },
         });
       });
+      expect(q('[data-testid="inspector-panel"] #root_parameterValues_gain')).not.toBeNull();
       expect(q('[data-testid="inspector-panel"] #root_parameterValues_offset')).not.toBeNull();
+      // 未勾选外部设置的局部参数不出现在实例检查器中
+      expect(q('[data-testid="inspector-panel"] #root_parameterValues_localOnly')).toBeNull();
     } finally {
       await mounted.dispose();
     }
@@ -255,18 +283,25 @@ describe('子模块局部参数：UI 接线', () => {
 });
 
 describe('局部参数检查器 Schema 辅助', () => {
-  it('按声明类型生成控件约束并补缺省值', () => {
+  it('只为勾选外部设置的声明生成控件约束并补缺省值', () => {
     const schema = subsystemParameterValuesSchema(
-      { cnt: { type: 'int32' }, gain: { type: 'float32', default: 1.5 }, flag: { type: 'bool' } },
+      {
+        cnt: { type: 'int32', external: true },
+        gain: { type: 'float32', default: 1.5, external: true },
+        flag: { type: 'bool', external: true },
+        localOnly: { type: 'float64', default: 0.5 },
+      },
       undefined,
     );
     expect(schema?.properties?.cnt?.type).toBe('integer');
     expect(schema?.properties?.cnt?.minimum).toBe(-2147483648);
     expect(schema?.properties?.gain?.default).toBe(1.5);
+    expect(schema?.properties?.localOnly).toBeUndefined();
     expect(schema?.required).toEqual(['cnt', 'flag']);
-    expect(subsystemInspectorParams({ parameterValues: { cnt: 3 } }, {
-      cnt: { type: 'int32' },
-      gain: { type: 'float32', default: 1.5 },
+    expect(subsystemInspectorParams({ parameterValues: { cnt: 3, localOnly: 9 } }, {
+      cnt: { type: 'int32', external: true },
+      gain: { type: 'float32', default: 1.5, external: true },
+      localOnly: { type: 'float64', default: 0.5 },
     })).toEqual({ parameterValues: { cnt: 3, gain: 1.5 } });
   });
 });

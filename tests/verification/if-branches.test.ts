@@ -197,7 +197,7 @@ describe('if 分支：子模块局部参数作为静态条件', () => {
   }
 
   it('局部 bool 参数 0/1 分别走 else/then 分支', () => {
-    const parameters = { flag: { type: 'bool' as const } };
+    const parameters = { flag: { type: 'bool' as const, external: true } };
     expect(runY(localParamSemantic(parameters, { flag: 0 }, FLAG_BODY))).toEqual([1]);
     expect(runY(localParamSemantic(parameters, { flag: 1 }, FLAG_BODY))).toEqual([-1]);
   });
@@ -212,7 +212,7 @@ describe('if 分支：子模块局部参数作为静态条件', () => {
       '        y = add(u, 10)',
       '    return y',
     ].join('\n');
-    const parameters = { mode: { type: 'int32' as const } };
+    const parameters = { mode: { type: 'int32' as const, external: true } };
     expect(runY(localParamSemantic(parameters, { mode: 2 }, body))).toEqual([-1]);
     expect(runY(localParamSemantic(parameters, { mode: 1 }, body))).toEqual([11]);
   });

@@ -2,6 +2,7 @@
  * 子模块局部参数：定义内固定类型、实例 inspection 给定数值、
  * 展开后按实例内联（全局参数仍进参数结构体），并覆盖诊断与组件代码生成。
  */
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ModelDocument, Semantic } from '@ode/contracts';
 import { validateModelDocument, semanticHash } from '../../packages/contracts/src/index';
@@ -26,7 +27,7 @@ function feedbackSemantic(values?: Record<string, number>, localParamDef = true)
     subsystems: {
       fb: {
         ...(localParamDef
-          ? { parameters: { gain: { type: 'float64' as const, default: 1 }, offset: { type: 'int32' as const } } }
+          ? { parameters: { gain: { type: 'float64' as const, default: 1, external: true }, offset: { type: 'int32' as const, external: true } } }
           : {}),
         blocks: [
           { id: 'i1', type: 'Inport', params: { name: 'in1' } },
@@ -75,6 +76,19 @@ describe('子模块局部参数：Schema 与哈希', () => {
     const changedType = structuredClone(doc);
     changedType.semantic.subsystems!.fb.parameters!.gain.type = 'float32';
     expect(semanticHash(changedType.semantic)).not.toBe(base);
+    const changedExternal = structuredClone(doc);
+    changedExternal.semantic.subsystems!.fb.parameters!.gain.external = false;
+    expect(semanticHash(changedExternal.semantic)).not.toBe(base);
+  });
+
+  it('示例模型 demo-local-params.json 通过 Schema 与编译，未勾选的 x0 仍取定义缺省值', () => {
+    const doc = JSON.parse(
+      readFileSync(new URL('../../examples/demo-local-params.json', import.meta.url), 'utf8'),
+    ) as ModelDocument;
+    expect(validateModelDocument(doc).valid).toBe(true);
+    const r = compile(doc.semantic, { cache: false });
+    expect(r.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    expect(r.ok).toBe(true);
   });
 });
 
@@ -96,7 +110,7 @@ describe('子模块局部参数：编译与仿真', () => {
       outputs: [{ name: 'y' }],
       subsystems: {
         d: {
-          parameters: { k: { type: 'float32' }, n: { type: 'int32' } },
+          parameters: { k: { type: 'float32', external: true }, n: { type: 'int32', external: true } },
           blocks: [
             { id: 'c', type: 'Constant', params: { value: 'k' } },
             { id: 'o', type: 'Outport', params: { name: 'y' } },
@@ -123,7 +137,7 @@ describe('子模块局部参数：编译与仿真', () => {
       config: { solver: { type: 'fixed-step-euler', h: 0.1 } },
       subsystems: {
         d1: {
-          parameters: { k: { type: 'float64' } },
+          parameters: { k: { type: 'float64', external: true } },
           blocks: [
             { id: 'c', type: 'Constant', params: { value: 'k' } },
             { id: 'o', type: 'Outport', params: { name: 'y' } },
@@ -131,7 +145,7 @@ describe('子模块局部参数：编译与仿真', () => {
           lines: [{ id: 'l', from: { block: 'c', port: 'y' }, to: { block: 'o', port: 'u' } }],
         },
         d2: {
-          parameters: { k: { type: 'float64' } },
+          parameters: { k: { type: 'float64', external: true } },
           blocks: [
             { id: 'c2', type: 'Constant', params: { value: 'k' } },
             { id: 'o2', type: 'Outport', params: { name: 'y' } },
@@ -176,6 +190,47 @@ describe('子模块局部参数：诊断', () => {
       ),
     ).toBe(true);
   });
+
+  it('未勾选外部设置的局部参数仅定义内可见，实例赋值报 E_PARAM；未勾选且无缺省值报定义诊断', () => {
+    const semantic: Semantic = {
+      blocks: [{ id: 'sub', type: 'Subsystem', params: { definition: 'd', parameterValues: { local: 9 } } }],
+      lines: [],
+      boundaries: { inputs: [], constants: {}, outputs: [{ name: 'y' }] },
+      config: { solver: { type: 'fixed-step-euler', h: 0.1 } },
+      outputs: [{ name: 'y' }],
+      subsystems: {
+        d: {
+          parameters: { local: { type: 'float64', default: 3 }, pub: { type: 'int32', default: 5, external: true } },
+          blocks: [
+            { id: 'c', type: 'Constant', params: { value: 'local' } },
+            { id: 'o', type: 'Outport', params: { name: 'y' } },
+          ],
+          lines: [{ id: 'l', from: { block: 'c', port: 'y' }, to: { block: 'o', port: 'u' } }],
+        },
+      },
+    };
+    const blocked = compile(semantic, { cache: false });
+    expect(blocked.ok).toBe(false);
+    expect(
+      blocked.diagnostics.some(
+        (d) => d.code === 'E_PARAM' && d.message.includes('未勾选外部设置，不可在实例中赋值'),
+      ),
+    ).toBe(true);
+
+    delete semantic.blocks[0]!.params.parameterValues;
+    const allowed = compile(semantic, { cache: false });
+    expect(allowed.ok, JSON.stringify(allowed.diagnostics)).toBe(true);
+    expect(allowed.computePlan!.constants.__lp_sub_local).toBe(3);
+
+    semantic.subsystems!.d.parameters!.orphan = { type: 'int32' };
+    const missingDecl = compile(semantic, { cache: false });
+    expect(missingDecl.ok).toBe(false);
+    expect(
+      missingDecl.diagnostics.some(
+        (d) => d.code === 'E_PARAM' && d.message.includes('未勾选外部设置，须提供 default'),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('子模块局部参数：组件代码生成', () => {
@@ -187,7 +242,7 @@ describe('子模块局部参数：组件代码生成', () => {
       config: { solver: { type: 'fixed-step-euler' }, codegen: { targets: ['ctrl'] } },
       subsystems: {
         def_ctrl: {
-          parameters: { GAIN: { type: 'float32', default: 1 }, BIAS: { type: 'int32' } },
+          parameters: { GAIN: { type: 'float32', default: 1, external: true }, BIAS: { type: 'int32', external: true } },
           blocks: [
             { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
             {

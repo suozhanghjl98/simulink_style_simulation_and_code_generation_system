@@ -2,8 +2,8 @@
  * 子模块局部参数面板：编辑指定子模块定义的 `parameters` 声明表。
  *
  * 由建模分组的「局部参数」子页承载（variant='page'），按子模块定义 ID 编辑；
- * 局部参数的类型由定义内部固定声明，实例只能在选中 Subsystem 块时于检查器中
- * 给定数值（params.parameterValues）。
+ * 局部参数全部在定义内部可见；仅勾选「外部设置」（external=true）的参数，
+ * 才能在选中 Subsystem 块时于检查器中给定数值（params.parameterValues）。
  * 编辑折成单条 `set-subsystem-parameters` 原子语义命令（scope=定义 ID），
  * 支持撤销/重做与加载回显。
  */
@@ -30,8 +30,10 @@ export interface LocalParameterRowDraft {
   key: string;
   name: string;
   type: DtypeChoice;
-  /** 缺省值原始文本；留空表示无缺省值（实例必须给定） */
+  /** 缺省值原始文本；留空表示无缺省值（勾选外部设置时实例必须给定） */
   defaultText: string;
+  /** 是否允许在子模块实例（外部）设置数值；未勾选仅在定义内部可见 */
+  external: boolean;
   error?: string;
 }
 
@@ -59,7 +61,7 @@ function tableSignature(parameters: Readonly<Record<string, LocalParameterDecl>>
   const record = parameters ?? {};
   return Object.keys(record)
     .sort(compareNames)
-    .map((name) => `${name}\u0000${String(record[name]?.type)}\u0000${String(record[name]?.default ?? '')}`)
+    .map((name) => `${name}\u0000${String(record[name]?.type)}\u0000${String(record[name]?.default ?? '')}\u0000${record[name]?.external === true ? '1' : '0'}`)
     .join('\u0001');
 }
 
@@ -81,6 +83,7 @@ function makeRows(
           typeof decl?.default === 'number' && Number.isFinite(decl.default)
             ? String(decl.default)
             : '',
+        external: decl?.external === true,
       };
     });
 }
@@ -97,7 +100,10 @@ function validateRows(rows: readonly LocalParameterRowDraft[]): Map<string, stri
     const message =
       nameError(row.name) ??
       ((counts.get(trimmed) ?? 0) > 1 ? `参数名「${trimmed}」重复` : undefined) ??
-      defaultError(row.defaultText);
+      defaultError(row.defaultText) ??
+      (!row.external && row.defaultText.trim() === ''
+        ? '未勾选外部设置时须填写缺省值（仅在定义内部可见）'
+        : undefined);
     if (message !== undefined) errors.set(row.key, message);
   }
   return errors;
@@ -115,6 +121,7 @@ export function localParametersFromRows(
     table[name] = {
       type: row.type,
       ...(defaultText !== '' ? { default: Number(defaultText) } : {}),
+      ...(row.external ? { external: true } : {}),
     };
   }
   return table;
@@ -182,7 +189,8 @@ export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactEle
       key: `local-param-key-${String(keySeq.current)}`,
       name: nextDefaultName(rows),
       type: 'float64',
-      defaultText: '',
+      defaultText: '0',
+      external: false,
     };
     applyRows([...rows, row].sort((a, b) => compareNames(a.name.trim(), b.name.trim())));
   };
@@ -219,6 +227,7 @@ export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactEle
           createElement('span', null, '参数名'),
           createElement('span', null, '类型'),
           createElement('span', null, '缺省值（可选）'),
+          createElement('span', null, '外部设置'),
           createElement('span', null, '操作'),
         )
       : null,
@@ -288,6 +297,26 @@ export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactEle
                   applyRows(rows.map((item) => (item.key === row.key ? { ...item, defaultText: value } : item)));
                 },
               }),
+              createElement(
+                'label',
+                {
+                  className: 'global-param-tunable-wrap local-param-external-wrap',
+                  title: '勾选后可在子模块实例检查器中设置该参数；未勾选仅在定义内部可见',
+                },
+                createElement('input', {
+                  type: 'checkbox',
+                  className: 'global-param-tunable',
+                  'data-testid': 'subsystem-param-external',
+                  'aria-label': '外部设置',
+                  checked: row.external,
+                  onChange: (event: { target: { checked: boolean } }) => {
+                    applyRows(rows.map((item) =>
+                      item.key === row.key ? { ...item, external: event.target.checked } : item,
+                    ));
+                  },
+                }),
+                createElement('span', null, '外部'),
+              ),
               createElement(
                 'button',
                 {

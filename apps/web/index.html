@@ -907,7 +907,7 @@
       }
       .local-param-table-head {
         display: grid;
-        grid-template-columns: minmax(140px, 1.3fr) minmax(120px, 1fr) minmax(140px, 1fr) 64px;
+        grid-template-columns: minmax(120px, 1.2fr) minmax(100px, 0.8fr) minmax(120px, 1fr) 88px 52px;
         gap: 8px; align-items: center;
         padding: 6px 10px; border: 1px solid var(--line); border-bottom: 0;
         border-radius: 6px 6px 0 0; background: var(--bg);
@@ -917,8 +917,8 @@
         border: 1px solid var(--line); border-radius: 0 0 6px 6px; gap: 0; background: #fff;
       }
       .local-params-panel--page .local-param-row {
-        grid-template-columns: minmax(140px, 1.3fr) minmax(120px, 1fr) minmax(140px, 1fr) 64px;
-        grid-template-areas: "name type defaultValue remove" "error error error error";
+        grid-template-columns: minmax(120px, 1.2fr) minmax(100px, 0.8fr) minmax(120px, 1fr) 88px 52px;
+        grid-template-areas: "name type defaultValue external remove" "error error error error error";
         gap: 4px 8px; align-items: center;
         padding: 6px 10px; border: 0; border-bottom: 1px solid var(--line);
         border-radius: 0; background: #fff;
@@ -931,7 +931,8 @@
       }
       .local-params-panel--page .global-param-type { grid-area: type; }
       .local-params-panel--page .global-param-value { grid-area: defaultValue; }
-      .local-params-panel--page .global-param-remove { padding: 4px 8px; font-size: 11px; }
+      .local-params-panel--page .local-param-external-wrap { grid-area: external; }
+      .local-params-panel--page .global-param-remove { grid-area: remove; padding: 4px 8px; font-size: 11px; }
       .local-params-panel--page .global-param-error { font-size: 11px; }
       @media (max-width: 980px) {
         .page-local-params { grid-template-columns: minmax(0, 1fr); }
@@ -940,8 +941,9 @@
         .local-param-table-head { display: none; }
         .local-params-panel--page .local-param-row {
           grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-          grid-template-areas: "name type" "defaultValue remove" "error error";
+          grid-template-areas: "name type" "defaultValue remove" "external external" "error error";
         }
+        .local-params-panel--page .global-param-remove { justify-self: end; width: auto; }
       }
       /* 信号表页：Signal Write 派生变量表，行内编辑写回块参数 */
       .page-signals { grid-template-columns: minmax(560px, 1fr) 280px; align-items: stretch; }

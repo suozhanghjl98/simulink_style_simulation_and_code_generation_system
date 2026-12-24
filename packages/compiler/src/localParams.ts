@@ -2,9 +2,10 @@
  * 子模块局部参数（定义内声明的带类型参数）的共享校验/解析工具。
  *
  * 语义：
- *  - 定义 `SubsystemDef.parameters` 声明 name → { type, default? }，类型由定义内部固定；
- *  - 实例只在 `Subsystem.params.parameterValues` 中给定数值（不重复声明类型）；
- *  - 作用域限于定义内部，可遮蔽同名全局参数；嵌套实例只拥有自己定义的局部参数；
+ *  - 定义 `SubsystemDef.parameters` 声明 name → { type, default?, external? }，类型由定义内部固定；
+ *  - 全部局部参数在定义内部可见，可遮蔽同名全局参数；嵌套实例只拥有自己定义的局部参数；
+ *  - 仅 external=true（勾选外部设置）的参数允许实例在 `Subsystem.params.parameterValues` 中给定数值；
+ *    未勾选者只能取定义内缺省值，故必须有 default；实例若赋值则报 E_PARAM；
  *  - 局部参数是每实例编译期常量：展开时解析为数值并内联，不进入 C 参数结构体。
  *
  * 纯函数：供整模型编译器（resolveParams / expandSubsystems）与子模块组件代码生成共用。
@@ -31,6 +32,8 @@ export interface ResolvedLocalParameterDecl {
   type: DataType;
   hasDefault: boolean;
   defaultValue?: number;
+  /** 是否允许实例在外部（检查器 parameterValues）设置；false 表示仅定义内局部可见 */
+  external: boolean;
 }
 
 export interface LocalDeclarationResult {
@@ -97,7 +100,7 @@ export function resolveLocalParameterDeclarations(
       continue;
     }
     for (const key of Object.keys(entry)) {
-      if (key !== 'type' && key !== 'default') {
+      if (key !== 'type' && key !== 'default' && key !== 'external') {
         diagnostics.push(
           makeDiagnostic(
             EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
@@ -108,6 +111,18 @@ export function resolveLocalParameterDeclarations(
         );
       }
     }
+    if (entry.external !== undefined && typeof entry.external !== 'boolean') {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${path}/external 局部参数外部设置标记必须为布尔值：${String(entry.external)}`,
+          `${path}/external`,
+          {},
+        ),
+      );
+      continue;
+    }
+    const external = entry.external === true;
     if (!isValidParameterType(entry.type)) {
       diagnostics.push(
         makeDiagnostic(
@@ -160,12 +175,24 @@ export function resolveLocalParameterDeclarations(
       hasDefault = true;
       defaultValue = normalizeParameterValue(entry.default, resolvedType);
     }
+    if (!external && !hasDefault) {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${path} 局部参数 "${name}" 未勾选外部设置，须提供 default 作为定义内缺省值`,
+          `${path}/default`,
+          {},
+        ),
+      );
+      continue;
+    }
     declarations[name] = {
       name,
       declaredType,
       type: resolvedType,
       hasDefault,
       ...(defaultValue !== undefined ? { defaultValue } : {}),
+      external,
     };
   }
   const ok = !diagnostics.some((d) => d.severity === 'error');
@@ -173,8 +200,9 @@ export function resolveLocalParameterDeclarations(
 }
 
 /**
- * 解析某个子模块实例的局部参数值：未知键 / 类型范围 / 缺必填值均报 E_PARAM/E_TYPE_RANGE。
- * 实例只提供数值；类型取自定义声明。
+ * 解析某个子模块实例的局部参数值：未知键 / 未勾选外部设置却在实例赋值 / 类型范围 /
+ * 缺必填值均报 E_PARAM/E_TYPE_RANGE。
+ * 实例只为 external=true 的参数提供数值；类型取自定义声明，未勾选者取定义内缺省值。
  */
 export function resolveInstanceParameterValues(
   declarations: Readonly<Record<string, ResolvedLocalParameterDecl>>,
@@ -208,12 +236,34 @@ export function resolveInstanceParameterValues(
           origin,
         ),
       );
+    } else if (!declarations[key]!.external) {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${pathPrefix}/${escapePointer(key)} 局部参数 "${key}" 未勾选外部设置，不可在实例中赋值`,
+          `${pathPrefix}/${escapePointer(key)}`,
+          origin,
+        ),
+      );
     }
   }
   const names = Object.keys(declarations).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   for (const name of names) {
     const decl = declarations[name]!;
     const path = `${pathPrefix}/${escapePointer(name)}`;
+    if (!decl.external) {
+      // 未勾选外部设置：定义阶段已保证有缺省值；实例赋值在上面的键检查中已报诊断
+      if (decl.hasDefault && decl.defaultValue !== undefined) {
+        values[name] = decl.defaultValue;
+        resolved[name] = {
+          value: decl.defaultValue,
+          type: decl.type,
+          tunable: false,
+          declaredType: decl.declaredType,
+        };
+      }
+      continue;
+    }
     const raw = provided[name];
     let value: number;
     if (raw === undefined) {
