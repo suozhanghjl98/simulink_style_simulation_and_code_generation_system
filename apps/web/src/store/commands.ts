@@ -7,7 +7,8 @@
  * `semantic` / `view`，由 `assertTargetPatches` 硬校验，撤销/重做天然跨层级统一。
  *
  * 新增原子命令：`pack-subsystem`、`unpack-subsystem`、`clone-subsystem`、
- * `set-port-label`。本文件只依赖冻结契约与纯工具函数，不引入全局可变状态。
+ * `insert-library-asset`、`set-port-label`。本文件只依赖冻结契约与纯工具函数，
+ * 不引入全局可变状态。
  */
 import type {
   CodegenConfig,
@@ -34,6 +35,18 @@ import { defaultNodeSize } from '../adapter/geometry';
 import { sanitizeNodeAppearance } from '../adapter/nodeAppearance';
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
+
+/** `insert-library-asset` 的 payload：资产定义树 + 可选视图/文档/显示名/预分配 ID */
+export interface InsertLibraryAssetPayload {
+  definition: SubsystemDef;
+  view?: View;
+  document?: ModelDocument;
+  subsystemViews?: Record<string, View>;
+  name?: string;
+  instanceId?: string;
+  definitionId?: string;
+  node?: { x?: number; y?: number };
+}
 
 const GRID = 20;
 const NODE_W = 160;
@@ -78,6 +91,7 @@ const BOTH_ONLY_KINDS = new Set([
   'clone-subsystem',
   'remove-blocks',
   'duplicate-blocks',
+  'insert-library-asset',
 ]);
 
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
@@ -313,6 +327,71 @@ function uniqueLineId(used: Set<string>, prefix = 'line'): string {
   return id;
 }
 
+interface SlotRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function slotFree(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  occupied: readonly SlotRect[],
+): boolean {
+  return occupied.every(
+    (item) =>
+      x + w + GRID <= item.x ||
+      x >= item.x + item.w + GRID ||
+      y + h + GRID <= item.y ||
+      y >= item.y + item.h + GRID,
+  );
+}
+
+/**
+ * 最近空闲网格位：与 app.ts / adapter/duplicatePlan.ts 同口径
+ * （距离 → 同行优先 → 向右优先），保证确定性；搜索上限外回退到所有占位右侧。
+ */
+function nearestFreeSlot(
+  desired: { x: number; y: number },
+  w: number,
+  h: number,
+  occupied: readonly SlotRect[],
+): { x: number; y: number } {
+  const startX = quantize(desired.x);
+  const startY = quantize(desired.y);
+  if (slotFree(startX, startY, w, h, occupied)) return { x: startX, y: startY };
+  for (let ring = 1; ring <= 64; ring += 1) {
+    const candidates: Array<{ x: number; y: number; dx: number; dy: number }> = [];
+    for (let dy = -ring; dy <= ring; dy += 1) {
+      for (let dx = -ring; dx <= ring; dx += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+        candidates.push({ x: startX + dx * GRID, y: startY + dy * GRID, dx, dy });
+      }
+    }
+    candidates.sort((a, b) => {
+      const da = a.dx * a.dx + a.dy * a.dy;
+      const db = b.dx * b.dx + b.dy * b.dy;
+      if (da !== db) return da - db;
+      const ha = Math.abs(a.dy);
+      const hb = Math.abs(b.dy);
+      if (ha !== hb) return ha - hb;
+      if (a.dx !== b.dx) return b.dx - a.dx;
+      return a.dy - b.dy;
+    });
+    for (const candidate of candidates) {
+      if (slotFree(candidate.x, candidate.y, w, h, occupied)) {
+        return { x: candidate.x, y: candidate.y };
+      }
+    }
+  }
+  let right = startX + 65 * GRID;
+  for (const item of occupied) right = Math.max(right, item.x + item.w + GRID);
+  return { x: quantize(right), y: startY };
+}
+
 function endpointKeyOf(endpoint: { block?: string; port?: string } | undefined): string {
   return `${endpoint?.block ?? ''}\u0000${endpoint?.port ?? ''}`;
 }
@@ -413,16 +492,21 @@ interface ClonedTree {
 
 /**
  * 深拷贝一个定义及其内部嵌套定义与视图，并按新实例路径重映射所有块/连线/视图 ID。
- * 用于复制子模块实例（P0：每个定义只属于一个实例，复制品必须拥有独立定义）。
+ * 用于复制子模块实例与插入模型库资产（P0：每个定义只属于一个实例，
+ * 复制品/放置品必须拥有独立定义）。`external` 用于来源定义不在当前文档中的场景。
  */
 function cloneDefinitionTree(
   draft: Draft<ModelDocument>,
   oldDefId: string,
   newInstancePath: string,
   newDefId: string,
+  external?: { defs: Record<string, SubsystemDef>; views?: Record<string, View> },
 ): ClonedTree | undefined {
-  const allDefs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
-  const allViews = draft.view?.subsystems as Record<string, View> | undefined;
+  const allDefs: Record<string, SubsystemDef> | undefined =
+    external?.defs ??
+    (writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined);
+  const allViews: Record<string, View> | undefined =
+    external?.views ?? (draft.view?.subsystems as Record<string, View> | undefined);
   if (!allDefs || !allDefs[oldDefId]) return undefined;
   const result: ClonedTree = { defs: {}, views: {} };
 
@@ -500,6 +584,38 @@ function cloneDefinitionTree(
   return result;
 }
 
+/**
+ * 从资产携带的完整文档中收集 definition 引用的嵌套定义闭包（含定义视图），
+ * 供 `cloneDefinitionTree` 以外部来源方式深拷贝。
+ */
+function collectExternalDefinitionTree(
+  definition: SubsystemDef,
+  document: ModelDocument | undefined,
+  rootKey: string,
+): { defs: Record<string, SubsystemDef>; views: Record<string, View> } {
+  const defs: Record<string, SubsystemDef> = { [rootKey]: definition };
+  const views: Record<string, View> = {};
+  const sourceDefs = document?.semantic?.subsystems ?? {};
+  const sourceViews = document?.view?.subsystems ?? {};
+  const seen = new Set<string>();
+  const visit = (def: SubsystemDef): void => {
+    for (const block of def.blocks ?? []) {
+      if (block?.type !== 'Subsystem') continue;
+      const params = isRecordLike(block.params) ? block.params : {};
+      const nestedId = typeof params.definition === 'string' ? params.definition : '';
+      if (!nestedId || seen.has(nestedId)) continue;
+      const nested = sourceDefs[nestedId];
+      if (!nested) continue;
+      seen.add(nestedId);
+      defs[nestedId] = nested;
+      if (sourceViews[nestedId]) views[nestedId] = sourceViews[nestedId];
+      visit(nested);
+    }
+  };
+  visit(definition);
+  return { defs, views };
+}
+
 function isRecordLike(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -524,8 +640,11 @@ function instancesOfDefinition(
 }
 
 /** 级联收集一个定义及其内部引用到的嵌套定义 ID */
-function collectDefinitionClosure(draft: Draft<ModelDocument>, rootDefId: string): string[] {
-  const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+export function collectDefinitionClosure(
+  draft: Pick<ModelDocument, 'semantic'>,
+  rootDefId: string,
+): string[] {
+  const defs = draft.semantic.subsystems as Record<string, SubsystemDef> | undefined;
   if (!defs) return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -1509,6 +1628,101 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           ...(sanitizeNodeAppearance(node.appearance) !== undefined
             ? { appearance: sanitizeNodeAppearance(node.appearance)! }
             : {}),
+        });
+        break;
+      }
+      case 'insert-library-asset': {
+        // 模型库资产放置：外部定义树经 cloneDefinitionTree 深拷贝并重映射全部块/连线/嵌套 defId，
+        // 与实例块、视图节点、定义视图在同一次 recipe 中写入，一步撤销即可完整还原。
+        if (!sem || !view) break;
+        const sourceDef = recordField(payload, 'definition') as unknown as SubsystemDef | undefined;
+        if (!sourceDef || !Array.isArray(sourceDef.blocks)) break;
+        const rootKey = '__library_root__';
+        const externalDoc = recordField(payload, 'document') as unknown as ModelDocument | undefined;
+        const external = collectExternalDefinitionTree(sourceDef, externalDoc, rootKey);
+        const rootView = recordField(payload, 'view') as unknown as View | undefined;
+        if (rootView) external.views[rootKey] = rootView;
+        const customSubsystemViews = asRecord(payload.subsystemViews);
+        if (customSubsystemViews) {
+          for (const [key, value] of Object.entries(customSubsystemViews)) {
+            if (isRecordLike(value) && !external.views[key]) {
+              external.views[key] = value as unknown as View;
+            }
+          }
+        }
+        const usedIds = allUsedIds(draft);
+        const semanticRec = writableRecord(draft.semantic);
+        const usedDefIds = new Set<string>([
+          ...Object.keys(isRecordLike(semanticRec.subsystems) ? semanticRec.subsystems : {}),
+          ...Object.keys(draft.view?.subsystems ?? {}),
+        ]);
+        const requestedInstanceId = stringField(payload, 'instanceId') ?? '';
+        const instanceId =
+          requestedInstanceId.length > 0 && !usedIds.has(requestedInstanceId)
+            ? requestedInstanceId
+            : uniqueId('Subsystem', usedIds);
+        const requestedDefId = stringField(payload, 'definitionId') ?? '';
+        const newDefId =
+          requestedDefId.length > 0 && !usedDefIds.has(requestedDefId)
+            ? requestedDefId
+            : uniqueId('sub', usedDefIds);
+        const cloned = cloneDefinitionTree(draft, rootKey, instanceId, newDefId, external);
+        if (!cloned) break;
+        const name =
+          stringField(payload, 'name') ??
+          (typeof sourceDef.name === 'string' && sourceDef.name.trim() !== ''
+            ? sourceDef.name
+            : undefined);
+        if (name && cloned.defs[newDefId]) {
+          cloned.defs[newDefId] = { ...cloned.defs[newDefId], name };
+        }
+        if (!isRecordLike(semanticRec.subsystems)) semanticRec.subsystems = {};
+        const defs = semanticRec.subsystems as Record<string, SubsystemDef>;
+        for (const [defId, def] of Object.entries(cloned.defs)) defs[defId] = def;
+        const rootViewDraft = ensureRootView(draft);
+        if (!rootViewDraft.subsystems) rootViewDraft.subsystems = {};
+        const subViews = rootViewDraft.subsystems as Record<string, View>;
+        for (const [defId, defView] of Object.entries(cloned.views)) subViews[defId] = defView;
+
+        scope.blocks.push({
+          id: instanceId,
+          type: 'Subsystem' as BlockDraft['type'],
+          params: { definition: newDefId },
+        });
+        const size = defaultSizeOf({ type: 'Subsystem', params: {} });
+        let inputs = 0;
+        let outputs = 0;
+        for (const block of cloned.defs[newDefId]?.blocks ?? []) {
+          if (block.type === 'Inport') inputs += 1;
+          else if (block.type === 'Outport') outputs += 1;
+        }
+        const maxSide = Math.max(1, inputs, outputs);
+        const nodeH = maxSide > 1 ? Math.max(size.h, maxSide * 2 * GRID) : size.h;
+        const targetView = scope.view();
+        const occupied: SlotRect[] = (targetView.nodes ?? []).map((node) => {
+          const block = scope.blocks.find((item) => item.id === node.id);
+          const fallback = defaultSizeOf(block);
+          return {
+            x: quantize(toIntOr(node.x, 0)),
+            y: quantize(toIntOr(node.y, 0)),
+            w: Math.max(GRID, quantize(toIntOr(node.w, fallback.w))),
+            h: Math.max(GRID, quantize(toIntOr(node.h, fallback.h))),
+          };
+        });
+        const desired = recordField(payload, 'node') ?? {};
+        const slot = nearestFreeSlot(
+          { x: asNumber(desired.x) ?? 0, y: asNumber(desired.y) ?? 0 },
+          size.w,
+          nodeH,
+          occupied,
+        );
+        targetView.nodes!.push({
+          id: instanceId,
+          x: slot.x,
+          y: slot.y,
+          w: size.w,
+          h: nodeH,
+          ...(name ? { label: name } : {}),
         });
         break;
       }

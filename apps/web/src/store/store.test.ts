@@ -4,7 +4,7 @@
  * 随机几何扰动下语义哈希稳定、选中/运行/波形独立 store。
  */
 import { describe, expect, it } from 'vitest';
-import type { Command, ComputePlan, ModelDocument } from '@ode/contracts';
+import type { Command, ComputePlan, ModelDocument, SubsystemDef } from '@ode/contracts';
 import { canonicalJson, semanticHash } from './contracts';
 import { createAppStore, getAppStore, resetAppStore } from './appStore';
 import {
@@ -1320,3 +1320,175 @@ function emptySubsystemDoc(): ModelDocument {
     },
   };
 }
+
+describe('insert-library-asset：模型库子模块放置原子命令', () => {
+  const assetDef = {
+    name: '资产子模块',
+    blocks: [
+      { id: 'in1', type: 'Inport', params: { name: 'x' } },
+      { id: 'gain', type: 'Compute', params: { body: 'def f(u):\n    return u * 2' } },
+      { id: 'inner', type: 'Subsystem', params: { definition: 'asset_inner' } },
+      { id: 'out1', type: 'Outport', params: { name: 'y' } },
+    ],
+    lines: [
+      { id: 'al1', from: { block: 'in1', port: 'y' }, to: { block: 'gain', port: 'u' } },
+      { id: 'al2', from: { block: 'gain', port: 'y' }, to: { block: 'inner', port: 'u' } },
+      { id: 'al3', from: { block: 'inner', port: 'y' }, to: { block: 'out1', port: 'u' } },
+    ],
+  };
+  const assetInner: SubsystemDef = {
+    name: '资产内层',
+    blocks: [{ id: 'k', type: 'Compute', params: { body: 'def f(u):\n    return u' } }],
+    lines: [],
+  };
+  const assetDocument: ModelDocument = {
+    schemaVersion: '0.2',
+    id: 'asset-doc',
+    name: 'asset',
+    semantic: {
+      blocks: [],
+      lines: [],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler' } },
+      subsystems: { asset_inner: assetInner },
+    },
+    view: {
+      subsystems: {
+        asset_inner: { nodes: [{ id: 'k', x: 0, y: 20, w: 160, h: 80 }], edges: [], annotations: [] },
+      },
+    },
+  };
+  const assetView = {
+    nodes: [
+      { id: 'in1', x: 0, y: 45, w: 120, h: 30, label: 'x' },
+      { id: 'gain', x: 160, y: 20, w: 160, h: 80 },
+      { id: 'inner', x: 360, y: 20, w: 160, h: 80 },
+      { id: 'out1', x: 560, y: 45, w: 120, h: 30 },
+    ],
+    edges: [{ id: 'al1', points: [[1, 2] as [number, number]] }, { id: 'al2' }, { id: 'al3' }],
+    annotations: [],
+  };
+  const payload = {
+    definition: assetDef,
+    view: assetView,
+    document: assetDocument,
+    name: '我的资产',
+  };
+
+  const collectAllIds = (doc: ModelDocument) => {
+    const ids = new Set<string>();
+    for (const b of doc.semantic.blocks) ids.add(b.id);
+    for (const l of doc.semantic.lines) ids.add(l.id);
+    for (const [defId, def] of Object.entries(doc.semantic.subsystems ?? {})) {
+      ids.add(defId);
+      for (const b of def.blocks) ids.add(b.id);
+      for (const l of def.lines) ids.add(l.id);
+    }
+    const addView = (view: { nodes?: Array<{ id: string }>; edges?: Array<{ id: string }> } | undefined) => {
+      for (const n of view?.nodes ?? []) ids.add(n.id);
+      for (const e of view?.edges ?? []) ids.add(e.id);
+    };
+    addView(doc.view);
+    for (const view of Object.values(doc.view?.subsystems ?? {})) addView(view);
+    return ids;
+  };
+
+  it('深拷贝并重映射全部块/连线/嵌套定义 ID，写入独立定义树与定义视图，一步撤销/重做完整', () => {
+    const store = createAppStore(emptySubsystemDoc());
+    const before = structuredClone(store.getDocument());
+    const hashBefore = store.getSemanticHash();
+    const baseIds = collectAllIds(before);
+    const defSnapshot = structuredClone(assetDef);
+    const viewSnapshot = structuredClone(assetView);
+
+    store.dispatch({ kind: 'insert-library-asset', target: 'both', payload });
+
+    const after = store.getDocument();
+    expect(after.semantic.blocks).toHaveLength(before.semantic.blocks.length + 1);
+    const instance = after.semantic.blocks.find((b) => b.type === 'Subsystem' && !baseIds.has(b.id));
+    expect(instance).toBeDefined();
+    const instanceId = instance!.id;
+    expect(instance!.params.definition).toBe('sub-1');
+    expect(after.view?.nodes?.find((n) => n.id === instanceId)?.label).toBe('我的资产');
+
+    const rootDef = after.semantic.subsystems?.['sub-1'];
+    expect(rootDef?.name).toBe('我的资产');
+    expect(rootDef?.blocks.map((b) => b.id)).toEqual([
+      `${instanceId}/in1`,
+      `${instanceId}/gain`,
+      `${instanceId}/inner`,
+      `${instanceId}/out1`,
+    ]);
+    expect(rootDef?.lines.map((l) => l.id)).toEqual([
+      `${instanceId}/al1`,
+      `${instanceId}/al2`,
+      `${instanceId}/al3`,
+    ]);
+    expect(rootDef?.lines[0].from).toEqual({ block: `${instanceId}/in1`, port: 'y' });
+    expect(rootDef?.lines[1].to).toEqual({ block: `${instanceId}/inner`, port: 'u' });
+    expect(
+      rootDef?.blocks.find((b) => b.id === `${instanceId}/inner`)?.params.definition,
+    ).toBe('sub-1/asset_inner');
+
+    const nestedDef = after.semantic.subsystems?.['sub-1/asset_inner'];
+    expect(nestedDef?.blocks.map((b) => b.id)).toEqual([`${instanceId}/inner/k`]);
+    expect(after.view?.subsystems?.['sub-1']?.nodes?.map((n) => n.id)).toEqual(
+      rootDef?.blocks.map((b) => b.id),
+    );
+    expect(after.view?.subsystems?.['sub-1']?.edges?.map((e) => e.id)).toEqual(
+      rootDef?.lines.map((l) => l.id),
+    );
+    expect(after.view?.subsystems?.['sub-1']?.edges?.[0]?.points).toEqual([[1, 2]]);
+    expect(after.view?.subsystems?.['sub-1/asset_inner']?.nodes?.map((n) => n.id)).toEqual([
+      `${instanceId}/inner/k`,
+    ]);
+
+    // 全部 ID 全局唯一，且不与放置前文档的任何 ID 冲突
+    const allIds = collectAllIds(after);
+    expect(allIds.size).toBeGreaterThan(baseIds.size);
+    for (const id of baseIds) expect(allIds.has(id)).toBe(true);
+    expect(assetDef).toEqual(defSnapshot);
+    expect(assetView).toEqual(viewSnapshot);
+
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getSemanticHash()).toBe(hashBefore);
+    expect(store.getHistory().undo).toHaveLength(0);
+    expect(store.getHistory().redo).toHaveLength(1);
+
+    store.redo();
+    expect(store.getDocument()).toEqual(after);
+  });
+
+  it('重复放置同一资产生成彼此独立的新定义树，且要求 target 为 both', () => {
+    const store = createAppStore(emptySubsystemDoc());
+    expect(() =>
+      store.dispatch({ kind: 'insert-library-asset', target: 'semantic', payload }),
+    ).toThrow(/both/);
+    expect(store.getHistory().undo).toHaveLength(0);
+
+    store.dispatch({ kind: 'insert-library-asset', target: 'both', payload });
+    store.dispatch({ kind: 'insert-library-asset', target: 'both', payload });
+
+    const doc = store.getDocument();
+    const instances = doc.semantic.blocks.filter((b) => b.type === 'Subsystem' && b.id !== 'sub1');
+    expect(instances).toHaveLength(2);
+    expect(instances[0].id).not.toBe(instances[1].id);
+    expect(instances[0].params.definition).not.toBe(instances[1].params.definition);
+    expect(Object.keys(doc.semantic.subsystems ?? {}).sort()).toEqual([
+      'd1',
+      'd2',
+      'sub-1',
+      'sub-1/asset_inner',
+      'sub-2',
+      'sub-2/asset_inner',
+    ]);
+    expect(collectAllIds(doc).size).toBe(
+      [...collectAllIds(doc)].length,
+    );
+    // 两次放置两步撤销后回到初始文档
+    store.undo();
+    store.undo();
+    expect(store.getDocument()).toEqual(emptySubsystemDoc());
+  });
+});

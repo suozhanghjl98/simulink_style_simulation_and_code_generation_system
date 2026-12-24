@@ -10,7 +10,8 @@
  *
  * 组成：
  *  - 静态托管 `apps/web/dist`（由 `vite build` 生成）；
- *  - `createApiServer` 提供 /health、/models、/jobs、/config 与 /ws；
+ *  - `createApiServer` 提供 /health、/models、/jobs、/config、/api/library 与 /ws；
+ *  - 启动时按默认目录 data/model-library 执行首次模型库种子导入（已有资产绝不覆盖）；
  *  - `compilerPipeline.compile` 作为编译阶段注入，编译产物交给 SolverRuntime；
  *  - 启动时把 `examples/demo-model.json` 经正式 HTTP 路径保存为默认模型，
  *    因此页面的"编译 / 运行"按钮可直接驱动真实实现；
@@ -30,6 +31,9 @@ const DEMO_MODEL = process.env.DEMO_MODEL
   : path.join(ROOT, 'examples', 'demo-model.json');
 const HOST = process.env.DEMO_HOST ?? '127.0.0.1';
 const PORT = Number(process.env.DEMO_PORT ?? 4173);
+const LIBRARY_DIR = process.env.ODE_LIBRARY_DIR
+  ? path.resolve(ROOT, process.env.ODE_LIBRARY_DIR)
+  : undefined;
 
 /* ---------------------- Node 22 同步模块解析钩子 ---------------------- */
 
@@ -71,6 +75,7 @@ registerHooks({
 const { compile, compilerPipeline } = await import('../packages/compiler/src/index.ts');
 const { generateSubsystemC99 } = await import('../runtime/codegen/component/index.ts');
 const { createApiServer } = await import('../services/api/src/server.ts');
+const { DEFAULT_LIBRARY_DIR, seedLibraryStore } = await import('../services/api/src/libraryStore.ts');
 const { stdioProcessSpec } = await import('../runtime/solver/stdio.ts');
 const { semanticHash } = await import('../packages/contracts/src/index.ts');
 
@@ -80,6 +85,11 @@ if (!fs.existsSync(path.join(DIST, 'index.html'))) {
 }
 
 const demoDocument = JSON.parse(fs.readFileSync(DEMO_MODEL, 'utf8'));
+
+// 首次启动导入模型库种子（目录不存在或空目录时执行，已有资产绝不覆盖）
+const libraryDir = LIBRARY_DIR ?? DEFAULT_LIBRARY_DIR;
+const seededCount = seedLibraryStore(libraryDir);
+if (seededCount > 0) console.log(`[demo] 已导入模型库种子 ${seededCount} 条（${libraryDir}）`);
 
 // 启动前先做一次纯编译，若示例模型不合法则立即失败并给出诊断
 const probe = compile(demoDocument.semantic, { cache: false });
@@ -116,6 +126,7 @@ const server = await createApiServer({
     };
   },
   processSpec: stdioProcessSpec(ROOT),
+  libraryDir,
   host: HOST,
   port: PORT,
   autoLoop: true,

@@ -5,7 +5,8 @@
 import { enablePatches } from 'immer';
 import { createStore } from 'zustand/vanilla';
 import { semanticHash, schemaVersion } from './contracts';
-import type { ModelDocument } from './contracts';
+import type { Command, ModelDocument } from './contracts';
+import type { InsertLibraryAssetPayload } from './commands';
 import type { AppStoreOptions, ModelState, ModelStore } from './types';
 
 // Immer patches 是可选插件，必须在使用 produceWithPatches 前启用
@@ -23,6 +24,19 @@ export function emptyModelDocument(): ModelDocument {
       boundaries: { inputs: [], constants: {} },
       config: { solver: { type: 'fixed-step-euler' } },
     },
+  };
+}
+
+/** 构造模型库资产放置命令：单条 both 命令，语义与视图一起写入、一步撤销 */
+export function insertLibraryAssetCommand(
+  payload: InsertLibraryAssetPayload,
+  scope?: string,
+): Command {
+  return {
+    kind: 'insert-library-asset',
+    target: 'both',
+    payload: payload as unknown as Record<string, unknown>,
+    ...(scope !== undefined && scope.length > 0 ? { scope } : {}),
   };
 }
 

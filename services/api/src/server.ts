@@ -7,7 +7,7 @@
  */
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { WebSocketServer } from 'ws';
 import {
   makeDiagnostic,
@@ -15,11 +15,20 @@ import {
   type CompilationResult,
   type Frame,
   type ModelDocument,
+  type Semantic,
   type SolverConfig,
   type SolverProcessSpec,
   type View,
 } from '@ode/contracts';
 import { CodegenJobManager, CompileJobManager, RunJobManager } from './jobs';
+import {
+  DEFAULT_LIBRARY_DIR,
+  LibraryStore,
+  LibraryStoreError,
+  isValidLibraryId,
+  type LibraryAsset,
+  type LibraryAssetSummary,
+} from './libraryStore';
 import { ModelStore } from './modelStore';
 import { WsSession } from './session';
 import { createSolverProcess, defaultSolverProcessSpec } from './solverProcess';
@@ -98,6 +107,8 @@ export interface ApiServerOptions {
   frameWindow?: { maxSignals?: number; maxPoints?: number };
   batchSteps?: number;
   autoLoop?: boolean;
+  /** 模型库 <id>.json 落盘目录；默认 <ROOT>/data/model-library */
+  libraryDir?: string;
   host?: string;
   port?: number;
   logger?: boolean;
@@ -134,6 +145,7 @@ const DEFAULT_CONFIG: SolverConfig = { type: 'fixed-step-euler', h: 0.01, tolera
 export async function createApiServer(options: ApiServerOptions = {}): Promise<ApiServerHandle> {
   const app = Fastify({ logger: options.logger ?? false });
   const store = new ModelStore();
+  const libraryStore = new LibraryStore(options.libraryDir ?? DEFAULT_LIBRARY_DIR);
   const compileJobs = new CompileJobManager({
     executor: options.compileExecutor ?? createCompileExecutor(options.compileStage, store),
     store,
@@ -187,6 +199,57 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
   };
 
   app.get('/health', async () => ({ ok: true }));
+
+  /** 模型库：同源 HTTP CRUD，落盘为 <libraryDir>/<id>.json */
+  const sendLibraryError = (reply: FastifyReply, error: unknown) => {
+    const status = error instanceof LibraryStoreError ? error.statusCode : 500;
+    const message = error instanceof Error ? error.message : String(error);
+    return reply.code(status).send({ error: message });
+  };
+  app.get('/api/library', async () => ({ assets: libraryStore.list() as LibraryAssetSummary[] }));
+  app.get<{ Params: { id: string } }>('/api/library/:id', async (request, reply) => {
+    if (!isValidLibraryId(request.params.id)) {
+      return reply.code(400).send({ error: `invalid library asset id: ${request.params.id}` });
+    }
+    try {
+      const asset = libraryStore.get(request.params.id);
+      if (!asset) return reply.code(404).send({ error: 'library asset not found' });
+      return asset;
+    } catch (error) {
+      return sendLibraryError(reply, error);
+    }
+  });
+  app.post<{ Body: unknown }>('/api/library', async (request, reply) => {
+    try {
+      return reply.code(201).send(libraryStore.create(request.body) as LibraryAsset);
+    } catch (error) {
+      return sendLibraryError(reply, error);
+    }
+  });
+  app.put<{ Params: { id: string }; Body: unknown }>('/api/library/:id', async (request, reply) => {
+    if (!isValidLibraryId(request.params.id)) {
+      return reply.code(400).send({ error: `invalid library asset id: ${request.params.id}` });
+    }
+    try {
+      return libraryStore.update(request.params.id, request.body) as LibraryAsset;
+    } catch (error) {
+      return sendLibraryError(reply, error);
+    }
+  });
+  app.delete<{ Params: { id: string } }>('/api/library/:id', async (request, reply) => {
+    if (!isValidLibraryId(request.params.id)) {
+      return reply.code(400).send({ error: `invalid library asset id: ${request.params.id}` });
+    }
+    try {
+      libraryStore.delete(request.params.id);
+      return { ok: true };
+    } catch (error) {
+      return sendLibraryError(reply, error);
+    }
+  });
+  // 含斜杠或编码路径穿越的 /api/library/... 一律按非法 ID 400 处理
+  app.all('/api/library/*', async (_request, reply) =>
+    reply.code(400).send({ error: 'invalid library asset id' }));
 
   app.put<{ Params: { id: string }; Body: ModelDocument }>('/models/:id', async (request, reply) => {
     const body = request.body;

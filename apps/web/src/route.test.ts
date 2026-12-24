@@ -12,8 +12,13 @@ import {
 } from './route';
 
 describe('页面路由', () => {
-  it('页头主导航包含建模、仿真操作、结果展示与代码生成，建模子页不占用一级入口', () => {
-    expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'run', 'results', 'codegen']);
+  it('页头主导航包含建模、模型库、仿真操作、结果展示与代码生成，建模子页不占用一级入口', () => {
+    expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'library', 'run', 'results', 'codegen']);
+    expect(ROUTE_LINKS.find((link) => link.id === 'library')).toMatchObject({
+      hash: '#/library',
+      label: '模型库',
+      hint: '可复用子模块 / 示例模板',
+    });
     expect(ROUTE_LINKS.some((link) => link.id === 'params')).toBe(false);
     expect(ROUTE_LINKS.some((link) => link.id === 'local-params')).toBe(false);
     expect(ROUTE_LINKS.some((link) => link.id === 'signals')).toBe(false);
@@ -35,6 +40,9 @@ describe('页面路由', () => {
     expect(resolveRoute('#/signals?name=v')).toBe('signals');
     expect(resolveRoute('signals')).toBe('signals');
     expect(resolveRoute('#/model')).toBe('model');
+    expect(resolveRoute('#/library')).toBe('library');
+    expect(resolveRoute('#/library?kind=subsystem')).toBe('library');
+    expect(resolveRoute('library')).toBe('library');
     expect(resolveRoute('#/run')).toBe('run');
     expect(resolveRoute('#/results')).toBe('results');
     expect(resolveRoute('#/codegen')).toBe('codegen');
@@ -49,6 +57,7 @@ describe('页面路由', () => {
     expect(routeHash('local-params')).toBe('#/local-params');
     expect(routeHash('signals')).toBe('#/signals');
     expect(routeHash('model')).toBe('#/model');
+    expect(routeHash('library')).toBe('#/library');
     expect(routeHash('run')).toBe('#/run');
     expect(routeHash('results')).toBe('#/results');
     expect(routeHash('codegen')).toBe('#/codegen');
@@ -57,6 +66,7 @@ describe('页面路由', () => {
     expect(primaryRouteOf('local-params')).toBe('model');
     expect(primaryRouteOf('signals')).toBe('model');
     expect(primaryRouteOf('model')).toBe('model');
+    expect(primaryRouteOf('library')).toBe('library');
     expect(primaryRouteOf('run')).toBe('run');
     expect(primaryRouteOf('results')).toBe('results');
     expect(primaryRouteOf('codegen')).toBe('codegen');
@@ -65,6 +75,7 @@ describe('页面路由', () => {
     expect(isModelGroupRoute('params')).toBe(true);
     expect(isModelGroupRoute('local-params')).toBe(true);
     expect(isModelGroupRoute('signals')).toBe(true);
+    expect(isModelGroupRoute('library')).toBe(false);
     expect(isModelGroupRoute('run')).toBe(false);
     expect(isModelGroupRoute('results')).toBe(false);
     expect(isModelGroupRoute('codegen')).toBe(false);

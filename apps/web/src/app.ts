@@ -69,9 +69,11 @@ import {
   type RouteStore,
 } from './route';
 import {
+  collectDefinitionClosure,
   createAppStore,
   createScopeStore,
   getAppStore,
+  insertLibraryAssetCommand,
   selectionStore,
   validatePortLabelName,
   type AppStoreHandle,
@@ -114,6 +116,8 @@ import { ParamsPage } from './pages/ParamsPage';
 import { LocalParamsPage } from './pages/LocalParamsPage';
 import { SignalsPage } from './pages/SignalsPage';
 import { CodegenPage } from './pages/CodegenPage';
+import { LibraryPage, type LibraryPageProps } from './pages/LibraryPage';
+import type { LibraryAssetRecord, LibraryAssetSummary } from './ui/library/types';
 import {
   createCodegenStore,
   type CodegenFile,
@@ -203,6 +207,18 @@ export interface AppServices {
   generateCode(): Promise<boolean>;
   /** 下载代码生成产物（省略文件名时下载全部文件） */
   downloadCodegenFile(name?: string): boolean;
+  /** 模型库：同源 /api/library CRUD 与放置/加载/收藏，失败经 notice 提示并抛出 */
+  listLibraryAssets(): Promise<LibraryAssetSummary[]>;
+  getLibraryAsset(id: string): Promise<LibraryAssetRecord>;
+  createLibraryAsset(record: LibraryAssetRecord): Promise<LibraryAssetRecord>;
+  updateLibraryAsset(id: string, record: LibraryAssetRecord): Promise<LibraryAssetRecord>;
+  deleteLibraryAsset(id: string): Promise<void>;
+  /** 放置子模块资产：插入独立定义树与实例，切回建模页并选中新实例 */
+  placeLibraryAsset(id: string): Promise<void>;
+  /** 加载模板资产：整份文档替换当前工程并切回建模页 */
+  loadTemplateAsset(id: string): Promise<void>;
+  /** 将当前选中模块打包为子模块定义并保存为模型库资产 */
+  saveSelectionAsAsset(name: string, category?: string): Promise<LibraryAssetRecord>;
   dispose(): void;
 }
 
@@ -1394,6 +1410,195 @@ export function createAppServices(
 
   /* ----------------------------- 模型库 API ----------------------------- */
 
+  /** 同源 /api/library 请求：HTTP 错误拆出 body.error，失败一律抛出 */
+  const libraryFetch = async <T>(url: string, init?: RequestInit): Promise<T> => {
+    const fetchFn = (globalThis as { fetch?: typeof fetch }).fetch;
+    if (typeof fetchFn !== 'function') throw new Error('当前环境不支持模型库请求');
+    const response = await fetchFn(url, init);
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const payload = (await response.json()) as { error?: unknown };
+        if (typeof payload?.error === 'string') detail = payload.error;
+      } catch {
+        // 忽略响应体解析失败，仅报状态码
+      }
+      throw new Error(`HTTP ${String(response.status)}${detail ? `：${detail}` : ''}`);
+    }
+    return (await response.json()) as T;
+  };
+
+  /** 统一经 notice 给出明确提示；不吞异常，调用方仍可感知失败 */
+  const libraryAction = async <T>(action: string, run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      showNotice(`${action}失败：${message}`);
+      throw error;
+    }
+  };
+
+  const listLibraryAssets = (): Promise<LibraryAssetSummary[]> =>
+    libraryAction('读取模型库', async () => {
+      const body = await libraryFetch<{ assets?: unknown }>('/api/library');
+      return Array.isArray(body?.assets) ? (body.assets as LibraryAssetSummary[]) : [];
+    });
+
+  const getLibraryAsset = (id: string): Promise<LibraryAssetRecord> =>
+    libraryAction('读取模型库资产', () =>
+      libraryFetch<LibraryAssetRecord>(`/api/library/${encodeURIComponent(id)}`),
+    );
+
+  const createLibraryAsset = (record: LibraryAssetRecord): Promise<LibraryAssetRecord> =>
+    libraryAction('创建模型库资产', () =>
+      libraryFetch<LibraryAssetRecord>('/api/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      }),
+    );
+
+  const updateLibraryAsset = (id: string, record: LibraryAssetRecord): Promise<LibraryAssetRecord> =>
+    libraryAction('更新模型库资产', () =>
+      libraryFetch<LibraryAssetRecord>(`/api/library/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      }),
+    );
+
+  const deleteLibraryAsset = (id: string): Promise<void> =>
+    libraryAction('删除模型库资产', async () => {
+      await libraryFetch<unknown>(`/api/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    });
+
+  const placeLibraryAsset = async (id: string): Promise<void> => {
+    await libraryAction('放置模型库子模块', async () => {
+      const asset = await libraryFetch<LibraryAssetRecord>(`/api/library/${encodeURIComponent(id)}`);
+      if (asset.kind !== 'subsystem') {
+        throw new Error(`资产「${asset.name ?? id}」不是子模块`);
+      }
+      if (!asset.definition || !Array.isArray(asset.definition.blocks)) {
+        throw new Error(`资产「${asset.name ?? id}」缺少子模块定义`);
+      }
+      const current = store.getDocument();
+      const instanceId = nextBlockId('Subsystem', current);
+      const usedDefs = new Set<string>([
+        ...Object.keys(current.semantic.subsystems ?? {}),
+        ...Object.keys(current.view?.subsystems ?? {}),
+      ]);
+      let defIndex = 1;
+      while (usedDefs.has(`sub-${String(defIndex)}`)) defIndex += 1;
+      const definitionId = `sub-${String(defIndex)}`;
+      store.dispatch(
+        insertLibraryAssetCommand(
+          {
+            definition: asset.definition,
+            ...(asset.view ? { view: asset.view } : {}),
+            ...(asset.document ? { document: asset.document } : {}),
+            ...(asset.name ? { name: asset.name } : {}),
+            instanceId,
+            definitionId,
+          },
+          currentScopeId(),
+        ),
+      );
+      route.set('model');
+      syncSelection([instanceId]);
+      clearNotice();
+    });
+  };
+
+  const loadTemplateAsset = async (id: string): Promise<void> => {
+    await libraryAction('加载模型库模板', async () => {
+      const asset = await libraryFetch<LibraryAssetRecord>(`/api/library/${encodeURIComponent(id)}`);
+      if (asset.kind !== 'template') {
+        throw new Error(`资产「${asset.name ?? id}」不是模板`);
+      }
+      if (!asset.document?.semantic || !Array.isArray(asset.document.semantic.blocks)) {
+        throw new Error(`资产「${asset.name ?? id}」缺少模板文档`);
+      }
+      loadProject(asset.document);
+      route.set('model');
+    });
+  };
+
+  const saveSelectionAsAsset = async (name: string, category?: string): Promise<LibraryAssetRecord> =>
+    await libraryAction('保存选中模块为资产', async () => {
+      const trimmed = typeof name === 'string' ? name.trim() : '';
+      if (!trimmed) throw new Error('资产名称不能为空');
+      const document = store.getDocument();
+      const projection = currentProjection(document);
+      const selectedIds = selectionStore.getState().selectedIds;
+      if (selectedIds.length === 0) throw new Error('请先选择要保存为资产的模块');
+      const selected = selectedIds
+        .map((blockId) => projection.blocks.find((block) => block.id === blockId))
+        .filter((block): block is SemanticBlock => block !== undefined);
+      if (selected.length === 0) throw new Error('请先选择要保存为资产的模块');
+      if (selected.some((block) => block.type === 'Inport' || block.type === 'Outport')) {
+        throw new Error('输入/输出标签不能打包为子模块');
+      }
+      const usedDefs = new Set(Object.keys(document.semantic.subsystems ?? {}));
+      let index = 1;
+      while (usedDefs.has(`sub-${String(index)}`)) index += 1;
+      const definitionId = `sub-${String(index)}`;
+      const instanceId = nextBlockId('Subsystem', document);
+      const defId = projection.definitionId;
+      // 复用 pack-subsystem 命令逻辑，在临时 store 中演算打包结果，不改动当前工程与撤销历史
+      const scratch = createAppStore(document);
+      scratch.dispatch({
+        kind: 'pack-subsystem',
+        target: 'both',
+        payload: {
+          ids: selected.map((block) => block.id),
+          definitionId,
+          instanceId,
+          name: trimmed,
+        },
+        ...(defId !== undefined ? { scope: defId } : {}),
+      });
+      const packed = scratch.getDocument();
+      const definition = packed.semantic.subsystems?.[definitionId];
+      if (!definition) throw new Error('打包子模块失败');
+      const view = packed.view?.subsystems?.[definitionId];
+      const nestedIds = collectDefinitionClosure(packed, definitionId).filter(
+        (candidate) => candidate !== definitionId,
+      );
+      const nestedDefs: Record<string, SubsystemDef> = {};
+      const nestedViews: Record<string, View> = {};
+      for (const nestedId of nestedIds) {
+        const nested = packed.semantic.subsystems?.[nestedId];
+        if (nested) nestedDefs[nestedId] = nested;
+        const nestedView = packed.view?.subsystems?.[nestedId];
+        if (nestedView) nestedViews[nestedId] = nestedView;
+      }
+      const id = `sub_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const record: LibraryAssetRecord = {
+        schemaVersion: 1,
+        id,
+        kind: 'subsystem',
+        name: trimmed,
+        ...(category && category.trim() !== '' ? { category: category.trim() } : {}),
+        definition: { ...definition, name: trimmed },
+        ...(view ? { view } : {}),
+        ...(nestedIds.length > 0
+          ? {
+              document: {
+                ...packed,
+                semantic: { ...packed.semantic, subsystems: nestedDefs },
+                view: { ...packed.view, subsystems: nestedViews },
+              },
+            }
+          : {}),
+      };
+      return await libraryFetch<LibraryAssetRecord>('/api/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(record),
+      });
+    });
+
   return {
     registry,
     store,
@@ -1499,6 +1704,14 @@ export function createAppServices(
     updateCodegenConfig,
     generateCode,
     downloadCodegenFile,
+    listLibraryAssets,
+    getLibraryAsset,
+    createLibraryAsset,
+    updateLibraryAsset,
+    deleteLibraryAsset,
+    placeLibraryAsset,
+    loadTemplateAsset,
+    saveSelectionAsAsset,
     route,
     dispose() {
       clearNoticeTimer();
@@ -3013,6 +3226,16 @@ export function AppView(props: { services: AppServices }): ReactElement {
   const needsCompile = useSyncExternalStore(services.store.subscribe, services.store.needsCompile);
   const route = useRoute(services);
   const [saveAsOpen, setSaveAsOpen] = useState(false);
+  const libraryPageProps: LibraryPageProps = {
+    listAssets: services.listLibraryAssets,
+    getAsset: services.getLibraryAsset,
+    createAsset: services.createLibraryAsset,
+    updateAsset: services.updateLibraryAsset,
+    deleteAsset: services.deleteLibraryAsset,
+    placeSubsystem: services.placeLibraryAsset,
+    loadTemplate: services.loadTemplateAsset,
+    saveSelectionAsAsset: services.saveSelectionAsAsset,
+  };
   return createElement(
     'div',
     {
@@ -3033,6 +3256,8 @@ export function AppView(props: { services: AppServices }): ReactElement {
       : null,
     route === 'model'
       ? createElement(ModelPage, { services })
+      : route === 'library'
+        ? createElement(LibraryPage, libraryPageProps)
         : route === 'params'
           ? createElement(ParamsPage, { store: services.store })
           : route === 'local-params'

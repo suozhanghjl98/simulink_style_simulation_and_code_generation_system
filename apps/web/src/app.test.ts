@@ -146,7 +146,7 @@ describe('T27 装配层接线', () => {
     }
   });
 
-  it('createApp 装配出四个独立页面：建模 / 仿真操作 / 结果展示 / 代码生成', async () => {
+  it('createApp 装配出五个独立页面：建模 / 模型库 / 仿真操作 / 结果展示 / 代码生成', async () => {
     document.body.replaceChildren();
     const root = document.createElement('div');
     root.id = 'root';
@@ -164,7 +164,8 @@ describe('T27 装配层接线', () => {
     try {
       expect(q('[data-testid="app-root"]')).not.toBeNull();
       expect(q('[data-testid="app-nav"] a')).not.toBeNull();
-      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(4);
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(5);
+      expect(q('[data-testid="nav-library"]')?.textContent).toBe('模型库');
 
       // 建模页：块库 / 画布 / 检查器，且不混入另外两页的面板
       expect(q('[data-testid="page-model"]')).not.toBeNull();
@@ -1625,7 +1626,7 @@ describe('工程保存与加载', () => {
       expect(input?.getAttribute('type')).toBe('file');
       expect(input?.getAttribute('accept')).toBe('.json,application/json');
       expect(input?.style.display).toBe('none');
-      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(4);
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(5);
 
       const clickSpy = vi.spyOn(input!, 'click').mockImplementation(() => undefined);
       await fireClick(q('[data-testid="load-project-button"]'));
@@ -2249,6 +2250,271 @@ describe('多选整体编辑：整组删除 / 整组复制（工具条与快捷�
         app.undo();
       });
       expect(app.store.getDocument()).toEqual(initial);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('模型库接线与 API 委派', () => {
+  const subsystemAsset = {
+    schemaVersion: 1,
+    id: 'sub_demo',
+    kind: 'subsystem',
+    name: '演示子模块',
+    definition: {
+      name: '演示子模块',
+      blocks: [
+        { id: 'in1', type: 'Inport', params: { name: 'u' } },
+        { id: 'g1', type: 'Compute', params: { body: 'def f(u):\n    return u * 2' } },
+        { id: 'out1', type: 'Outport', params: { name: 'y' } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 'in1', port: 'y' }, to: { block: 'g1', port: 'u' } },
+        { id: 'l2', from: { block: 'g1', port: 'y' }, to: { block: 'out1', port: 'u' } },
+      ],
+    },
+    view: {
+      nodes: [
+        { id: 'in1', x: 0, y: 45, w: 120, h: 30 },
+        { id: 'g1', x: 160, y: 20, w: 160, h: 80 },
+        { id: 'out1', x: 360, y: 45, w: 120, h: 30 },
+      ],
+      edges: [{ id: 'l1' }, { id: 'l2' }],
+      annotations: [],
+    },
+  };
+  const templateAsset = {
+    schemaVersion: 1,
+    id: 'tpl_demo',
+    kind: 'template',
+    name: '模板工程',
+    document: {
+      ...emptyModelDocument(),
+      name: '模板工程',
+      semantic: {
+        ...emptyModelDocument().semantic,
+        blocks: [{ id: 'tpl_b1', type: 'Compute', params: { body: 'def f(u):\n    return u' } }],
+      },
+    },
+  };
+
+  interface MockResponse {
+    status?: number;
+    body: unknown;
+  }
+  function stubLibraryFetch(handler: (url: string, init?: RequestInit) => MockResponse) {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      const result = handler(url, init);
+      const status = result.status ?? 200;
+      return {
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => result.body,
+      } as unknown as Response;
+    });
+    vi.stubGlobal('fetch', fn);
+    return calls;
+  }
+
+  it('#/library 渲染 LibraryPage 并通过同源 /api/library 委派 CRUD；失败经 notice 提示且不吞异常', async () => {
+    let failList = false;
+    const calls = stubLibraryFetch((url, init) => {
+      if (url === '/api/library' && (!init?.method || init.method === 'GET')) {
+        if (failList) return { status: 500, body: { error: '后端异常' } };
+        return {
+          body: {
+            assets: [
+              {
+                id: 'sub_demo',
+                kind: 'subsystem',
+                name: '演示子模块',
+                blocks: 3,
+                lines: 2,
+                ports: ['in:u', 'out:y'],
+                parameters: 0,
+                validation: { ok: true, diagnostics: [] },
+              },
+            ],
+          },
+        };
+      }
+      if (url === '/api/library' && init?.method === 'POST') return { status: 201, body: subsystemAsset };
+      if (url === '/api/library/sub_demo' && init?.method === 'PUT') return { body: subsystemAsset };
+      if (url === '/api/library/sub_demo' && init?.method === 'DELETE') return { body: { ok: true } };
+      if (url === '/api/library/sub_demo') return { body: subsystemAsset };
+      return { status: 500, body: { error: '后端异常' } };
+    });
+    const { app, q, dispose } = await mountApp();
+    try {
+      await act(async () => { app.route.set('library'); });
+      expect(q('[data-testid="app-root"]')?.getAttribute('data-page')).toBe('library');
+      expect(q('[data-testid="page-library"]')).not.toBeNull();
+      expect(q('[data-testid="nav-library"]')?.getAttribute('aria-current')).toBe('page');
+      expect(q('[data-testid="editor-canvas"]')).toBeNull();
+      expect(q('[data-testid="lib-item-name"]')?.textContent).toBe('演示子模块');
+      expect(calls[0]?.url).toBe('/api/library');
+
+      await act(async () => {
+        expect(await app.getLibraryAsset('sub_demo')).toMatchObject({ id: 'sub_demo', kind: 'subsystem' });
+        expect(await app.createLibraryAsset(subsystemAsset as never)).toMatchObject({ id: 'sub_demo' });
+        expect(await app.updateLibraryAsset('sub_demo', subsystemAsset as never)).toMatchObject({ id: 'sub_demo' });
+        await app.deleteLibraryAsset('sub_demo');
+      });
+      const requests = calls.map((call) => `${call.init?.method ?? 'GET'} ${call.url}`);
+      expect(requests).toContain('GET /api/library/sub_demo');
+      expect(requests).toContain('POST /api/library');
+      expect(requests).toContain('PUT /api/library/sub_demo');
+      expect(requests).toContain('DELETE /api/library/sub_demo');
+
+      failList = true;
+      await act(async () => {
+        await expect(app.listLibraryAssets()).rejects.toThrow(/HTTP 500：后端异常/);
+      });
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('读取模型库失败：HTTP 500：后端异常');
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('placeLibraryAsset 放置独立定义树、切回建模页并选中新实例，不触发编译/运行', async () => {
+    const calls = stubLibraryFetch(() => ({ body: subsystemAsset }));
+    const store = createAppStore();
+    const { app, q, dispose } = await mountApp({ store });
+    try {
+      await act(async () => { app.route.set('model'); });
+      calls.length = 0;
+      const before = structuredClone(store.getDocument());
+      await act(async () => { await app.placeLibraryAsset('sub_demo'); });
+      expect(app.route.get()).toBe('model');
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
+      expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-1']);
+      const doc = store.getDocument();
+      expect(doc.semantic.blocks).toHaveLength(1);
+      expect(doc.semantic.blocks[0]).toMatchObject({
+        id: 'Subsystem-1',
+        type: 'Subsystem',
+        params: { definition: 'sub-1' },
+      });
+      expect(doc.semantic.subsystems?.['sub-1']?.name).toBe('演示子模块');
+      expect(doc.semantic.subsystems?.['sub-1']?.blocks.map((b) => b.id)).toEqual([
+        'Subsystem-1/in1',
+        'Subsystem-1/g1',
+        'Subsystem-1/out1',
+      ]);
+      expect(doc.view?.nodes?.find((n) => n.id === 'Subsystem-1')?.label).toBe('演示子模块');
+      expect(doc.view?.subsystems?.['sub-1']?.nodes).toHaveLength(3);
+      expect(calls).toEqual([{ url: '/api/library/sub_demo', init: undefined }]);
+      expect(app.modelUi.getState().compile).toBe('dirty');
+
+      await act(async () => { app.undo(); });
+      expect(store.getDocument()).toEqual(before);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('loadTemplateAsset 替换当前工程并切回建模页，不触发编译/运行', async () => {
+    const calls = stubLibraryFetch(() => ({ body: templateAsset }));
+    const store = createAppStore();
+    const { app, q, dispose } = await mountApp({ store });
+    try {
+      await act(async () => { app.route.set('library'); });
+      await act(async () => { await app.loadTemplateAsset('tpl_demo'); });
+      expect(app.route.get()).toBe('model');
+      expect(q('[data-testid="page-library"]')).toBeNull();
+      expect(store.getDocument().name).toBe('模板工程');
+      expect(store.getDocument().semantic.blocks.map((b) => b.id)).toEqual(['tpl_b1']);
+      expect(calls.map((call) => call.url)).toEqual(['/api/library', '/api/library/tpl_demo']);
+      expect(app.modelUi.getState().compile).toBe('dirty');
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('saveSelectionAsAsset 复用打包命令生成定义与视图并 POST /api/library，不改动当前工程', async () => {
+    const base = emptyModelDocument();
+    const doc: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'src', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+          { id: 'b1', type: 'Compute', params: { body: 'def f(u):\n    return u * 2' } },
+          { id: 'b2', type: 'Compute', params: { body: 'def f(u):\n    return u + 1' } },
+          { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        ],
+        lines: [
+          { id: 'l0', from: { block: 'src', port: 'y' }, to: { block: 'b1', port: 'u' } },
+          { id: 'l1', from: { block: 'b1', port: 'y' }, to: { block: 'b2', port: 'u' } },
+          { id: 'l2', from: { block: 'b2', port: 'y' }, to: { block: 'dst', port: 'u' } },
+        ],
+      },
+      view: {
+        nodes: [
+          { id: 'src', x: -160, y: 40, w: 160, h: 80 },
+          { id: 'b1', x: 40, y: 40, w: 160, h: 80 },
+          { id: 'b2', x: 240, y: 40, w: 160, h: 80 },
+          { id: 'dst', x: 440, y: 40, w: 160, h: 80 },
+        ],
+        edges: [{ id: 'l0' }, { id: 'l1' }, { id: 'l2' }],
+        annotations: [],
+      },
+    };
+    const calls = stubLibraryFetch(() => ({ status: 201, body: subsystemAsset }));
+    const store = createAppStore(doc);
+    const { app, dispose } = await mountApp({ store });
+    try {
+      await act(async () => { app.route.set('model'); });
+      calls.length = 0;
+      const before = structuredClone(store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection(['b1', 'b2'], []);
+      });
+      let created: Awaited<ReturnType<typeof app.saveSelectionAsAsset>> | undefined;
+      await act(async () => {
+        created = await app.saveSelectionAsAsset('我的收藏', '测试分类');
+      });
+      expect(created).toMatchObject({ id: 'sub_demo' });
+      expect(created).toBeDefined();
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.url).toBe('/api/library');
+      expect(calls[0]?.init?.method).toBe('POST');
+      const body = JSON.parse(String(calls[0]?.init?.body)) as Record<string, unknown>;
+      expect(body).toMatchObject({ schemaVersion: 1, kind: 'subsystem', name: '我的收藏', category: '测试分类' });
+      const definition = body.definition as { blocks: Array<{ type: string }>; lines: unknown[] };
+      expect(definition.blocks.map((b) => b.type).sort()).toEqual(['Compute', 'Compute', 'Inport', 'Outport']);
+      expect(body.view).toBeDefined();
+      // 打包仅在临时 store 演算：当前文档与撤销历史不变
+      expect(store.getDocument()).toEqual(before);
+      expect(store.getHistory().undo).toHaveLength(0);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('放置非子模块资产或加载非模板资产时给出 notice 并抛出，不改动文档', async () => {
+    stubLibraryFetch(() => ({ body: templateAsset }));
+    const store = createAppStore();
+    const { app, q, dispose } = await mountApp({ store });
+    try {
+      const before = structuredClone(store.getDocument());
+      await act(async () => {
+        await expect(app.placeLibraryAsset('tpl_demo')).rejects.toThrow(/不是子模块/);
+      });
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('放置模型库子模块失败');
+      expect(store.getDocument()).toEqual(before);
+      await act(async () => {
+        await expect(app.loadTemplateAsset('tpl_demo')).resolves.toBeUndefined();
+      });
+      stubLibraryFetch(() => ({ body: subsystemAsset }));
+      await act(async () => {
+        await expect(app.loadTemplateAsset('sub_demo')).rejects.toThrow(/不是模板/);
+      });
+      expect(store.getDocument().name).toBe('模板工程');
     } finally {
       await dispose();
     }

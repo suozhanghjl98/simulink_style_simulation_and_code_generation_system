@@ -1,4 +1,6 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -437,5 +439,145 @@ describe('T16 生命周期', () => {
     expect(api.runJobs.list()).toEqual([]);
     expect(runtime.closed).toBe(true);
     await expect(fetch(`${url}/health`)).rejects.toThrow();
+  });
+});
+
+describe('同源模型库 HTTP API', () => {
+  const tempDirs: string[] = [];
+
+  const freshLibraryDir = (): string => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ode-library-api-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const asset = {
+    schemaVersion: 1,
+    id: 'sub_pi_controller',
+    kind: 'subsystem',
+    name: 'PI Controller',
+    description: '离散 PI 控制器',
+    category: 'control',
+    tags: ['pi'],
+    definition: {
+      parameters: { kp: { type: 'defaultFloat', default: 1 } },
+      blocks: [
+        { id: 'i1', type: 'Inport', params: { name: 'r' } },
+        { id: 'o1', type: 'Outport', params: { name: 'u' } },
+      ],
+      lines: [],
+    },
+    view: { nodes: [{ id: 'i1', x: 10, y: 20 }] },
+  };
+
+  it('GET/POST/PUT/DELETE 通过 app.inject 完成 CRUD 并落盘', async () => {
+    const libraryDir = freshLibraryDir();
+    server = await createApiServer({ libraryDir });
+    const app = server.app;
+
+    const empty = await app.inject({ method: 'GET', url: '/api/library' });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({ assets: [] });
+
+    const created = await app.inject({ method: 'POST', url: '/api/library', payload: asset });
+    expect(created.statusCode).toBe(201);
+    const record = created.json<{ id: string; createdAt: string; updatedAt: string }>();
+    expect(record.id).toBe('sub_pi_controller');
+    expect(record.createdAt).toBeTruthy();
+    expect(record.updatedAt).toBe(record.createdAt);
+    expect(readFileSync(path.join(libraryDir, 'sub_pi_controller.json'), 'utf8')).toContain('PI Controller');
+
+    const detail = await app.inject({ method: 'GET', url: '/api/library/sub_pi_controller' });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toEqual(record);
+
+    const list = await app.inject({ method: 'GET', url: '/api/library' });
+    expect(list.json().assets).toEqual([{
+      id: 'sub_pi_controller',
+      kind: 'subsystem',
+      name: 'PI Controller',
+      description: '离散 PI 控制器',
+      category: 'control',
+      tags: ['pi'],
+      blocks: 2,
+      lines: 0,
+      ports: ['in:r', 'out:u'],
+      parameters: 1,
+      updatedAt: record.updatedAt,
+      validation: { ok: true, diagnostics: [] },
+    }]);
+
+    const updated = await app.inject({
+      method: 'PUT',
+      url: '/api/library/sub_pi_controller',
+      payload: { ...asset, name: 'PI Controller v2' },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().name).toBe('PI Controller v2');
+    expect(updated.json().createdAt).toBe(record.createdAt);
+
+    const removed = await app.inject({ method: 'DELETE', url: '/api/library/sub_pi_controller' });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toEqual({ ok: true });
+    expect((await app.inject({ method: 'GET', url: '/api/library/sub_pi_controller' })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/api/library' })).json()).toEqual({ assets: [] });
+  });
+
+  it('非法请求返回 400 + error，未找到返回 404', async () => {
+    const libraryDir = freshLibraryDir();
+    server = await createApiServer({ libraryDir });
+    const app = server.app;
+
+    const badPost = await app.inject({ method: 'POST', url: '/api/library', payload: { id: 'x' } });
+    expect(badPost.statusCode).toBe(400);
+    expect(badPost.json().error).toMatch(/schemaVersion/);
+
+    const badKind = await app.inject({
+      method: 'POST',
+      url: '/api/library',
+      payload: { ...asset, kind: 'unknown' },
+    });
+    expect(badKind.statusCode).toBe(400);
+    expect(badKind.json().error).toMatch(/kind/);
+
+    const badPut = await app.inject({
+      method: 'PUT',
+      url: '/api/library/sub_pi_controller',
+      payload: { ...asset, definition: { blocks: [] } },
+    });
+    expect(badPut.statusCode).toBe(400);
+    expect(badPut.json().error).toMatch(/definition\.lines/);
+
+    for (const method of ['GET', 'PUT', 'DELETE'] as const) {
+      const traversal = await app.inject({
+        method,
+        url: `/api/library/${encodeURIComponent('../evil')}`,
+        ...(method === 'PUT' ? { payload: asset } : {}),
+      });
+      expect(traversal.statusCode).toBe(400);
+      expect(traversal.json().error).toMatch(/invalid library asset id/);
+    }
+    const slash = await app.inject({ method: 'GET', url: '/api/library/a/b' });
+    expect(slash.statusCode).toBe(400);
+
+    expect((await app.inject({ method: 'GET', url: '/api/library/not_found' })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'DELETE', url: '/api/library/not_found' })).statusCode).toBe(404);
+    expect(readdirSync(libraryDir)).toEqual([]);
+
+    // 损坏 JSON 在列表里给出诊断，不阻断其余资产
+    writeFileSync(path.join(libraryDir, 'sub_broken.json'), '{ broken');
+    await app.inject({ method: 'POST', url: '/api/library', payload: asset });
+    const list = await app.inject({ method: 'GET', url: '/api/library' });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().assets).toHaveLength(2);
+    expect(list.json().assets[0].validation.ok).toBe(false);
+    expect(list.json().assets[1].validation.ok).toBe(true);
   });
 });
