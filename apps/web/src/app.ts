@@ -1097,7 +1097,11 @@ export function createAppServices(
     clearNotice();
   };
 
-  /** 将指定信号线拆分为一对 local Goto/From（源 → Goto 与 From → 目标，一步撤销） */
+  /**
+   * 将选中信号线及其当前层级内同源（同一源模块 + 同一输出端口）的所有连线拆分为
+   * 1 个共享 local Goto + 每条原线各 1 个 From（共用 tag），一步撤销。
+   * Goto 编译器约束为单入，故同源输入线合并为 1 条（属性取选中线）。
+   */
   const splitEdge = (edgeId: string): boolean => {
     clearNotice();
     const document = store.getDocument();
@@ -1108,8 +1112,25 @@ export function createAppServices(
     const fromPort = registry.get('From')?.ports.find((port) => port.direction === 'out')?.name;
     if (!gotoPort || !fromPort) return false;
 
-    const gotoId = nextBlockId('Goto', document);
-    const fromId = nextBlockId('From', document);
+    // 选中线排首位（其 signal/type/dimension 决定共享 Goto 输入形状），其余同源线保持原顺序
+    const coSourceLines = [
+      line,
+      ...projection.lines.filter((item) =>
+        item.id !== edgeId &&
+        item.from?.block === line.from.block &&
+        item.from?.port === line.from.port &&
+        item.to?.block,
+      ),
+    ];
+    const usedBlockIdsSet = new Set<string>(usedBlockIds(document));
+    const nextBlockIdIn = (prefix: string): string => {
+      let index = 1;
+      while (usedBlockIdsSet.has(`${prefix}-${String(index)}`)) index += 1;
+      const id = `${prefix}-${String(index)}`;
+      usedBlockIdsSet.add(id);
+      return id;
+    };
+    const gotoId = nextBlockIdIn('Goto');
     const usedLineIds = new Set<string>([
       ...projection.lines.map((item) => item.id),
       ...(projection.view?.edges ?? []).map((edge) => edge.id),
@@ -1123,9 +1144,8 @@ export function createAppServices(
     };
     const tag = nextSplitTag(document);
 
-    // 沿原连线折线路径的 1/3 与 2/3 处放置薄型 Goto/From；碰撞时按最近空闲网格位避让
+    // 沿各原连线折线路径的 1/3 与 2/3 处放置薄型 Goto/From；碰撞时按最近空闲网格位避让
     const canvas = adapter.getCanvas();
-    const canvasEdge = canvas.edges.find((item) => item.id === edgeId);
     const size = defaultNodeSize('Goto');
     const occupied: RectLike[] = canvas.nodes.map((node) => ({
       x: node.x,
@@ -1134,26 +1154,32 @@ export function createAppServices(
       h: node.h ?? DEFAULT_NODE_HEIGHT,
     }));
     const sourceNode = canvas.nodes.find((node) => node.id === line.from.block);
-    const targetNode = canvas.nodes.find((node) => node.id === line.to.block);
     const sourceAnchor = sourceNode ? nodePortAnchors(sourceNode)[line.from.port] : undefined;
-    const targetAnchor = targetNode ? nodePortAnchors(targetNode)[line.to.port] : undefined;
     const start: [number, number] = sourceNode
       ? [sourceNode.x + (sourceAnchor?.x ?? (sourceNode.w ?? DEFAULT_NODE_WIDTH) / 2),
          sourceNode.y + (sourceAnchor?.y ?? (sourceNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
       : [0, 0];
-    const end: [number, number] = targetNode
-      ? [targetNode.x + (targetAnchor?.x ?? (targetNode.w ?? DEFAULT_NODE_WIDTH) / 2),
-         targetNode.y + (targetAnchor?.y ?? (targetNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
-      : [400, 0];
-    const path: Array<[number, number]> = [start, ...(canvasEdge?.points ?? []), end];
-    const segmentLengths: number[] = [];
-    let totalLength = 0;
-    for (let i = 1; i < path.length; i += 1) {
-      const length = Math.hypot(path[i]![0] - path[i - 1]![0], path[i]![1] - path[i - 1]![1]);
-      segmentLengths.push(length);
-      totalLength += length;
-    }
-    const pointAt = (ratio: number): { x: number; y: number } => {
+    const pathPointAt = (
+      targetLine: (typeof coSourceLines)[number],
+      ratio: number,
+    ): { x: number; y: number } => {
+      const canvasEdge = canvas.edges.find((item) => item.id === targetLine.id);
+      const targetNode = canvas.nodes.find((node) => node.id === targetLine.to.block);
+      const targetAnchor = targetNode
+        ? nodePortAnchors(targetNode)[targetLine.to.port]
+        : undefined;
+      const end: [number, number] = targetNode
+        ? [targetNode.x + (targetAnchor?.x ?? (targetNode.w ?? DEFAULT_NODE_WIDTH) / 2),
+           targetNode.y + (targetAnchor?.y ?? (targetNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
+        : [400, 0];
+      const path: Array<[number, number]> = [start, ...(canvasEdge?.points ?? []), end];
+      const segmentLengths: number[] = [];
+      let totalLength = 0;
+      for (let i = 1; i < path.length; i += 1) {
+        const length = Math.hypot(path[i]![0] - path[i - 1]![0], path[i]![1] - path[i - 1]![1]);
+        segmentLengths.push(length);
+        totalLength += length;
+      }
       let remaining = totalLength * ratio;
       for (let i = 0; i < segmentLengths.length; i += 1) {
         const length = segmentLengths[i]!;
@@ -1168,8 +1194,8 @@ export function createAppServices(
       }
       return { x: start[0], y: start[1] };
     };
-    const placeThin = (ratio: number): { x: number; y: number; w: number; h: number } => {
-      const point = pointAt(ratio);
+    const placeThin = (targetLine: (typeof coSourceLines)[number], ratio: number) => {
+      const point = pathPointAt(targetLine, ratio);
       const desired = thinNodeRect({
         x: point.x - size.w / 2,
         y: point.y - size.h / 2,
@@ -1188,27 +1214,29 @@ export function createAppServices(
       occupied.push(rect);
       return rect;
     };
-    const gotoNode = placeThin(1 / 3);
-    const fromNode = placeThin(2 / 3);
+    const gotoNode = placeThin(line, 1 / 3);
+    const items = coSourceLines.map((targetLine) => ({
+      edgeId: targetLine.id,
+      fromId: nextBlockIdIn('From'),
+      outputLineId: nextLineId('line'),
+      fromNode: placeThin(targetLine, 2 / 3),
+    }));
 
     store.dispatch({
       kind: 'split-edge',
       target: 'both',
       payload: {
-        edgeId,
         gotoId,
-        fromId,
         tag,
         gotoPort,
         fromPort,
         inputLineId: nextLineId('line'),
-        outputLineId: nextLineId('line'),
         gotoNode,
-        fromNode,
+        items,
       },
       ...(projection.definitionId !== undefined ? { scope: projection.definitionId } : {}),
     });
-    syncSelection([gotoId, fromId]);
+    syncSelection([gotoId, ...items.map((item) => item.fromId)]);
     clearNotice();
     return true;
   };
@@ -2116,7 +2144,7 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         type: 'button',
         'data-testid': 'split-edge-button',
         disabled: !canSplitEdge,
-        title: '将选中的一条信号线拆分为局部 Goto / From',
+        title: '将选中信号线及同层级同源的所有连线拆分为一个局部 Goto 与各自的 From',
         onClick: () => services.splitEdge(selectionStore.getState().selectedEdgeIds[0] ?? ''),
       },
       '拆分为 Goto/From',

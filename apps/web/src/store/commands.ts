@@ -1115,57 +1115,128 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         break;
       }
       case 'split-edge': {
-        // 选中一条连线拆分为 local Goto + From：
-        // 源端 → Goto.u 与 From.y → 目标端，替换语义连线/视图边并插入两个薄型块，
+        // 将选中信号线及其同层级同源（同一 from.block + from.port）的所有连线拆分为
+        // 1 个共享 local Goto + 每条原线各 1 个 From（共用同一 tag）：
+        // 合并后的 源 → Goto.u，以及每条 From.y → 各自原目标。
+        // 编译器对 Goto 施加单入约束，故同源输入线合并为 1 条；
         // 全部在同一 recipe 内完成，一步撤销即可完整还原。
         if (!sem || !view) break;
-        const edgeId = stringField(payload, 'edgeId', 'id', 'lineId') ?? '';
-        const gotoId = stringField(payload, 'gotoId') ?? '';
-        const fromId = stringField(payload, 'fromId') ?? '';
         const tag = stringField(payload, 'tag')?.trim() ?? '';
+        const gotoId = stringField(payload, 'gotoId') ?? '';
         const gotoPort = stringField(payload, 'gotoPort') ?? '';
         const fromPort = stringField(payload, 'fromPort') ?? '';
         const inputLineId = stringField(payload, 'inputLineId') ?? '';
-        const outputLineId = stringField(payload, 'outputLineId') ?? '';
         const gotoNode = recordField(payload, 'gotoNode');
-        const fromNode = recordField(payload, 'fromNode');
+        const rawItems = asArray(payload.items);
+        const singleItem = (): Rec[] => {
+          const edgeId = stringField(payload, 'edgeId', 'id', 'lineId') ?? '';
+          const fromId = stringField(payload, 'fromId') ?? '';
+          const outputLineId = stringField(payload, 'outputLineId') ?? '';
+          const fromNode = recordField(payload, 'fromNode');
+          return edgeId !== '' && fromId !== '' && outputLineId !== '' && fromNode
+            ? [{ edgeId, fromId, outputLineId, fromNode }]
+            : [];
+        };
+        const items = rawItems.length > 0 ? rawItems.map(asRecord) : singleItem();
         if (
-          edgeId === '' || gotoId === '' || fromId === '' || tag === '' ||
-          gotoPort === '' || fromPort === '' || inputLineId === '' || outputLineId === '' ||
-          !gotoNode || !fromNode
+          tag === '' || gotoId === '' || gotoPort === '' || fromPort === '' ||
+          inputLineId === '' || !gotoNode || items.length === 0 ||
+          items.some((item) => !item)
         ) break;
-        const lineIndex = scope.lines.findIndex((line) => line.id === edgeId);
-        if (lineIndex < 0) break;
-        const original = scope.lines[lineIndex];
-        if (!original.from?.block || !original.to?.block) break;
-        if (scope.blocks.some((block) => block.id === gotoId || block.id === fromId)) break;
-        const v = scope.view();
-        if ((v.nodes ?? []).some((node) => node.id === gotoId || node.id === fromId)) break;
+        const splitItems = items.map((item) => ({
+          edgeId: stringField(item!, 'edgeId', 'id', 'lineId') ?? '',
+          fromId: stringField(item!, 'fromId') ?? '',
+          outputLineId: stringField(item!, 'outputLineId') ?? '',
+          fromNode: recordField(item!, 'fromNode'),
+        }));
+        if (splitItems.some((item) =>
+          item.edgeId === '' || item.fromId === '' || item.outputLineId === '' || !item.fromNode
+        )) break;
 
-        const firstLine = {
-          ...cloneValue(original as unknown as Line),
+        const lineIndexById = new Map<string, number>();
+        scope.lines.forEach((line, index) => lineIndexById.set(line.id, index));
+        const indices = splitItems.map((item) => lineIndexById.get(item.edgeId));
+        if (indices.some((index) => index === undefined)) break;
+        const originals = indices.map((index) => scope.lines[index!]!);
+        if (originals.some((line) => !line.from?.block || !line.to?.block)) break;
+        const sourceBlock = originals[0]!.from.block;
+        const sourcePort = originals[0]!.from.port;
+        // 同源判定：同一源模块 + 同一输出端口
+        if (originals.some((line) =>
+          line.from.block !== sourceBlock || line.from.port !== sourcePort
+        )) break;
+
+        const newBlockIds = [gotoId, ...splitItems.map((item) => item.fromId)];
+        const newLineIds = [inputLineId, ...splitItems.map((item) => item.outputLineId)];
+        if (
+          new Set(newBlockIds).size !== newBlockIds.length ||
+          new Set(newLineIds).size !== newLineIds.length
+        ) break;
+        if (scope.blocks.some((block) => newBlockIds.includes(block.id))) break;
+        if (scope.lines.some((line) => newLineIds.includes(line.id))) break;
+        const v = scope.view();
+        if ((v.nodes ?? []).some((node) => newBlockIds.includes(node.id))) break;
+        if ((v.edges ?? []).some((edge) => newLineIds.includes(edge.id))) break;
+
+        const inputLine = {
+          ...cloneValue(originals[0] as unknown as Line),
           id: inputLineId,
-          from: { block: original.from.block, port: original.from.port },
+          from: { block: sourceBlock, port: sourcePort },
           to: { block: gotoId, port: gotoPort },
         } as unknown as LineDraft;
-        const secondLine = {
-          ...cloneValue(original as unknown as Line),
-          id: outputLineId,
-          from: { block: fromId, port: fromPort },
-          to: { block: original.to.block, port: original.to.port },
-        } as unknown as LineDraft;
-        scope.lines.splice(lineIndex, 1, firstLine, secondLine);
+        const outputLines = splitItems.map((item, index) => {
+          const original = originals[index]!;
+          return {
+            ...cloneValue(original as unknown as Line),
+            id: item.outputLineId,
+            from: { block: item.fromId, port: fromPort },
+            to: { block: original.to.block, port: original.to.port },
+          } as unknown as LineDraft;
+        });
+        // 按原位置从后往前逐条替换，保持连线顺序稳定
+        const orderedLines = indices
+          .map((index, i) => ({
+            index: index!,
+            replacement: i === 0 ? [inputLine, outputLines[i]!] : [outputLines[i]!],
+          }))
+          .sort((a, b) => b.index - a.index);
+        for (const entry of orderedLines) {
+          scope.lines.splice(entry.index, 1, ...entry.replacement);
+        }
+
         scope.blocks.push(
           { id: gotoId, type: 'Goto', params: { tag, scope: 'local' } } as unknown as BlockDraft,
-          { id: fromId, type: 'From', params: { tag } } as unknown as BlockDraft,
+          ...splitItems.map((item) =>
+            ({ id: item.fromId, type: 'From', params: { tag } } as unknown as BlockDraft),
+          ),
         );
-        const edgeIndex = (v.edges ?? []).findIndex((edge) => edge.id === edgeId);
-        if (edgeIndex >= 0) {
-          v.edges!.splice(edgeIndex, 1, { id: inputLineId }, { id: outputLineId });
-        } else {
-          v.edges!.push({ id: inputLineId }, { id: outputLineId });
+
+        if (!v.edges) v.edges = [];
+        const edgeIndexById = new Map<string, number>();
+        v.edges.forEach((edge, index) => edgeIndexById.set(edge.id, index));
+        const edgeIndices = splitItems.map((item) => edgeIndexById.get(item.edgeId));
+        const orderedEdges = edgeIndices
+          .map((index, i) => ({
+            index,
+            replacement: i === 0
+              ? [{ id: inputLineId }, { id: splitItems[i]!.outputLineId }]
+              : [{ id: splitItems[i]!.outputLineId }],
+          }))
+          .filter((entry): entry is { index: number; replacement: Array<{ id: string }> } =>
+            entry.index !== undefined,
+          )
+          .sort((a, b) => b.index - a.index);
+        for (const entry of orderedEdges) {
+          v.edges.splice(entry.index, 1, ...entry.replacement);
         }
-        v.nodes!.push(
+        edgeIndices.forEach((index, i) => {
+          if (index !== undefined) return;
+          if (i === 0) v.edges!.push({ id: inputLineId });
+          v.edges!.push({ id: splitItems[i]!.outputLineId });
+        });
+
+        if (!v.nodes) v.nodes = [];
+        v.nodes.push(
           {
             id: gotoId,
             x: toIntOr(gotoNode.x, 0),
@@ -1173,13 +1244,13 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             w: toIntOr(gotoNode.w, 120),
             h: toIntOr(gotoNode.h, 30),
           },
-          {
-            id: fromId,
-            x: toIntOr(fromNode.x, 0),
-            y: toIntOr(fromNode.y, 0),
-            w: toIntOr(fromNode.w, 120),
-            h: toIntOr(fromNode.h, 30),
-          },
+          ...splitItems.map((item) => ({
+            id: item.fromId,
+            x: toIntOr(item.fromNode!.x, 0),
+            y: toIntOr(item.fromNode!.y, 0),
+            w: toIntOr(item.fromNode!.w, 120),
+            h: toIntOr(item.fromNode!.h, 30),
+          })),
         );
         break;
       }

@@ -2704,6 +2704,78 @@ describe('选中信号线拆分为 local Goto/From', () => {
       await dispose();
     }
   });
+
+  it('选中一条线时拆分层级内所有同源线：1 个共享 Goto + 每线 1 个 From，一步撤销', async () => {
+    const base = emptyModelDocument();
+    const initial: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'c1', type: 'Constant', params: { value: 2 } },
+          { id: 'c2', type: 'Compute', params: { body: 'def f(u):\n    return u + 1' } },
+          { id: 'c3', type: 'Compute', params: { body: 'def f(u):\n    return u * 3' } },
+          { id: 'c4', type: 'Constant', params: { value: 5 } },
+        ],
+        lines: [
+          { id: 'L1', from: { block: 'c1', port: 'y' }, to: { block: 'c2', port: 'u' }, signal: 'sigA' },
+          { id: 'L2', from: { block: 'c1', port: 'y' }, to: { block: 'c3', port: 'u' }, signal: 'sigB' },
+          { id: 'L3', from: { block: 'c4', port: 'y' }, to: { block: 'c2', port: 'u' }, signal: 'sigC' },
+        ],
+      },
+      view: {
+        nodes: [
+          { id: 'c1', x: 0, y: 0, w: 120, h: 40 },
+          { id: 'c2', x: 400, y: 0, w: 160, h: 80 },
+          { id: 'c3', x: 400, y: 160, w: 160, h: 80 },
+          { id: 'c4', x: 0, y: 160, w: 120, h: 40 },
+        ],
+        edges: [{ id: 'L1' }, { id: 'L2' }, { id: 'L3' }],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(initial) });
+    try {
+      const before = JSON.stringify(app.store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection([], ['L2']);
+      });
+      await fireClick(q('[data-testid="split-edge-button"]'));
+
+      const doc = app.store.getDocument();
+      const gotoBlocks = doc.semantic.blocks.filter((block) => block.type === 'Goto');
+      const fromBlocks = doc.semantic.blocks.filter((block) => block.type === 'From');
+      expect(gotoBlocks).toHaveLength(1);
+      expect(gotoBlocks[0]?.params).toEqual({ tag: 'sig_1', scope: 'local' });
+      expect(fromBlocks).toHaveLength(2);
+      expect(fromBlocks.every((block) => block.params.tag === 'sig_1')).toBe(true);
+
+      // 仅 L1/L2 被拆，L3 保持原样；同源输入合并为 1 条进入 Goto，属性取选中线 L2
+      const lines = doc.semantic.lines;
+      expect(lines).toHaveLength(4);
+      expect(lines.find((line) => line.to.block === gotoBlocks[0]?.id)).toMatchObject({
+        from: { block: 'c1', port: 'y' },
+        to: { port: 'u' },
+        signal: 'sigB',
+      });
+      const outputs = lines.filter((line) => fromBlocks.some((block) => block.id === line.from.block));
+      expect(outputs).toHaveLength(2);
+      expect(outputs.map((line) => line.to.block)).toEqual(expect.arrayContaining(['c2', 'c3']));
+      expect(outputs.find((line) => line.to.block === 'c2')?.signal).toBe('sigA');
+      expect(outputs.find((line) => line.to.block === 'c3')?.signal).toBe('sigB');
+      expect(lines.find((line) => line.signal === 'sigC')).toMatchObject({
+        from: { block: 'c4', port: 'y' },
+        to: { block: 'c2', port: 'u' },
+      });
+      expect(doc.view?.edges).toHaveLength(4);
+      expect(doc.view?.nodes?.filter((node) => fromBlocks.some((block) => block.id === node.id)))
+        .toHaveLength(2);
+
+      await act(async () => { app.undo(); });
+      expect(JSON.stringify(app.store.getDocument())).toBe(before);
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 describe('Goto 改名同步 From 确认弹窗', () => {
