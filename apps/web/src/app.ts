@@ -53,6 +53,7 @@ import {
   GRID_STEP_Y,
   THIN_NODE_HEIGHT,
   isThinBlockType,
+  nodePortAnchors,
   quantizeToGrid,
   thinNodeRect,
   type DuplicatePlan,
@@ -71,8 +72,10 @@ import {
   collectDefinitionClosure,
   createAppStore,
   createScopeStore,
+  findMatchingFroms,
   getAppStore,
   insertLibraryAssetCommand,
+  nextSplitTag,
   selectionStore,
   validatePortLabelName,
   type AppStoreHandle,
@@ -90,6 +93,7 @@ import {
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
 import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
+import { gotoRenameStore } from './ui/inspector/gotoRenameStore';
 import {
   subsystemInspectorParams,
   subsystemParametersSignature,
@@ -185,6 +189,8 @@ export interface AppServices {
   duplicateSelection(): string[];
   /** 删除全部选中模块与选中连线（整批一步撤销） */
   deleteSelection(): void;
+  /** 将指定信号线拆分为 local Goto/From（原子命令，一步撤销；非法/不存在返回 false） */
+  splitEdge(edgeId: string): boolean;
   compileModel(): Promise<AckResult>;
   selectDiagnostic(diagnostic: Diagnostic): void;
   /** 画布挂载后应用挂起的诊断定位（从仿真操作页点击诊断跳转建模页时使用） */
@@ -1091,6 +1097,122 @@ export function createAppServices(
     clearNotice();
   };
 
+  /** 将指定信号线拆分为一对 local Goto/From（源 → Goto 与 From → 目标，一步撤销） */
+  const splitEdge = (edgeId: string): boolean => {
+    clearNotice();
+    const document = store.getDocument();
+    const projection = currentProjection(document);
+    const line = projection.lines.find((item) => item.id === edgeId);
+    if (!line || !line.from?.block || !line.to?.block) return false;
+    const gotoPort = registry.get('Goto')?.ports.find((port) => port.direction === 'in')?.name;
+    const fromPort = registry.get('From')?.ports.find((port) => port.direction === 'out')?.name;
+    if (!gotoPort || !fromPort) return false;
+
+    const gotoId = nextBlockId('Goto', document);
+    const fromId = nextBlockId('From', document);
+    const usedLineIds = new Set<string>([
+      ...projection.lines.map((item) => item.id),
+      ...(projection.view?.edges ?? []).map((edge) => edge.id),
+    ]);
+    const nextLineId = (prefix: string): string => {
+      let index = 1;
+      while (usedLineIds.has(`${prefix}-${String(index)}`)) index += 1;
+      const id = `${prefix}-${String(index)}`;
+      usedLineIds.add(id);
+      return id;
+    };
+    const tag = nextSplitTag(document);
+
+    // 沿原连线折线路径的 1/3 与 2/3 处放置薄型 Goto/From；碰撞时按最近空闲网格位避让
+    const canvas = adapter.getCanvas();
+    const canvasEdge = canvas.edges.find((item) => item.id === edgeId);
+    const size = defaultNodeSize('Goto');
+    const occupied: RectLike[] = canvas.nodes.map((node) => ({
+      x: node.x,
+      y: node.y,
+      w: node.w ?? DEFAULT_NODE_WIDTH,
+      h: node.h ?? DEFAULT_NODE_HEIGHT,
+    }));
+    const sourceNode = canvas.nodes.find((node) => node.id === line.from.block);
+    const targetNode = canvas.nodes.find((node) => node.id === line.to.block);
+    const sourceAnchor = sourceNode ? nodePortAnchors(sourceNode)[line.from.port] : undefined;
+    const targetAnchor = targetNode ? nodePortAnchors(targetNode)[line.to.port] : undefined;
+    const start: [number, number] = sourceNode
+      ? [sourceNode.x + (sourceAnchor?.x ?? (sourceNode.w ?? DEFAULT_NODE_WIDTH) / 2),
+         sourceNode.y + (sourceAnchor?.y ?? (sourceNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
+      : [0, 0];
+    const end: [number, number] = targetNode
+      ? [targetNode.x + (targetAnchor?.x ?? (targetNode.w ?? DEFAULT_NODE_WIDTH) / 2),
+         targetNode.y + (targetAnchor?.y ?? (targetNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
+      : [400, 0];
+    const path: Array<[number, number]> = [start, ...(canvasEdge?.points ?? []), end];
+    const segmentLengths: number[] = [];
+    let totalLength = 0;
+    for (let i = 1; i < path.length; i += 1) {
+      const length = Math.hypot(path[i]![0] - path[i - 1]![0], path[i]![1] - path[i - 1]![1]);
+      segmentLengths.push(length);
+      totalLength += length;
+    }
+    const pointAt = (ratio: number): { x: number; y: number } => {
+      let remaining = totalLength * ratio;
+      for (let i = 0; i < segmentLengths.length; i += 1) {
+        const length = segmentLengths[i]!;
+        if (remaining <= length || i === segmentLengths.length - 1) {
+          const t = length > 0 ? Math.min(1, remaining / length) : 0;
+          return {
+            x: path[i]![0] + (path[i + 1]![0] - path[i]![0]) * t,
+            y: path[i]![1] + (path[i + 1]![1] - path[i]![1]) * t,
+          };
+        }
+        remaining -= length;
+      }
+      return { x: start[0], y: start[1] };
+    };
+    const placeThin = (ratio: number): { x: number; y: number; w: number; h: number } => {
+      const point = pointAt(ratio);
+      const desired = thinNodeRect({
+        x: point.x - size.w / 2,
+        y: point.y - size.h / 2,
+        w: size.w,
+        h: size.h,
+      });
+      const slot = nearestFreeSlot(
+        { x: desired.x, y: desired.y },
+        size.w,
+        size.h,
+        occupied,
+        () => ({ x: desired.x, y: desired.y }),
+        true,
+      );
+      const rect = { x: slot.x, y: slot.y, w: size.w, h: size.h };
+      occupied.push(rect);
+      return rect;
+    };
+    const gotoNode = placeThin(1 / 3);
+    const fromNode = placeThin(2 / 3);
+
+    store.dispatch({
+      kind: 'split-edge',
+      target: 'both',
+      payload: {
+        edgeId,
+        gotoId,
+        fromId,
+        tag,
+        gotoPort,
+        fromPort,
+        inputLineId: nextLineId('line'),
+        outputLineId: nextLineId('line'),
+        gotoNode,
+        fromNode,
+      },
+      ...(projection.definitionId !== undefined ? { scope: projection.definitionId } : {}),
+    });
+    syncSelection([gotoId, fromId]);
+    clearNotice();
+    return true;
+  };
+
   /* --------------------------- 工程保存 / 加载 --------------------------- */
 
   /** 当前工程文件名：初始由模型名派生，加载 / 另存为后跟随实际文件名 */
@@ -1638,6 +1760,7 @@ export function createAppServices(
     duplicateBlock,
     duplicateSelection,
     deleteSelection,
+    splitEdge,
     async compileModel() {
       clearNotice();
       const compiledHash = store.getSemanticHash();
@@ -1940,6 +2063,7 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
   const canUndo = history.undo.length > 0;
   const canRedo = history.redo.length > 0;
   const canDelete = selection.selectedEdgeIds.length > 0 || selection.selectedIds.length > 0;
+  const canSplitEdge = selection.selectedIds.length === 0 && selection.selectedEdgeIds.length === 1;
   const selectedBlockId = selection.selectedIds[0];
   const projection = scopeProjection(currentDocument, stackDefinitionId(scope.stack));
   const selectedBlocks = selection.selectedIds
@@ -1985,6 +2109,17 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         onClick: () => services.deleteSelection(),
       },
       '删除选中',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'split-edge-button',
+        disabled: !canSplitEdge,
+        title: '将选中的一条信号线拆分为局部 Goto / From',
+        onClick: () => services.splitEdge(selectionStore.getState().selectedEdgeIds[0] ?? ''),
+      },
+      '拆分为 Goto/From',
     ),
     createElement(
       'button',
@@ -2171,6 +2306,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   );
   const hostRef = useRef<HTMLDivElement | null>(null);
   const portLabelInputRef = useRef<HTMLInputElement | null>(null);
+  const gotoTagInputRef = useRef<HTMLInputElement | null>(null);
   /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
   const formFieldsRef = useRef<readonly string[] | null>(null);
   const blockId = selected[0];
@@ -2182,6 +2318,11 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   const spec = block ? services.registry.get(String(block.type)) : undefined;
   const isPortLabel = block?.type === 'Inport' || block?.type === 'Outport';
   const isSubsystemBlock = block?.type === 'Subsystem';
+  const isGotoBlock = block?.type === 'Goto';
+  const gotoTag =
+    isGotoBlock && typeof (block?.params as Record<string, unknown> | undefined)?.tag === 'string'
+      ? String((block?.params as Record<string, unknown>).tag)
+      : '';
   const subsystemDefinitionId = isSubsystemBlock && block
     ? (() => {
         const raw = (block.params as Record<string, unknown> | undefined)?.definition;
@@ -2216,12 +2357,14 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     params: Record<string, unknown>;
     label: string;
     portLabelName: string;
+    gotoTag: string;
     hasBlock: boolean;
     appearance: typeof appearance;
   }>({
     params: {},
     label: '',
     portLabelName: '',
+    gotoTag: '',
     hasBlock: false,
     appearance: undefined,
   });
@@ -2229,6 +2372,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     params: block?.params ?? {},
     label,
     portLabelName,
+    gotoTag,
     hasBlock: block !== undefined,
     appearance,
   };
@@ -2250,6 +2394,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     // Subsystem 的 definition 是内部引用，不暴露为可编辑设置。
     const isLabelBlock = block?.type === 'Inport' || block?.type === 'Outport';
     const isSubsystemBlock = block?.type === 'Subsystem';
+    const isGotoBlock = block?.type === 'Goto';
     const labelProperties: Record<string, JsonSchema> =
       block?.type === 'Inport' && spec?.params.properties?.dtype !== undefined
         ? { dtype: spec.params.properties.dtype }
@@ -2258,13 +2403,22 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       isSubsystemBlock && subsystemParamSchema !== undefined
         ? { parameterValues: subsystemParamSchema }
         : {};
+    // Goto 的 tag 改名需弹窗询问是否同步所有匹配 From，故从通用表单移出、由专用字段接管
+    const gotoProperties: Record<string, JsonSchema> = {};
+    if (isGotoBlock && spec) {
+      for (const [name, property] of Object.entries(spec.params.properties ?? {})) {
+        if (name !== 'tag') gotoProperties[name] = property;
+      }
+    }
     const inspectorProperties: Record<string, JsonSchema> | undefined = isLabelBlock
       ? labelProperties
       : isSubsystemBlock
         ? subsystemProperties
-        : undefined;
+        : isGotoBlock
+          ? gotoProperties
+          : undefined;
     const inspectorSpec =
-      (isLabelBlock || isSubsystemBlock) && spec
+      (isLabelBlock || isSubsystemBlock || isGotoBlock) && spec
         ? {
             ...spec,
             params: {
@@ -2275,7 +2429,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           }
         : spec;
     if (!inspectorSpec) return;
-    formFieldsRef.current = (isLabelBlock || isSubsystemBlock)
+    formFieldsRef.current = (isLabelBlock || isSubsystemBlock || isGotoBlock)
       ? Object.keys(inspectorSpec.params.properties ?? {})
       : null;
     const observerBlock = block?.type === 'Observer';
@@ -2410,10 +2564,72 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       inspector.element.appendChild(field);
       portLabelInputRef.current = input;
     }
+    if (isGotoBlock) {
+      const doc = services.document;
+      const field = doc.createElement('label');
+      field.setAttribute('data-testid', 'goto-tag-field');
+      field.textContent = '标签名称';
+      const input = doc.createElement('input');
+      input.type = 'text';
+      input.setAttribute('data-testid', 'goto-tag-input');
+      input.setAttribute('name', 'gotoTag');
+      input.value = typeof snapshot.params.tag === 'string' ? snapshot.params.tag : '';
+      let pending = false;
+      const commit = (): void => {
+        if (pending) return;
+        const oldTag = latest.current.gotoTag;
+        const nextTag = input.value.trim();
+        if (nextTag === '' || nextTag === oldTag) {
+          input.value = oldTag;
+          return;
+        }
+        pending = true;
+        const matches = findMatchingFroms(services.store.getDocument(), defId, blockId);
+        gotoRenameStore.getState().open({
+          blockId,
+          ...(defId !== undefined ? { scopeId: defId } : {}),
+          oldTag,
+          newTag: nextTag,
+          matchingFromCount: matches.length,
+          onResolve: (syncFroms) => {
+            pending = false;
+            if (syncFroms === undefined) {
+              input.value = oldTag;
+              return;
+            }
+            services.store.dispatch({
+              kind: 'set-goto-tag',
+              target: 'semantic',
+              payload: { blockId, tag: nextTag, syncFroms },
+              ...scopeField,
+            });
+            input.value = nextTag;
+          },
+        });
+      };
+      input.addEventListener('blur', commit);
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          commit();
+        } else if (event.key === 'Escape') {
+          input.value = latest.current.gotoTag;
+        }
+      });
+      field.appendChild(input);
+      inspector.element.appendChild(field);
+      gotoTagInputRef.current = input;
+    }
     host.appendChild(inspector.element);
     services.holder.inspector = inspector;
     return () => {
       portLabelInputRef.current = null;
+      gotoTagInputRef.current = null;
+      const pendingRequest = gotoRenameStore.getState().request;
+      if (pendingRequest?.blockId === blockId) {
+        gotoRenameStore.getState().close();
+        pendingRequest.onResolve(undefined);
+      }
       if (services.holder.inspector === inspector) services.holder.inspector = undefined;
       inspector.dispose();
     };
@@ -2458,6 +2674,15 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       input.value = portLabelName;
     }
   }, [services, isPortLabel, portLabelName]);
+
+  // 外部回写 Goto 标签名称（撤销/重做/同步改名后同步输入框；聚焦时不打断输入）
+  useEffect(() => {
+    const input = gotoTagInputRef.current;
+    if (!input || !isGotoBlock) return;
+    if (input.value !== gotoTag && services.document.activeElement !== input) {
+      input.value = gotoTag;
+    }
+  }, [services, isGotoBlock, gotoTag]);
 
   // 激活诊断：目标块匹配当前检查器且定位成功时高亮字段/字符区间并滚动可见
   useEffect(() => {
@@ -2697,6 +2922,85 @@ function FileMenu(props: {
   );
 }
 
+/** Goto 改名确认弹窗：询问是否同步修改所有匹配的 From */
+function GotoRenameDialog(): ReactElement | null {
+  const request = useSyncExternalStore(
+    gotoRenameStore.subscribe,
+    () => gotoRenameStore.getState().request,
+  );
+  if (!request) return null;
+  const resolve = (syncFroms: boolean | undefined): void => {
+    gotoRenameStore.getState().close();
+    request.onResolve(syncFroms);
+  };
+  return createElement(
+    'div',
+    {
+      className: 'save-as-overlay',
+      'data-testid': 'goto-rename-overlay',
+      onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
+        if (event.target === event.currentTarget) resolve(undefined);
+      },
+    },
+    createElement(
+      'div',
+      {
+        className: 'save-as-dialog',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '是否同步修改所有匹配的from',
+        'data-testid': 'goto-rename-dialog',
+        onKeyDown: (event: { key: string; preventDefault(): void }) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            resolve(undefined);
+          }
+        },
+      },
+      createElement('h2', { className: 'save-as-title' }, '是否同步修改所有匹配的from'),
+      createElement(
+        'p',
+        { className: 'save-as-label', 'data-testid': 'goto-rename-detail' },
+        `Goto 标签「${request.oldTag}」→「${request.newTag}」，匹配 ${request.matchingFromCount} 个 From。`,
+      ),
+      createElement(
+        'div',
+        { className: 'save-as-actions' },
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'save-as-cancel',
+            'data-testid': 'goto-rename-cancel-button',
+            onClick: () => resolve(undefined),
+          },
+          '取消',
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'save-as-cancel',
+            'data-testid': 'goto-rename-no-button',
+            onClick: () => resolve(false),
+          },
+          '否（仅修改 Goto）',
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'save-as-confirm',
+            'data-testid': 'goto-rename-yes-button',
+            onClick: () => resolve(true),
+          },
+          '是（同步修改 From）',
+        ),
+      ),
+    ),
+  );
+}
+
 /** 另存为对话框：输入目标文件名（可省略 .json），确认后下载并切换当前工程文件名 */
 function SaveAsDialog(props: {
   initialFilename: string;
@@ -2847,7 +3151,7 @@ const MODEL_LEFT_MIN_WIDTH = 160;
 const MODEL_LEFT_MAX_WIDTH = 480;
 const MODEL_RIGHT_DEFAULT_WIDTH = 300;
 const MODEL_RIGHT_MIN_WIDTH = 220;
-const MODEL_RIGHT_MAX_WIDTH = 520;
+const MODEL_RIGHT_MAX_WIDTH = 1200;
 
 /** 建模页：块库 / 受控画布（工具条 + 悬浮提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
@@ -3269,6 +3573,7 @@ export function AppView(props: { services: AppServices }): ReactElement {
           onCancel: () => setSaveAsOpen(false),
         })
       : null,
+    createElement(GotoRenameDialog, null),
   );
 }
 

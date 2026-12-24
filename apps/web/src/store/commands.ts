@@ -33,6 +33,7 @@ import {
 import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
 import { defaultNodeSize } from '../adapter/geometry';
 import { sanitizeNodeAppearance } from '../adapter/nodeAppearance';
+import { findMatchingFroms } from './gotoFrom';
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
 
@@ -92,6 +93,7 @@ const BOTH_ONLY_KINDS = new Set([
   'remove-blocks',
   'duplicate-blocks',
   'insert-library-asset',
+  'split-edge',
 ]);
 
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
@@ -106,6 +108,7 @@ export function assertKindTarget(cmd: Command): void {
     cmd.kind === 'set-probe' ||
     cmd.kind === 'set-solver-config' || cmd.kind === 'set-codegen-config' ||
     cmd.kind === 'set-port-label' ||
+    cmd.kind === 'set-goto-tag' ||
     cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
@@ -1108,6 +1111,112 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         if (view) {
           removeById(scope.view().edges as unknown[] | undefined, id);
+        }
+        break;
+      }
+      case 'split-edge': {
+        // 选中一条连线拆分为 local Goto + From：
+        // 源端 → Goto.u 与 From.y → 目标端，替换语义连线/视图边并插入两个薄型块，
+        // 全部在同一 recipe 内完成，一步撤销即可完整还原。
+        if (!sem || !view) break;
+        const edgeId = stringField(payload, 'edgeId', 'id', 'lineId') ?? '';
+        const gotoId = stringField(payload, 'gotoId') ?? '';
+        const fromId = stringField(payload, 'fromId') ?? '';
+        const tag = stringField(payload, 'tag')?.trim() ?? '';
+        const gotoPort = stringField(payload, 'gotoPort') ?? '';
+        const fromPort = stringField(payload, 'fromPort') ?? '';
+        const inputLineId = stringField(payload, 'inputLineId') ?? '';
+        const outputLineId = stringField(payload, 'outputLineId') ?? '';
+        const gotoNode = recordField(payload, 'gotoNode');
+        const fromNode = recordField(payload, 'fromNode');
+        if (
+          edgeId === '' || gotoId === '' || fromId === '' || tag === '' ||
+          gotoPort === '' || fromPort === '' || inputLineId === '' || outputLineId === '' ||
+          !gotoNode || !fromNode
+        ) break;
+        const lineIndex = scope.lines.findIndex((line) => line.id === edgeId);
+        if (lineIndex < 0) break;
+        const original = scope.lines[lineIndex];
+        if (!original.from?.block || !original.to?.block) break;
+        if (scope.blocks.some((block) => block.id === gotoId || block.id === fromId)) break;
+        const v = scope.view();
+        if ((v.nodes ?? []).some((node) => node.id === gotoId || node.id === fromId)) break;
+
+        const firstLine = {
+          ...cloneValue(original as unknown as Line),
+          id: inputLineId,
+          from: { block: original.from.block, port: original.from.port },
+          to: { block: gotoId, port: gotoPort },
+        } as unknown as LineDraft;
+        const secondLine = {
+          ...cloneValue(original as unknown as Line),
+          id: outputLineId,
+          from: { block: fromId, port: fromPort },
+          to: { block: original.to.block, port: original.to.port },
+        } as unknown as LineDraft;
+        scope.lines.splice(lineIndex, 1, firstLine, secondLine);
+        scope.blocks.push(
+          { id: gotoId, type: 'Goto', params: { tag, scope: 'local' } } as unknown as BlockDraft,
+          { id: fromId, type: 'From', params: { tag } } as unknown as BlockDraft,
+        );
+        const edgeIndex = (v.edges ?? []).findIndex((edge) => edge.id === edgeId);
+        if (edgeIndex >= 0) {
+          v.edges!.splice(edgeIndex, 1, { id: inputLineId }, { id: outputLineId });
+        } else {
+          v.edges!.push({ id: inputLineId }, { id: outputLineId });
+        }
+        v.nodes!.push(
+          {
+            id: gotoId,
+            x: toIntOr(gotoNode.x, 0),
+            y: toIntOr(gotoNode.y, 0),
+            w: toIntOr(gotoNode.w, 120),
+            h: toIntOr(gotoNode.h, 30),
+          },
+          {
+            id: fromId,
+            x: toIntOr(fromNode.x, 0),
+            y: toIntOr(fromNode.y, 0),
+            w: toIntOr(fromNode.w, 120),
+            h: toIntOr(fromNode.h, 30),
+          },
+        );
+        break;
+      }
+      case 'set-goto-tag': {
+        // Goto 标签改名：按 payload.syncFroms 决定是否在同一原子命令内同步匹配到的 From。
+        if (!sem) break;
+        const blockId = stringField(payload, 'blockId', 'id') ?? '';
+        const nextTag = stringField(payload, 'tag')?.trim() ?? '';
+        if (blockId === '' || nextTag === '') break;
+        let gotoBlock: BlockDraft | undefined;
+        let gotoOwnerDefId = scopeId;
+        const scoped = resolveScope(draft, scopeId);
+        gotoBlock = scoped?.blocks.find((block) => block.id === blockId && block.type === 'Goto');
+        if (!gotoBlock) {
+          for (const candidate of allScopes(draft)) {
+            const found = candidate.blocks.find((block) => block.id === blockId && block.type === 'Goto');
+            if (found) {
+              gotoBlock = found;
+              gotoOwnerDefId = candidate.defId;
+              break;
+            }
+          }
+        }
+        if (!gotoBlock) break;
+        const gotoParams = writableRecord(gotoBlock.params);
+        const prevTag = asString(gotoParams.tag)?.trim() ?? '';
+        if (prevTag === nextTag) break;
+        // 必须在改写 Goto.tag 之前求出匹配 From（全局 Goto 的 owner 由 tag 派生）
+        const matched =
+          payload.syncFroms === true
+            ? findMatchingFroms(draft as unknown as ModelDocument, gotoOwnerDefId, blockId)
+            : [];
+        gotoParams.tag = nextTag;
+        for (const ref of matched) {
+          const fromScope = resolveScope(draft, ref.scopeId);
+          const fromBlock = fromScope?.blocks.find((block) => block.id === ref.blockId && block.type === 'From');
+          if (fromBlock) writableRecord(fromBlock.params).tag = nextTag;
         }
         break;
       }

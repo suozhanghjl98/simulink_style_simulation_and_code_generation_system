@@ -2633,3 +2633,198 @@ describe('加载工程补齐视图节点', () => {
     }
   });
 });
+
+describe('选中信号线拆分为 local Goto/From', () => {
+  it('仅选中一条连线时工具条可用；点击后原子拆分，一步撤销/重做还原', async () => {
+    const base = emptyModelDocument();
+    const initial: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'c1', type: 'Constant', params: { value: 2 } },
+          { id: 'c2', type: 'Compute', params: { body: 'def f(u):\n    return u + 1' } },
+        ],
+        lines: [
+          { id: 'L1', from: { block: 'c1', port: 'y' }, to: { block: 'c2', port: 'u' }, signal: 'sigA' },
+        ],
+      },
+      view: {
+        nodes: [
+          { id: 'c1', x: 0, y: 0, w: 120, h: 40 },
+          { id: 'c2', x: 400, y: 0, w: 160, h: 80 },
+        ],
+        edges: [{ id: 'L1' }],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(initial) });
+    try {
+      const splitButton = q('[data-testid="split-edge-button"]') as HTMLButtonElement;
+      expect(splitButton.disabled).toBe(true);
+      const before = JSON.stringify(app.store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection([], ['L1']);
+      });
+      expect(splitButton.disabled).toBe(false);
+      await fireClick(splitButton);
+
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks).toHaveLength(4);
+      const gotoBlock = doc.semantic.blocks.find((block) => block.type === 'Goto');
+      const fromBlock = doc.semantic.blocks.find((block) => block.type === 'From');
+      expect(gotoBlock?.params).toEqual({ tag: 'sig_1', scope: 'local' });
+      expect(fromBlock?.params).toEqual({ tag: 'sig_1' });
+      expect(doc.semantic.lines).toHaveLength(2);
+      expect(doc.semantic.lines[0]).toMatchObject({
+        from: { block: 'c1', port: 'y' },
+        to: { block: gotoBlock?.id, port: 'u' },
+      });
+      expect(doc.semantic.lines[1]).toMatchObject({
+        from: { block: fromBlock?.id, port: 'y' },
+        to: { block: 'c2', port: 'u' },
+        signal: 'sigA',
+      });
+      expect(doc.view?.edges).toHaveLength(2);
+      expect(doc.view?.nodes?.map((node) => node.id)).toEqual(
+        expect.arrayContaining([gotoBlock?.id, fromBlock?.id]),
+      );
+      // 薄型节点：高 30、纵向中心落在格线上
+      for (const id of [gotoBlock?.id, fromBlock?.id]) {
+        const node = doc.view?.nodes?.find((item) => item.id === id);
+        expect(node?.h).toBe(30);
+        expect(((node?.y ?? 0) + 15) % 20).toBe(0);
+      }
+      expect(splitButton.disabled).toBe(true);
+
+      await act(async () => { app.undo(); });
+      expect(JSON.stringify(app.store.getDocument())).toBe(before);
+      await act(async () => { app.redo(); });
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(4);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('Goto 改名同步 From 确认弹窗', () => {
+  function renameDocument(): ModelDocument {
+    const base = emptyModelDocument();
+    return {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'g1', type: 'Goto', params: { tag: 'old', scope: 'local' } },
+          { id: 'f1', type: 'From', params: { tag: 'old' } },
+          { id: 'f2', type: 'From', params: { tag: 'other' } },
+          { id: 'sub1', type: 'Subsystem', params: { definition: 'def1' } },
+        ],
+        lines: [],
+        subsystems: {
+          def1: {
+            blocks: [{ id: 'f_inner', type: 'From', params: { tag: 'old' } }],
+            lines: [],
+          },
+        },
+      },
+      view: {
+        nodes: [
+          { id: 'g1', x: 0, y: 5, w: 120, h: 30 },
+          { id: 'f1', x: 200, y: 5, w: 120, h: 30 },
+          { id: 'f2', x: 400, y: 5, w: 120, h: 30 },
+          { id: 'sub1', x: 600, y: 0, w: 160, h: 80 },
+        ],
+        edges: [],
+        subsystems: { def1: { nodes: [], edges: [] } },
+      },
+    };
+  }
+
+  const tagOf = (doc: ModelDocument, blockId: string): string => {
+    const block = doc.semantic.blocks.find((item) => item.id === blockId);
+    return String((block?.params as Record<string, unknown> | undefined)?.tag ?? '');
+  };
+
+  it('改名弹窗询问「是否同步修改所有匹配的from」，选「是」同步匹配 From 且不改其他 From，一步撤销', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(renameDocument()) });
+    try {
+      await act(async () => {
+        selectionStore.getState().setSelection(['g1'], []);
+      });
+      const input = q('[data-testid="goto-tag-input"]') as HTMLInputElement;
+      expect(input).toBeTruthy();
+      expect(input.value).toBe('old');
+      await setInputValue(input, 'renamed');
+      await act(async () => {
+        input.dispatchEvent(new Event('blur'));
+      });
+      expect(q('[data-testid="goto-rename-dialog"]')?.textContent).toContain('是否同步修改所有匹配的from');
+      expect(q('[data-testid="goto-rename-detail"]')?.textContent).toContain('匹配 2 个 From');
+
+      await fireClick(q('[data-testid="goto-rename-yes-button"]'));
+      expect(q('[data-testid="goto-rename-dialog"]')).toBeNull();
+      expect(tagOf(app.store.getDocument(), 'g1')).toBe('renamed');
+      expect(tagOf(app.store.getDocument(), 'f1')).toBe('renamed');
+      expect(tagOf(app.store.getDocument(), 'f2')).toBe('other');
+      expect(String(app.store.getDocument().semantic.subsystems?.def1.blocks[0]?.params.tag)).toBe('renamed');
+      await act(async () => { app.undo(); });
+      expect(tagOf(app.store.getDocument(), 'g1')).toBe('old');
+      expect(tagOf(app.store.getDocument(), 'f1')).toBe('old');
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('选「否」仅改 Goto；选「取消」放弃改名并还原输入框', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(renameDocument()) });
+    try {
+      await act(async () => {
+        selectionStore.getState().setSelection(['g1'], []);
+      });
+      const input = q('[data-testid="goto-tag-input"]') as HTMLInputElement;
+      await setInputValue(input, 'only_goto');
+      await act(async () => { input.dispatchEvent(new Event('blur')); });
+      await fireClick(q('[data-testid="goto-rename-no-button"]'));
+      expect(tagOf(app.store.getDocument(), 'g1')).toBe('only_goto');
+      expect(tagOf(app.store.getDocument(), 'f1')).toBe('old');
+
+      await setInputValue(input, 'discarded');
+      await act(async () => { input.dispatchEvent(new Event('blur')); });
+      await fireClick(q('[data-testid="goto-rename-cancel-button"]'));
+      expect(tagOf(app.store.getDocument(), 'g1')).toBe('only_goto');
+      expect(input.value).toBe('only_goto');
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('建模页检查器宽度上限放开', () => {
+  it('右侧检查器可拖动到 1200px 并受上限约束', async () => {
+    const { q, dispose } = await mountApp();
+    try {
+      const page = q<HTMLElement>('[data-testid="page-model"]');
+      expect(page?.style.gridTemplateColumns).toContain('300px');
+      const handle = q('[data-testid="panel-resize-right"]');
+      const drag = async (from: number, to: number): Promise<void> => {
+        await act(async () => {
+          handle?.dispatchEvent(
+            new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: from }),
+          );
+        });
+        await act(async () => {
+          window.dispatchEvent(new MouseEvent('pointermove', { clientX: to }));
+        });
+        await act(async () => {
+          window.dispatchEvent(new MouseEvent('pointerup', { clientX: to }));
+        });
+      };
+      await drag(1000, -200);
+      expect(page?.style.gridTemplateColumns).toContain('1200px');
+      await drag(1000, -2000);
+      expect(page?.style.gridTemplateColumns).toContain('1200px');
+    } finally {
+      await dispose();
+    }
+  });
+});
