@@ -3,11 +3,15 @@
  *
  * 输入是 selector 派生的 `CanvasModel` 节点/边，输出是与边一一对应的折点序列。
  * 核心思路：把画布离散成 grid 格点图，按 edge.id 稳定排序逐条跑 A*；
- * 已路由的边把它占用的单位网格段（无向）登记到占用表，后续边的搜索成本对
- * 被其它**信号**占用的段施加远大于任何绕行成本的惩罚，从而把不同信号的并行边
- * 分配到不同通道（lane）。同一信号（同一源端口分出的扇出分支，或显式 signal
- * 名相同）之间不施加占用惩罚，允许共线重叠；不同信号汇入同一端口锚点时，
- * 入口桩线在锚点前也允许汇合（否则绕行边只能沿节点边界列长距离贴边走）。
+ * 已路由的边把它占用的单位网格段（无向）与桩线段登记到占用表，后续边的搜索把
+ * 被其它**信号**占用的段视为硬障碍（直接跳过该步 / 丢弃该桩线候选），从而保证
+ * 不同信号的连线只允许在一点相交（垂直交叉、端点接触），绝不允许同向共线正长度
+ * 重叠。同一信号（同一源端口分出的扇出分支，或显式 signal 名相同）之间不施加
+ * 占用约束，允许共线重叠 / 共享主干。
+ *
+ * 净距带按节点生效：薄型节点（Goto / From / Inport / Outport，1.5 格高、中心落在
+ * 格线上）有效 margin 恒为 0，信号可贴合其上下/左右格线通过；其余节点使用
+ * options.margin（默认 grid）与 clearance 语义。
  *
  * 整个模块是纯函数：不修改入参、不读写全局可变状态、不依赖时间/随机数。
  */
@@ -16,6 +20,7 @@ import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_SIZE,
+  isThinCanvasNode,
   portAnchors,
 } from './geometry';
 
@@ -36,8 +41,9 @@ export interface RoutingOptions {
   clearance?: number;
   /**
    * 模块四周的可见净距带宽度，默认 grid（一个网格）。
-   * 正交网格段不得进入任何节点（含起终节点）的净距带；端口桩线不受此约束。
-   * 设为 0 可关闭净距带。
+   * 正交网格段不得进入任何非薄型节点（含起终节点）的净距带；薄型节点
+   * （Goto / From / Inport / Outport）有效 margin 恒为 0，允许信号贴合其格线通过。
+   * 端口桩线不受此约束。设为 0 可关闭净距带。
    */
   margin?: number;
 }
@@ -55,12 +61,16 @@ interface RectLike {
 
 interface Obstacle extends RectLike {
   id: string;
+  /** 该节点自己的有效净距带宽度：薄型节点恒为 0，其余节点为 options.margin */
+  margin: number;
+  /** 是否薄型节点（不加 nearOwnPenalty 软缓冲） */
+  thin: boolean;
 }
 
 interface GridContext {
   grid: number;
   clearance: number;
-  /** 模块四周的可见净距带宽度（网格段硬障碍的最小膨胀量） */
+  /** 全局净距带宽度（薄型节点除外；用于桩线候选列外推与降级路径） */
   margin: number;
   loX: number;
   hiX: number;
@@ -69,11 +79,12 @@ interface GridContext {
   W: number;
   H: number;
   obstacles: readonly Obstacle[];
-  /** 已被其它信号占用的单位网格段 -> 占用该段的信号分组集合（同组重叠不计惩罚） */
+  /** 已被占用的单位网格段 -> 占用该段的信号分组集合（不同分组之间为硬冲突，同组允许重叠） */
   occupancy: Map<string, Set<number>>;
-  /** 已被其它信号占用的桩线段（可能不在格点上），用于抑制锚点附近的共线重叠；anchor 为该桩线所接端口锚点 */
+  /** 已被占用的桩线段（含非格点锚点，兼容非格点几何）；anchor 为该桩线所接端口锚点 */
   usedStubs: Array<{ a: Pt; b: Pt; group: number; anchor: Pt }>;
   bendPenalty: number;
+  /** 同信号 X 形交叉惩罚（crossingPenalty），也是历史 overlap 软成本量级 */
   overlapPenalty: number;
   /** 网格段落在起终节点「净距带 + 一个 grid 软缓冲」内的软成本，用于把绕行通道推离模块边界 */
   nearOwnPenalty: number;
@@ -198,7 +209,10 @@ function makeContext(
   clearance: number,
   margin: number,
 ): GridContext {
-  const rects = nodes.map((node) => ({ ...nodeRect(node), id: node.id }));
+  const rects: Obstacle[] = nodes.map((node) => {
+    const thin = isThinCanvasNode(node);
+    return { ...nodeRect(node), id: node.id, margin: thin ? 0 : margin, thin };
+  });
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -248,7 +262,7 @@ function makeContext(
     occupancy: new Map<string, Set<number>>(),
     usedStubs: [],
     bendPenalty: 0.4,
-    // 远大于任何一次绕行的成本：宁可多走路也不与其它信号的边共线重叠
+    // 同信号 X 形自我交叉惩罚：远大于任何一次绕行的成本
     overlapPenalty: 12 * span,
     nearOwnPenalty: 4,
     edgeHugPenalty: 4,
@@ -296,19 +310,21 @@ interface EdgeObstacles {
 }
 
 /**
- * 障碍按用途分类，净距规则：
+ * 障碍按用途分类，净距规则（每个节点按自己的有效 margin 膨胀：薄型节点恒为 0，
+ * 其余节点为 options.margin）：
  * - startStub / endStub（端口桩线）：
  *   · 仅「锚点 -> 第一格外推拐点」的法向引线可穿越锚点所属模块自身的 margin 带
  *     （否则引线无法从端口出发）；该侧其余桩线段对锚点模块同样按 margin 膨胀，
  *     避免长距离贴边竖直走。
  *   · 对侧端点模块按 margin 膨胀（输入/输出引线不得穿入或紧贴对侧模块的净距带），
  *     非端点模块按 clearance + margin 膨胀，与网格段保持同一净距语义。
- * - gridRects（网格段）：**所有节点**（含起终节点）按 margin 膨胀，使正交网格段
+ * - gridRects（网格段）：**所有节点**（含起终节点）按各自 margin 膨胀，使正交网格段
  *   不进入模块四周的可见净距带；非起终节点再叠加 clearance，膨胀量取
  *   `clearance + margin` 而不是两者取大——既有 clearance 缓冲与模块净距带是两层
  *   独立约束，取和才不会互相削弱，网格段到非起终节点的净距至少 clearance + margin。
- * - softRects：起终节点按 `margin + grid` 膨胀的额外软缓冲，不硬阻断，只在 A* 成本
- *   里加 nearOwnPenalty，把并行通道推到净距带之外，避免贴着净距带边界走。
+ * - softRects：起终节点中非薄型节点按 `margin + grid` 膨胀的额外软缓冲，不硬阻断，
+ *   只在 A* 成本里加 nearOwnPenalty，把并行通道推到净距带之外；薄型节点不加软缓冲，
+ *   否则仍会被推离其贴合格线。
  */
 function edgeObstacles(
   ctx: GridContext,
@@ -323,12 +339,13 @@ function edgeObstacles(
     const isSource = rect.id === sourceId;
     const isTarget = rect.id === targetId;
     const own = isSource || isTarget;
-    if (isSource) startStub.own.push(inflateRect(rect, ctx.margin));
-    else startStub.others.push(inflateRect(rect, isTarget ? ctx.margin : ctx.clearance + ctx.margin));
-    if (isTarget) endStub.own.push(inflateRect(rect, ctx.margin));
-    else endStub.others.push(inflateRect(rect, isSource ? ctx.margin : ctx.clearance + ctx.margin));
-    gridRects.push(inflateRect(rect, own ? ctx.margin : ctx.clearance + ctx.margin));
-    if (own) softRects.push(inflateRect(rect, ctx.margin + ctx.grid));
+    const ownMargin = rect.margin;
+    if (isSource) startStub.own.push(inflateRect(rect, ownMargin));
+    else startStub.others.push(inflateRect(rect, isTarget ? rect.margin : ctx.clearance + rect.margin));
+    if (isTarget) endStub.own.push(inflateRect(rect, ownMargin));
+    else endStub.others.push(inflateRect(rect, isSource ? rect.margin : ctx.clearance + rect.margin));
+    gridRects.push(inflateRect(rect, own ? ownMargin : ctx.clearance + rect.margin));
+    if (own && !rect.thin) softRects.push(inflateRect(rect, rect.margin + ctx.grid));
   }
   return { startStub, endStub, gridRects, softRects };
 }
@@ -427,19 +444,143 @@ function stubEdgePenalty(ctx: GridContext, stub: Stub): number {
   return Math.abs(points[0][1] - points[1][1]) > ctx.grid ? ctx.edgeHugPenalty : 0;
 }
 
-function stubOverlapPenalty(ctx: GridContext, stub: Stub, group: number, anchor: Pt): number {
+/** 占用集合里是否存在其它信号组（同组重叠允许，任何其它组即硬冲突） */
+function hasOtherGroup(owners: Set<number> | undefined, group: number): boolean {
+  if (!owners || owners.size === 0) return false;
+  if (!owners.has(group)) return true;
+  return owners.size > 1;
+}
+
+/**
+ * 轴对齐线段是否与其它信号组已登记的单位网格段共线正长度重叠。
+ * 线段不在格线上时 occupancy 无对应单位段（由 usedStubs 兜底检查）。
+ */
+function occupancyConflictsOtherGroup(
+  ctx: GridContext,
+  a: Pt,
+  b: Pt,
+  group: number,
+): boolean {
+  const { grid } = ctx;
+  if (Math.abs(a[1] - b[1]) <= EPS) {
+    if (Math.abs(a[1] / grid - Math.round(a[1] / grid)) > EPS) return false;
+    const iy = Math.round(a[1] / grid);
+    if (iy < ctx.loY || iy > ctx.hiY) return false;
+    const lo = Math.min(a[0], b[0]);
+    const hi = Math.max(a[0], b[0]);
+    if (hi - lo <= EPS) return false;
+    const ixLo = Math.max(ctx.loX, Math.floor(lo / grid));
+    const ixHi = Math.min(ctx.hiX - 1, Math.ceil(hi / grid) - 1);
+    for (let ix = ixLo; ix <= ixHi; ix += 1) {
+      if (Math.min((ix + 1) * grid, hi) - Math.max(ix * grid, lo) <= EPS) continue;
+      if (hasOtherGroup(ctx.occupancy.get(segmentKey(ix, iy, 1)), group)) return true;
+    }
+    return false;
+  }
+  if (Math.abs(a[0] - b[0]) <= EPS) {
+    if (Math.abs(a[0] / grid - Math.round(a[0] / grid)) > EPS) return false;
+    const ix = Math.round(a[0] / grid);
+    if (ix < ctx.loX || ix > ctx.hiX) return false;
+    const lo = Math.min(a[1], b[1]);
+    const hi = Math.max(a[1], b[1]);
+    if (hi - lo <= EPS) return false;
+    const iyLo = Math.max(ctx.loY, Math.floor(lo / grid));
+    const iyHi = Math.min(ctx.hiY - 1, Math.ceil(hi / grid) - 1);
+    for (let iy = iyLo; iy <= iyHi; iy += 1) {
+      if (Math.min((iy + 1) * grid, hi) - Math.max(iy * grid, lo) <= EPS) continue;
+      if (hasOtherGroup(ctx.occupancy.get(segmentKey(ix, iy, 2)), group)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** 线段是否与其它信号组已占用的任意线段（网格段或桩线段）共线正长度重叠 */
+function segmentConflictsOtherGroup(
+  ctx: GridContext,
+  a: Pt,
+  b: Pt,
+  group: number,
+): boolean {
+  if (occupancyConflictsOtherGroup(ctx, a, b, group)) return true;
+  for (const used of ctx.usedStubs) {
+    if (used.group === group) continue;
+    if (segmentsOverlap(a, b, used.a, used.b)) return true;
+  }
+  return false;
+}
+
+/** 桩线（含法向引线与竖直段）与其它信号组已占用线段共线重叠即丢弃该候选 */
+function stubConflictsOtherGroup(ctx: GridContext, stub: Stub, group: number): boolean {
   for (const [a, b] of stubSegments(stub)) {
-    for (const used of ctx.usedStubs) {
-      if (used.group === group) continue;
-      // 不同信号汇入同一端口锚点时，入口桩线必然共用最后一小段，允许在该锚点处重叠；
-      // 否则绕行边会被迫沿节点边界列长距离贴边走，反而偏离网格/净距带。
-      if (Math.abs(used.anchor[0] - anchor[0]) <= EPS && Math.abs(used.anchor[1] - anchor[1]) <= EPS) {
-        continue;
-      }
-      if (segmentsOverlap(a, b, used.a, used.b)) return ctx.overlapPenalty;
+    if (segmentConflictsOtherGroup(ctx, a, b, group)) return true;
+  }
+  return false;
+}
+
+/** A* 单位网格段（H: ix..ix+1 / V: iy..iy+1）是否与其它信号组已占用线段冲突 */
+function gridStepConflictsOtherGroup(
+  ctx: GridContext,
+  ix: number,
+  iy: number,
+  dir: Dir,
+  group: number,
+): boolean {
+  const key = segmentKey(ix, iy, dir);
+  if (hasOtherGroup(ctx.occupancy.get(key), group)) return true;
+  if (ctx.usedStubs.length === 0) return false;
+  const { grid } = ctx;
+  const a: Pt = [ix * grid, iy * grid];
+  const b: Pt = dir === 1 ? [(ix + 1) * grid, iy * grid] : [ix * grid, (iy + 1) * grid];
+  for (const used of ctx.usedStubs) {
+    if (used.group === group) continue;
+    if (segmentsOverlap(a, b, used.a, used.b)) return true;
+  }
+  return false;
+}
+
+/** 把一条落在格线上的线段拆成单位网格段登记到 occupancy（非格点线段忽略，由 usedStubs 兜底） */
+function registerSegmentOccupancy(
+  ctx: GridContext,
+  a: Pt,
+  b: Pt,
+  group: number,
+): void {
+  const { grid } = ctx;
+  const add = (key: string): void => {
+    const owners = ctx.occupancy.get(key);
+    if (owners) owners.add(group);
+    else ctx.occupancy.set(key, new Set([group]));
+  };
+  if (Math.abs(a[1] - b[1]) <= EPS) {
+    if (Math.abs(a[1] / grid - Math.round(a[1] / grid)) > EPS) return;
+    const iy = Math.round(a[1] / grid);
+    if (iy < ctx.loY || iy > ctx.hiY) return;
+    const lo = Math.min(a[0], b[0]);
+    const hi = Math.max(a[0], b[0]);
+    if (hi - lo <= EPS) return;
+    const ixLo = Math.max(ctx.loX, Math.floor(lo / grid));
+    const ixHi = Math.min(ctx.hiX - 1, Math.ceil(hi / grid) - 1);
+    for (let ix = ixLo; ix <= ixHi; ix += 1) {
+      if (Math.min((ix + 1) * grid, hi) - Math.max(ix * grid, lo) <= EPS) continue;
+      add(segmentKey(ix, iy, 1));
+    }
+    return;
+  }
+  if (Math.abs(a[0] - b[0]) <= EPS) {
+    if (Math.abs(a[0] / grid - Math.round(a[0] / grid)) > EPS) return;
+    const ix = Math.round(a[0] / grid);
+    if (ix < ctx.loX || ix > ctx.hiX) return;
+    const lo = Math.min(a[1], b[1]);
+    const hi = Math.max(a[1], b[1]);
+    if (hi - lo <= EPS) return;
+    const iyLo = Math.max(ctx.loY, Math.floor(lo / grid));
+    const iyHi = Math.min(ctx.hiY - 1, Math.ceil(hi / grid) - 1);
+    for (let iy = iyLo; iy <= iyHi; iy += 1) {
+      if (Math.min((iy + 1) * grid, hi) - Math.max(iy * grid, lo) <= EPS) continue;
+      add(segmentKey(ix, iy, 2));
     }
   }
-  return 0;
 }
 
 function segmentKey(ix: number, iy: number, dir: Dir): string {
@@ -617,8 +758,10 @@ function recordStraightVertices(
 
 /**
  * 在 (格点 × 来向) 状态图上跑 A*：
- *  - 桩线作为多源起点 / 虚拟终点的接入成本；
- *  - 单位网格段成本 = 1 + 占用惩罚 + 转弯惩罚 + 净距软惩罚；
+ *  - 桩线作为多源起点 / 虚拟终点的接入成本；与其它信号组已占用线段共线重叠的
+ *    桩线候选直接丢弃（硬约束）；
+ *  - 单位网格段成本 = 1 + 转弯惩罚 + 净距软惩罚；与其它信号组已占用线段冲突的
+ *    单位步直接跳过（硬约束，不进入松弛）；
  *  - heuristic 为到目标锚点的曼哈顿距离（可采纳下界）。
  */
 function searchPath(
@@ -658,12 +801,12 @@ function searchPath(
     for (let iy = loY; iy <= hiY; iy += 1) {
       const stub = buildStub(start, columnIx * grid, iy * grid, grid, startBlocked);
       if (!stub) continue;
+      if (stubConflictsOtherGroup(ctx, stub, group)) continue;
       const index = indexOf(columnIx, iy, ctx);
       if (!startCandidates.has(index)) {
         startCandidates.set(index, {
           stub,
           penalty:
-            stubOverlapPenalty(ctx, stub, group, start) +
             stubEdgePenalty(ctx, stub) +
             stubCrossPenalty(ctx, stub, straight, crossingPenalty),
         });
@@ -675,12 +818,12 @@ function searchPath(
     for (let iy = loY; iy <= hiY; iy += 1) {
       const stub = buildStub(end, columnIx * grid, iy * grid, grid, endBlocked);
       if (!stub) continue;
+      if (stubConflictsOtherGroup(ctx, stub, group)) continue;
       const index = indexOf(columnIx, iy, ctx);
       if (!endCandidates.has(index)) {
         endCandidates.set(index, {
           stub,
           penalty:
-            stubOverlapPenalty(ctx, stub, group, end) +
             stubEdgePenalty(ctx, stub) +
             stubCrossPenalty(ctx, stub, straight, crossingPenalty),
         });
@@ -780,14 +923,10 @@ function searchPath(
         ? indexOf(Math.min(ix, nIx), iy, ctx)
         : indexOf(ix, Math.min(iy, nIy), ctx);
       if (strict && (stepDir === 1 ? blockedH[slot] : blockedV[slot])) continue;
-      const key = stepDir === 1
-        ? segmentKey(Math.min(ix, nIx), iy, 1)
-        : segmentKey(ix, Math.min(iy, nIy), 2);
-      const usedBy = ctx.occupancy.get(key);
-      const others = usedBy
-        ? (usedBy.has(group) ? usedBy.size - 1 : usedBy.size)
-        : 0;
-      const overlap = others > 0 ? ctx.overlapPenalty * (1 + Math.min(others - 1, 3) * 0.25) : 0;
+      const stepIx = stepDir === 1 ? Math.min(ix, nIx) : ix;
+      const stepIy = stepDir === 2 ? Math.min(iy, nIy) : iy;
+      // 不同信号硬约束：与其它信号组已占用段（网格段或桩线段）共线重叠的单位步不可通行
+      if (gridStepConflictsOtherGroup(ctx, stepIx, stepIy, stepDir, group)) continue;
       const near = strict && obstacles.softRects.length > 0 &&
         obstacles.softRects.some((rect) => segmentIntersectsRect(
           [ix * grid, iy * grid], [nIx * grid, nIy * grid], rect,
@@ -797,7 +936,7 @@ function searchPath(
         dir !== 0 && dir === stepDir
           ? straightVertexPenalty(straight, index, dir, crossingPenalty)
           : 0;
-      const ng = g + 1 + overlap + bend(dir, stepDir) + near + cross;
+      const ng = g + 1 + bend(dir, stepDir) + near + cross;
       const nIndex = indexOf(nIx, nIy, ctx);
       const nState = nIndex * 3 + stepDir;
       if (ng < dist[nState] - 1e-12) {
@@ -848,21 +987,19 @@ function registerOccupancy(ctx: GridContext, result: SearchResult, group: number
   for (let i = 1; i < gridPath.length; i += 1) {
     const [ax, ay] = coordsOf(gridPath[i - 1], ctx);
     const [bx, by] = coordsOf(gridPath[i], ctx);
-    const ix = Math.min(ax, bx) / ctx.grid;
-    const iy = Math.min(ay, by) / ctx.grid;
-    const dir: Dir = ax === bx ? 2 : 1;
-    const key = segmentKey(ix, iy, dir);
-    const owners = ctx.occupancy.get(key);
-    if (owners) owners.add(group);
-    else ctx.occupancy.set(key, new Set([group]));
+    registerSegmentOccupancy(ctx, [ax, ay], [bx, by], group);
   }
+  // 桩线段同样登记占用：落在格线上的拆成单位网格段写入 occupancy（不同信号不可共线重叠），
+  // 同时保留 usedStubs 以覆盖非格点锚点（如半格端口 y）的桩线。
   const startAnchor = result.startStub.points[0];
   const endAnchor = result.endStub.points[0];
   for (const [a, b] of stubSegments(result.startStub)) {
     ctx.usedStubs.push({ a, b, group, anchor: startAnchor });
+    registerSegmentOccupancy(ctx, a, b, group);
   }
   for (const [a, b] of stubSegments(result.endStub)) {
     ctx.usedStubs.push({ a, b, group, anchor: endAnchor });
+    registerSegmentOccupancy(ctx, a, b, group);
   }
 }
 
@@ -891,7 +1028,8 @@ function degradedPath(start: Pt, end: Pt, grid: number, margin: number): Array<[
 
 /**
  * 兜底路径是否仍遵守模块 margin 净距带：仅允许首段（源端口法向引线）穿越源模块、
- * 末段（目标端口法向引线）穿越目标模块，其余线段不得进入任何节点按 margin 膨胀后的内部。
+ * 末段（目标端口法向引线）穿越目标模块，其余线段不得进入任何节点按各自有效 margin
+ * 膨胀后的内部（薄型节点有效 margin 为 0）。
  */
 function pathRespectsMargin(
   points: readonly Pt[],
@@ -900,7 +1038,7 @@ function pathRespectsMargin(
   targetId: string,
 ): boolean {
   if (points.length < 2) return true;
-  const rects = ctx.obstacles.map((rect) => ({ id: rect.id, rect: inflateRect(rect, ctx.margin) }));
+  const rects = ctx.obstacles.map((rect) => ({ id: rect.id, rect: inflateRect(rect, rect.margin) }));
   const lastSegment = points.length - 1;
   for (let i = 1; i < points.length; i += 1) {
     const a = points[i - 1];
@@ -1114,8 +1252,8 @@ export interface RoutingResult {
   /** 与输入边一一对应的路由结果（边按 id 排序） */
   edges: RoutedEdge[];
   /**
-   * 是否所有边都在完整约束下（节点障碍 + 净距带 + 端口至少一格引出 + 已占用通道惩罚）
-   * 找到了严格路径。任一严格搜索失败（落到忽略障碍/降级通道）即为 false。
+   * 是否所有边都在完整约束下（节点障碍 + 净距带 + 端口至少一格引出 + 不同信号零共线
+   * 重叠）找到了严格路径。任一严格搜索失败（落到忽略障碍/降级通道）即为 false。
    */
   feasible: boolean;
 }

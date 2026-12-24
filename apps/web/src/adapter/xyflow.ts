@@ -48,12 +48,16 @@ import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
   GRID_SIZE,
+  THIN_NODE_HEIGHT,
   gridAlignedRect,
+  isThinBlockType,
+  isThinCanvasNode,
   minNodeHeightForPorts,
   portAnchors,
   quantizeToGrid,
+  thinNodeRect,
 } from './geometry';
-import type { Point } from './geometry';
+import type { Point, Rect } from './geometry';
 import { isRoutingFeasible, sameSignalJunctionPoints } from './routing';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
@@ -83,6 +87,8 @@ export interface FlowNodeData extends Record<string, unknown> {
   dragInvalid?: boolean;
   /** 是否显示输入/输出端口名文字（缺省仅 Compute 显示） */
   portLabelsVisible?: boolean;
+  /** 是否薄型节点（Goto / From / Inport / Outport）：高 1.5 格、中心落在格线上 */
+  thin?: boolean;
 }
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -107,6 +113,26 @@ export interface CanvasSelection {
 }
 
 /**
+ * Goto / From 五边形标签顶点（SVG polygon points 字符串）：
+ * - Goto：左侧等腰直角三角形尖角，(h/2,0) → (w,0) → (w,h) → (h/2,h) → (0,h/2)；
+ * - From：右侧等腰直角三角形尖角，(0,0) → (w-h/2,0) → (w,h/2) → (w-h/2,h) → (0,h)；
+ * 其余类型返回 undefined（保持矩形外观）。
+ */
+export function thinShapePoints(
+  blockType: string,
+  w: number,
+  h: number,
+): string | undefined {
+  if (blockType === 'Goto') {
+    return `${h / 2},0 ${w},0 ${w},${h} ${h / 2},${h} 0,${h / 2}`;
+  }
+  if (blockType === 'From') {
+    return `0,0 ${w - h / 2},0 ${w},${h / 2} ${w - h / 2},${h} 0,${h}`;
+  }
+  return undefined;
+}
+
+/**
  * 端口名、方向、锚点与端口文字全部来自 `flow.ports`（BlockSpec.ports 的派生），
  * 绝不内置端口名清单。矩形严格由 `.ode-block` 的无圆角边框 + 量化尺寸保证。
  */
@@ -122,14 +148,21 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
     ...(flow.anchors ?? {}),
   };
   const showPortLabels = flow.portLabelsVisible !== false;
-  // 高度 2 个网格单位（40px）的紧凑节点：启用紧凑排版（符号居中、弱化下方名称）
-  const compact = flow.height <= COMPACT_NODE_HEIGHT;
-  // 中心主符号：派生符号（常量值 / Goto / From / 源模式）优先，否则沿用类型显示名
+  // 薄型节点（Goto / From / Inport / Outport）：绘制高度 1.5 格（30px），中心落在格线上
+  const thin = flow.thin === true || isThinBlockType(flow.blockType);
+  // 高度不超过 2 个网格单位（40px，含 30px 薄型）的节点启用紧凑排版（符号居中、弱化下方名称）
+  const compact = thin || flow.height <= COMPACT_NODE_HEIGHT;
+  // Goto / From 五边形背景（尖角在左/右边界中点，端口三角尖端恰好落在尖角处）
+  const shapePoints = thinShapePoints(flow.blockType, flow.width, flow.height);
+  // 中心主符号：派生符号（常量值 / `[tag]` / 接口名 / 源模式）优先，否则沿用类型显示名；
+  // 用 `??` 保留空串（tag/端口名为空时显示空串而非回退类型名）
   const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;
   const centerDetail = typeof flow.detail === 'string' && flow.detail.length > 0 ? flow.detail : undefined;
-  // 缩放最小高度：80px 节点保持既有下限 80；紧凑节点按自身高度放宽到 40，
+  // 缩放最小高度：80px 节点保持既有下限 80；紧凑节点按自身高度放宽到 40（薄型锁 30），
   // 但仍不低于端口数决定的最小高度（端口多时自动抬高）。
-  const resizeBaseHeight = Math.min(RESIZE_MIN_HEIGHT, flow.height);
+  const resizeBaseHeight = thin
+    ? THIN_NODE_HEIGHT
+    : Math.min(RESIZE_MIN_HEIGHT, flow.height);
   return createElement(
     'div',
     {
@@ -142,6 +175,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       },
       'data-block-type': flow.blockType,
       ...(compact ? { 'data-compact': 'true' } : {}),
+      ...(thin ? { 'data-thin': 'true' } : {}),
       ...(focused ? { 'data-node-focused': 'true' } : {}),
       ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
     },
@@ -153,10 +187,33 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
         resizeBaseHeight,
         minNodeHeightForPorts(ports, resizeBaseHeight),
       ),
+      ...(thin ? { maxHeight: THIN_NODE_HEIGHT } : {}),
       keepAspectRatio: false,
       handleClassName: 'ode-resize-handle',
       lineClassName: 'ode-resize-line',
     }),
+    // Goto / From 五边形标签：内联 SVG polygon（填充+描边），绝对定位铺满、不拦截指针、位于文字下层
+    ...(shapePoints !== undefined
+      ? [
+          createElement(
+            'svg',
+            {
+              key: 'shape',
+              className: 'ode-node-shape',
+              viewBox: `0 0 ${flow.width} ${flow.height}`,
+              width: flow.width,
+              height: flow.height,
+              'aria-hidden': 'true',
+            },
+            createElement('polygon', {
+              points: shapePoints,
+              fill: '#f3f0ff',
+              stroke: '#7c5cd6',
+              strokeWidth: 1,
+            }),
+          ),
+        ]
+      : []),
     // 模块自身的固有标签（类型/符号）居中，可带小字细节；用户设置的显示名称在最下方
     createElement(
       'span',
@@ -302,14 +359,19 @@ export function toFlowNodes(
   return canvas.nodes.map((node): FlowNode => {
     const data = (node.data ?? {}) as unknown as Partial<FlowNodeData>;
     const isFocused = focusedId !== undefined && focusedId === node.id;
-    // 最后一道网格约束：position/width/height/measured 全部由量化矩形给出，
-    // 保证矩形四角落在网格点上，且与 portAnchors 使用的 w/h 完全一致。
-    const rect = gridAlignedRect({
+    const blockType = data.blockType ?? data.type ?? '';
+    const thin = data.thin === true || isThinBlockType(blockType);
+    // 最后一道网格约束：
+    // - 普通节点四角落在网格点上，与 portAnchors 使用的 w/h 完全一致；
+    // - 薄型节点（Goto/From/Inport/Outport）走 thinNodeRect：x/w 对齐网格、高恒为
+    //   THIN_NODE_HEIGHT（1.5 格）、纵向中心吸附格线（不能用 gridAlignedRect，否则 30 会被量化成 40）。
+    const rawRect = {
       x: node.x,
       y: node.y,
       w: node.w ?? data.width ?? DEFAULT_NODE_WIDTH,
       h: node.h ?? data.height ?? DEFAULT_NODE_HEIGHT,
-    });
+    };
+    const rect = thin ? thinNodeRect(rawRect) : gridAlignedRect(rawRect);
     return {
       id: node.id,
       type: 'ode-block',
@@ -321,7 +383,8 @@ export function toFlowNodes(
       selected: selected.has(node.id),
       data: {
         label: data.label ?? node.id,
-        blockType: data.blockType ?? data.type ?? '',
+        blockType,
+        ...(thin ? { thin: true } : {}),
         ...(typeof data.typeLabel === 'string' ? { typeLabel: data.typeLabel } : {}),
         ...(typeof data.symbol === 'string' ? { symbol: data.symbol } : {}),
         ...(typeof data.detail === 'string' ? { detail: data.detail } : {}),
@@ -500,22 +563,31 @@ export interface FlowBridge {
 
 const INVALID_CONNECTION_NOTICE = '只能从输出端口连接到输入端口';
 
-/** 两节点矩形是否重叠或相距不足一个网格净距（与新增模块落位规则一致） */
+/**
+ * 两节点矩形是否重叠或相距不足 `gap` 净距：
+ * - 普通节点之间 gap = grid（至少保留一个网格净距，既有权衡不变）；
+ * - 任一参与方为薄型节点时 gap = 0（允许几乎贴合，仅禁止矩形实际相交）。
+ */
 function rectsConflict(
   a: { x: number; y: number; w?: number; h?: number },
   b: { x: number; y: number; w?: number; h?: number },
-  grid: number,
+  gap: number,
 ): boolean {
   const aw = a.w ?? DEFAULT_NODE_WIDTH;
   const ah = a.h ?? DEFAULT_NODE_HEIGHT;
   const bw = b.w ?? DEFAULT_NODE_WIDTH;
   const bh = b.h ?? DEFAULT_NODE_HEIGHT;
   return !(
-    a.x + aw + grid <= b.x ||
-    a.x >= b.x + bw + grid ||
-    a.y + ah + grid <= b.y ||
-    a.y >= b.y + bh + grid
+    a.x + aw + gap <= b.x ||
+    a.x >= b.x + bw + gap ||
+    a.y + ah + gap <= b.y ||
+    a.y >= b.y + bh + gap
   );
+}
+
+/** CanvasNode 是否薄型（selector 的 data.thin 或块类型判定） */
+function nodeIsThin(node: CanvasNode): boolean {
+  return node.data?.thin === true || isThinCanvasNode(node);
 }
 
 /**
@@ -538,6 +610,22 @@ export function isCanvasMoveFeasible(
     const patch = byId.get(node.id);
     if (!patch) return node;
     moved.add(node.id);
+    const thin = nodeIsThin(node);
+    if (thin) {
+      // 薄型节点：高恒为 THIN_NODE_HEIGHT、x/w 对齐网格、y 按纵向中心吸附格线；
+      // 忽略 patch.h（缩放手柄锁定 30），也不按端口最小高度抬到 40/80。
+      const baseW = finite(node.w) ? node.w : DEFAULT_NODE_WIDTH;
+      const rect = thinNodeRect(
+        {
+          x: finite(patch.x) ? patch.x : node.x,
+          y: finite(patch.y) ? patch.y : node.y,
+          w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
+          h: THIN_NODE_HEIGHT,
+        },
+        grid,
+      );
+      return { ...node, ...rect };
+    }
     const baseH = finite(node.h) ? node.h : DEFAULT_NODE_HEIGHT;
     // 80px 节点沿用既有最小高度 80；40px 紧凑节点按自身高度作为端口下限基准
     const minHeight = minNodeHeightForPorts(node.ports, Math.min(RESIZE_MIN_HEIGHT, baseH));
@@ -552,9 +640,12 @@ export function isCanvasMoveFeasible(
   });
   for (const node of nodes) {
     if (!moved.has(node.id)) continue;
+    const nodeThin = nodeIsThin(node);
     for (const other of nodes) {
       if (other.id === node.id) continue;
-      if (rectsConflict(node, other, grid)) return false;
+      // 薄型参与的冲突判定额外间距为 0（仅禁止矩形相交）；普通节点之间仍保留一格净距
+      const gap = nodeThin || nodeIsThin(other) ? 0 : grid;
+      if (rectsConflict(node, other, gap)) return false;
     }
   }
   return isRoutingFeasible(nodes, canvas.edges, { grid });
@@ -579,22 +670,37 @@ export function applyFlowDragPreview(
     const nodeData = node.data;
     const baseW = nodeData.width ?? DEFAULT_NODE_WIDTH;
     const baseH = nodeData.height ?? DEFAULT_NODE_HEIGHT;
-    const minHeight = minNodeHeightForPorts(
-      nodeData.ports,
-      Math.min(RESIZE_MIN_HEIGHT, baseH),
-    );
-    const rect = gridAlignedRect(
-      {
-        x: finite(patch.x) ? patch.x : node.position.x,
-        y: finite(patch.y) ? patch.y : node.position.y,
-        w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
-        h: Math.max(
-          minHeight,
-          finite(patch.h) ? Math.max(grid, patch.h) : baseH,
-        ),
-      },
-      grid,
-    );
+    const thin = nodeData.thin === true || isThinCanvasNode({ data: nodeData });
+    let rect: Rect;
+    if (thin) {
+      // 薄型节点预览：高恒为 THIN_NODE_HEIGHT、中心吸附格线、x/w 对齐网格
+      rect = thinNodeRect(
+        {
+          x: finite(patch.x) ? patch.x : node.position.x,
+          y: finite(patch.y) ? patch.y : node.position.y,
+          w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
+          h: THIN_NODE_HEIGHT,
+        },
+        grid,
+      );
+    } else {
+      const minHeight = minNodeHeightForPorts(
+        nodeData.ports,
+        Math.min(RESIZE_MIN_HEIGHT, baseH),
+      );
+      rect = gridAlignedRect(
+        {
+          x: finite(patch.x) ? patch.x : node.position.x,
+          y: finite(patch.y) ? patch.y : node.position.y,
+          w: finite(patch.w) ? Math.max(grid, patch.w) : baseW,
+          h: Math.max(
+            minHeight,
+            finite(patch.h) ? Math.max(grid, patch.h) : baseH,
+          ),
+        },
+        grid,
+      );
+    }
     return {
       ...node,
       position: { x: rect.x, y: rect.y },

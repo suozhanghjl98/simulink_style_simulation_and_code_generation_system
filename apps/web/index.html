@@ -145,7 +145,7 @@
       .ode-block-type {
         position: absolute; top: 50%; left: 50%; transform: translate(-50%, -55%);
         font-size: 12px; font-weight: 650; line-height: 1; color: #24324c;
-        white-space: nowrap; pointer-events: none;
+        white-space: nowrap; pointer-events: none; z-index: 1;
       }
       /* 主符号旁的小字细节（常量标记 / Goto/From 标签 / 源模式提示） */
       .ode-block-detail {
@@ -164,6 +164,27 @@
       .ode-block[data-compact="true"] .ode-port-label {
         font-size: 10px; padding: 0 2px;
       }
+      /* Goto / From 五边形标签背景（内联 SVG polygon）：绝对定位铺满、不拦截指针、位于文字下层 */
+      .ode-node-shape {
+        position: absolute; inset: 0; z-index: 0; pointer-events: none;
+        overflow: visible; display: block;
+      }
+      /* 薄型节点（Goto / From / Inport / Outport，高 1.5 格 = 30px）：
+         中心属性约 11px、底部名称 8px，上下错开不重叠；覆盖 40px 紧凑排版 */
+      .ode-block[data-thin="true"] { padding: 0; }
+      .ode-block[data-thin="true"] .ode-block-type {
+        top: 42%; transform: translate(-50%, -50%);
+        max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis;
+        font-size: 11px; letter-spacing: 0;
+      }
+      .ode-block[data-thin="true"] .ode-block-label {
+        left: 4px; right: 4px; bottom: 1px; font-size: 8px; line-height: 1; opacity: .78;
+      }
+      /* 五边形尖角区域留白：避免文字压到左侧（Goto）/ 右侧（From）尖角 */
+      .ode-block[data-block-type="Goto"][data-thin="true"] .ode-block-type,
+      .ode-block[data-block-type="From"][data-thin="true"] .ode-block-type {
+        max-width: calc(100% - 36px);
+      }
       /* 模块名称统一显示在最下方：衬线体、比正文小一号，过长省略避免溢出 */
       .ode-block-label {
         position: absolute; left: 6px; right: 6px; bottom: 2px;
@@ -171,7 +192,7 @@
         font-family: Georgia, "Times New Roman", "Songti SC", SimSun, serif;
         font-size: 11px; font-weight: 500;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-        pointer-events: none;
+        pointer-events: none; z-index: 1;
       }
       /* 非法拖动/缩放位置预览：半透明红色覆盖移动中的模块（不拦截指针） */
       .ode-block-drag-invalid {
@@ -182,10 +203,13 @@
       .ode-block[data-block-type="UnitDelay"] { background: #f0ecff; border-color: #8b6fd6; }
       .ode-block[data-block-type="ZOH"] { background: #fff4e6; border-color: #dda24b; }
       .ode-block[data-block-type="Compute"] { background: #eafaf3; border-color: #4aa987; }
-      /* 常量 / 别名块（Simulink 风格区分；形状仍为严格矩形） */
+      /* 常量块（Simulink 风格区分；形状仍为严格矩形） */
       .ode-block[data-block-type="Constant"] { background: #fff9db; border-color: #d4a72c; }
-      .ode-block[data-block-type="Goto"] { background: #f3f0ff; border-color: #7c5cd6; }
-      .ode-block[data-block-type="From"] { background: #f3f0ff; border-color: #7c5cd6; }
+      /* Goto / From：容器透明、去矩形边框，外观由内联 SVG 五边形（#f3f0ff 填充 / #7c5cd6 描边）绘制 */
+      .ode-block[data-block-type="Goto"],
+      .ode-block[data-block-type="From"] {
+        background: transparent; border: 0; box-shadow: none;
+      }
       .react-flow__node.selected .ode-block { outline: 2px solid var(--accent); outline-offset: 2px; }
       /* 模块缩放手柄：选中模块后四角/四边可拖拽改尺寸 */
       .ode-block .react-flow__resize-control.line { border-color: rgba(75, 131, 214, .65); }

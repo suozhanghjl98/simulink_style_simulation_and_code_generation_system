@@ -12,9 +12,13 @@ import { computePortsFromBody } from '../../../../packages/blockspecs/src/comput
 export const GRID_SIZE = 20;
 export const DEFAULT_NODE_WIDTH = 160;
 export const DEFAULT_NODE_HEIGHT = 80;
-/** 紧凑节点（常量 / 别名 / 无输入源模式 / 子模块输入输出标签）默认尺寸：2 个网格单位高、6 个网格单位宽 */
+/** 紧凑节点（常量 / 无输入源模式）默认尺寸：2 个网格单位高、6 个网格单位宽 */
 export const COMPACT_NODE_WIDTH = 120;
 export const COMPACT_NODE_HEIGHT = 40;
+/** 薄型紧凑节点（Goto / From / 子模块 Inport / Outport）绘制高度：1.5 个网格单位（30px） */
+export const THIN_NODE_HEIGHT = GRID_SIZE * 1.5;
+/** 薄型节点类型：纵向中心落在格线上，绘制高度 1.5 格，路由不设净距带 */
+const THIN_NODE_TYPES: readonly string[] = Object.freeze(['Goto', 'From', 'Inport', 'Outport']);
 export const GRID_COLUMNS = 4;
 export const GRID_STEP_X = DEFAULT_NODE_WIDTH + GRID_SIZE * 4;
 export const GRID_STEP_Y = DEFAULT_NODE_HEIGHT + GRID_SIZE * 3;
@@ -29,6 +33,21 @@ export interface Point {
 export interface Rect extends Point {
   w: number;
   h: number;
+}
+
+/** 是否薄型节点类型（Goto / From / Inport / Outport） */
+export function isThinBlockType(blockType: string | undefined | null): boolean {
+  return THIN_NODE_TYPES.includes(String(blockType ?? ''));
+}
+
+/** 画布节点是否薄型：块类型存放在 data.type（selector）或 data.blockType（flow 节点） */
+export function isThinCanvasNode(
+  node: { data?: Record<string, unknown> } | undefined,
+): boolean {
+  const data = node?.data;
+  if (!data) return false;
+  const type = typeof data.type === 'string' ? data.type : data.blockType;
+  return typeof type === 'string' && isThinBlockType(type);
 }
 
 export function quantizeToGrid(value: number, grid: number = GRID_SIZE): number {
@@ -77,6 +96,21 @@ export function gridAlignedRect(rect: Rect, grid: number = GRID_SIZE): Rect {
   };
 }
 
+/**
+ * 薄型节点矩形（Goto / From / Inport / Outport）：
+ * - x / w 对齐网格；
+ * - 绘制高度固定为 1.5 个网格单位（THIN_NODE_HEIGHT）；
+ * - 纵向中心吸附到格线上（y = centerY - h/2，因此 y 可能带半格偏移）。
+ */
+export function thinNodeRect(rect: Rect, grid: number = GRID_SIZE): Rect {
+  const step = gridStep(grid);
+  const h = THIN_NODE_HEIGHT * (step / GRID_SIZE);
+  const x = quantizeToGrid(rect.x, step);
+  const w = Math.max(step, quantizeToGrid(rect.w, step));
+  const centerY = quantizeToGrid(rect.y + rect.h / 2, step);
+  return { x, y: centerY - h / 2, w, h };
+}
+
 /** 四角是否全部落在网格点上（供画布层与测试共用的纯判定） */
 export function isGridAlignedRect(rect: Rect, grid: number = GRID_SIZE): boolean {
   const step = gridStep(grid);
@@ -89,8 +123,21 @@ export function normalizedRect(
   node: { x?: number; y?: number; w?: number; h?: number } | undefined,
   fallback: Rect,
   grid: number = GRID_SIZE,
+  thin: boolean = false,
 ): Rect {
   const step = gridStep(grid);
+  if (thin) {
+    // 薄型节点（Goto/From/Inport/Outport）：高 1.5 格、纵向中心锁在格线上，x/w 对齐网格
+    return thinNodeRect(
+      {
+        x: node?.x ?? fallback.x,
+        y: node?.y ?? fallback.y,
+        w: node?.w ?? fallback.w,
+        h: node?.h ?? fallback.h,
+      },
+      step,
+    );
+  }
   return gridAlignedRect(
     {
       x: node?.x ?? fallback.x,
@@ -115,9 +162,10 @@ function isSourceCompute(params: Readonly<Record<string, unknown>> | undefined):
 
 /**
  * 默认节点尺寸（纯函数，不依赖 store / registry）：按块类型与参数派生并量化到网格。
- * - Constant / Goto / From / Inport / Outport 与无输入源模式 Compute：紧凑尺寸 120×40（2 个网格单位高）；
+ * - Goto / From / Inport / Outport：薄型尺寸 120×30（1.5 个网格单位高，纵向中心落在格线上）；
+ * - Constant 与无输入源模式 Compute：紧凑尺寸 120×40（2 个网格单位高）；
  * - 其余块（Integrator / ZOH / UnitDelay / 有输入 Compute / Observer / Subsystem 等）：保持 160×80。
- * 显式 view 尺寸仍优先于这里的默认值。
+ * 显式 view 尺寸仍优先于这里的默认值（薄型节点的高度固定为 1.5 格）。
  */
 export function defaultNodeSize(
   blockType: string,
@@ -126,23 +174,24 @@ export function defaultNodeSize(
 ): { readonly w: number; readonly h: number } {
   const step = gridStep(grid);
   const type = String(blockType ?? '');
+  const thin = isThinBlockType(type);
   const compact =
-    type === 'Constant' ||
-    type === 'Goto' ||
-    type === 'From' ||
-    type === 'Inport' ||
-    type === 'Outport' ||
-    (type === 'Compute' && isSourceCompute(params));
+    type === 'Constant' || (type === 'Compute' && isSourceCompute(params));
+  const fallbackH = thin
+    ? THIN_NODE_HEIGHT * (step / GRID_SIZE)
+    : compact
+      ? COMPACT_NODE_HEIGHT
+      : DEFAULT_NODE_HEIGHT;
   return {
-    w: quantizedSize(undefined, compact ? COMPACT_NODE_WIDTH : DEFAULT_NODE_WIDTH, step),
-    h: quantizedSize(undefined, compact ? COMPACT_NODE_HEIGHT : DEFAULT_NODE_HEIGHT, step),
+    w: quantizedSize(undefined, thin || compact ? COMPACT_NODE_WIDTH : DEFAULT_NODE_WIDTH, step),
+    h: thin ? fallbackH : quantizedSize(undefined, fallbackH, step),
   };
 }
 
 /**
  * 缺失 `view.nodes` 时按网格布局生成默认几何。
  * 以块 ID 排序后逐行排布，保证与 `view` 是否存在、键顺序无关；
- * 每个块使用其类型/参数派生的默认尺寸（紧凑块 120×40，其余 160×80）。
+ * 每个块使用其类型/参数派生的默认尺寸（薄型 120×30、紧凑 120×40、其余 160×80）。
  */
 export function defaultGridLayout(
   semantic: Semantic,
@@ -150,26 +199,23 @@ export function defaultGridLayout(
 ): ReadonlyMap<string, Rect> {
   const blocks = [...semantic.blocks].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const layout = new Map<string, Rect>();
+  const step = gridStep(grid);
   blocks.forEach((block, index) => {
     const column = index % GRID_COLUMNS;
     const row = Math.floor(index / GRID_COLUMNS);
+    const type = String(block.type);
     const size = defaultNodeSize(
-      String(block.type),
+      type,
       (block.params ?? {}) as Readonly<Record<string, unknown>>,
       grid,
     );
-    layout.set(
-      block.id,
-      gridAlignedRect(
-        {
-          x: GRID_ORIGIN_X + column * GRID_STEP_X,
-          y: GRID_ORIGIN_Y + row * GRID_STEP_Y,
-          w: size.w,
-          h: size.h,
-        },
-        gridStep(grid),
-      ),
-    );
+    const raw = {
+      x: GRID_ORIGIN_X + column * GRID_STEP_X,
+      y: GRID_ORIGIN_Y + row * GRID_STEP_Y,
+      w: size.w,
+      h: size.h,
+    };
+    layout.set(block.id, isThinBlockType(type) ? thinNodeRect(raw, step) : gridAlignedRect(raw, step));
   });
   return layout;
 }
@@ -178,23 +224,18 @@ export function defaultGridLayout(
 const PORT_SPACING = 2 * GRID_SIZE;
 
 /**
- * 同侧端口纵向坐标：全部落在网格点（GRID_SIZE 整数倍）且位于 [0, h] 内。
- * - 单端口居中并吸附到最近网格点；
- * - 多端口优先采用 2 个网格单位间隔（40px）并按整体竖向居中：
+ * 同侧端口纵向坐标（相对节点左上角）：位于 [0, h] 内。
+ * - 单端口恒取节点垂直中心 h/2（薄型节点 h=1.5 格时该值恰为半格，配合节点中心
+ *   落在格线上，端口绝对坐标仍落在格线/格点上）；
+ * - 多端口优先采用 2 个网格单位间隔（40px）并按整体竖向居中（全部落在网格点上）：
  *   能放下时相邻端口间隔恒为 2*GRID_SIZE；
  * - 节点高度不足以按 2 格摆放时（极端多端口/被压矮），退化为
  *   `floor(h / (n-1))` 的整数倍网格间隔，仍保证端点在格点上且不越界。
  */
 function sidePortYs(count: number, h: number): number[] {
   if (count <= 0) return [];
+  if (count === 1) return [h / 2];
   const maxGridSteps = Math.max(0, Math.floor(h / GRID_SIZE));
-  if (count === 1) {
-    const centerUnits = Math.max(
-      0,
-      Math.min(maxGridSteps, Math.round(h / 2 / GRID_SIZE)),
-    );
-    return [centerUnits * GRID_SIZE];
-  }
   const targetUnits = Math.round(PORT_SPACING / GRID_SIZE);
   const stepUnits = Math.min(targetUnits, Math.floor(maxGridSteps / (count - 1)));
   if (stepUnits >= 1) {
@@ -214,8 +255,8 @@ function sidePortYs(count: number, h: number): number[] {
 }
 
 /**
- * 端口布局所需的最小节点高度：同侧端口按 2 个网格单位（40px）间隔并在上下各留
- * 一格内边距，即 max(默认高度 80, 同侧最大端口数 × 40)。输入/输出变多时节点可据此自动长高。
+ * 端口布局所需的最小节点高度：单端口保持 baseHeight（薄型 30 / 紧凑 40 / 常规 80）；
+ * 同侧多端口按 2 个网格单位（40px）间隔，高度至少为 端口数 × 40。输入/输出变多时节点自动长高。
  */
 export function minNodeHeightForPorts(
   ports: readonly PortSpec[],
@@ -228,6 +269,7 @@ export function minNodeHeightForPorts(
     else if (port.direction === 'out') outCount += 1;
   }
   const maxSide = Math.max(1, inCount, outCount);
+  if (maxSide <= 1) return baseHeight;
   return Math.max(baseHeight, maxSide * 2 * GRID_SIZE);
 }
 

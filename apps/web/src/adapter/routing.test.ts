@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasEdge, CanvasNode, PortSpec } from '@ode/contracts';
-import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, GRID_SIZE, portAnchors } from './geometry';
+import {
+  DEFAULT_NODE_HEIGHT,
+  DEFAULT_NODE_WIDTH,
+  GRID_SIZE,
+  THIN_NODE_HEIGHT,
+  portAnchors,
+} from './geometry';
 import {
   evaluateOrthogonalRouting,
   isRoutingFeasible,
@@ -38,6 +44,19 @@ function edge(
   overrides: Partial<CanvasEdge> = {},
 ): CanvasEdge {
   return { id, source, sourceHandle: 'y', target, targetHandle: 'u', ...overrides };
+}
+
+/** 薄型节点（Goto / From / Inport / Outport）：120×30，纵向中心落在格线上（y 可为 5 mod 20） */
+function thinNode(id: string, type: string, x: number, centerY: number, w: number = 120): CanvasNode {
+  return {
+    id,
+    x,
+    y: centerY - THIN_NODE_HEIGHT / 2,
+    w,
+    h: THIN_NODE_HEIGHT,
+    ports: PORTS.map((port) => ({ ...port })),
+    data: { type },
+  };
 }
 
 function segments(points: readonly Pt[]): Array<[Pt, Pt]> {
@@ -215,6 +234,16 @@ function demoLayout(): { nodes: CanvasNode[]; edges: CanvasEdge[] } {
   return { nodes, edges };
 }
 
+/**
+ * demoLayout 去掉 L6 后的可行布局：L6（d2 -> c1）与 L3（z1 -> c1）不同源却争用同一
+ * 目标端口 c1.u，新规则下入口引线必然共线重叠而严格不可行；去掉 L6 后所有目标端口
+ * 唯一（或同信号共享），可严格无重叠路由。
+ */
+function feasibleDemoLayout(): { nodes: CanvasNode[]; edges: CanvasEdge[] } {
+  const { nodes, edges } = demoLayout();
+  return { nodes, edges: edges.filter((item) => item.id !== 'L6') };
+}
+
 describe('routeOrthogonalEdges', () => {
   it('单条前向边：锚点精确、正交、中间折点格点对齐', () => {
     const a = node('a', 40, 40);
@@ -350,42 +379,52 @@ describe('routeOrthogonalEdges', () => {
     ).toBe(true);
   });
 
-  it('不同信号的并行边：主干通道分开，仅允许在共同目标端口的入口桩线汇合', () => {
-    const c = node('c', 700, 200);
-    const nodes = [node('a1', 40, 40), node('a2', 40, 200), node('a3', 40, 360), c];
-    const result = routeOrthogonalEdges(nodes, [
-      edge('e1', 'a1', 'c'),
-      edge('e2', 'a2', 'c'),
-      edge('e3', 'a3', 'c'),
-    ]);
-    expect(result).toHaveLength(3);
-    for (const routed of result) {
+  it('不同信号在网格上共享一段会被硬性避开：可行时零共线重叠（只允许点相交）', () => {
+    // 两堵墙在 y=200 只留一条水平网格通道：两个不同信号都必须从左穿到右。
+    // 先路由的边占用该通道后，后路由的边必须整体绕行，绝不允许共线重叠。
+    const nodes = [
+      node('a1', 40, 40),
+      node('a2', 40, 200),
+      node('c1', 760, 40),
+      node('c2', 760, 200),
+      node('wallTop', 340, -300, { w: 120, h: 480 }),
+      node('wallBot', 340, 220, { w: 120, h: 480 }),
+    ];
+    const edges = [edge('e1', 'a1', 'c1'), edge('e2', 'a2', 'c2')];
+    const evaluated = evaluateOrthogonalRouting(nodes, edges);
+    expect(evaluated.feasible).toBe(true);
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+    expect(evaluated.edges.map((item) => item.id)).toEqual(['e1', 'e2']);
+    const byId = new Map(nodes.map((item) => [item.id, item]));
+    expect(evaluated.edges[0].points[0]).toEqual(anchorOf(byId.get('a1')!, 'y', true));
+    expect(evaluated.edges[0].points[evaluated.edges[0].points.length - 1])
+      .toEqual(anchorOf(byId.get('c1')!, 'u', false));
+    expect(evaluated.edges[1].points[0]).toEqual(anchorOf(byId.get('a2')!, 'y', true));
+    expect(evaluated.edges[1].points[evaluated.edges[1].points.length - 1])
+      .toEqual(anchorOf(byId.get('c2')!, 'u', false));
+    for (const routed of evaluated.edges) {
       assertOrthogonal(routed.points);
       assertGridInterior(routed.points);
+      assertLeadExtensions(routed.points);
     }
-    // 三条边均汇入同一锚点 c.u(700,240)：重叠只允许出现在目标入口段 [660..700]×y=240，
-    // 主干竖直/水平通道仍分开（不同信号）
-    const overlaps: Array<{ y: number; lo: number; hi: number }> = [];
-    for (let i = 0; i < result.length; i += 1) {
-      for (let j = i + 1; j < result.length; j += 1) {
-        for (const [p1, p2] of segments(result[i].points)) {
-          for (const [q1, q2] of segments(result[j].points)) {
-            if (!segmentsOverlap(p1, p2, q1, q2)) continue;
-            expect(Math.abs(p1[1] - p2[1])).toBeLessThan(1e-9);
-            overlaps.push({
-              y: p1[1],
-              lo: Math.max(Math.min(p1[0], p2[0]), Math.min(q1[0], q2[0])),
-              hi: Math.min(Math.max(p1[0], p2[0]), Math.max(q1[0], q2[0])),
-            });
-          }
-        }
-      }
-    }
-    expect(overlaps.length).toBeGreaterThan(0);
-    for (const item of overlaps) {
-      expect(item.y).toBe(240);
-      expect(item.lo).toBeGreaterThanOrEqual(660);
-      expect(item.hi).toBeLessThanOrEqual(700);
+    // 不同信号：任意两条边的任意线段都不得同向共线正长度重叠（交叉/端点接触允许）
+    assertNoOverlap(evaluated.edges[0], evaluated.edges[1]);
+  });
+
+  it('不同信号汇入同一目标端口：严格路由不可行，降级路径仍正交合法且保持引线', () => {
+    // 三条不同源的边汇入同一端口 c.u：入口水平引线必然共线重叠，新规则下严格不可行，
+    // 但仍须返回正交合法、带端口引线的降级路径，并以 feasible=false 报告。
+    const c = node('c', 700, 200);
+    const nodes = [node('a1', 40, 40), node('a2', 40, 200), node('a3', 40, 360), c];
+    const edges = [edge('e1', 'a1', 'c'), edge('e2', 'a2', 'c'), edge('e3', 'a3', 'c')];
+    expect(isRoutingFeasible(nodes, edges)).toBe(false);
+    const evaluated = evaluateOrthogonalRouting(nodes, edges);
+    expect(evaluated.feasible).toBe(false);
+    expect(evaluated.edges).toHaveLength(3);
+    for (const routed of evaluated.edges) {
+      assertOrthogonal(routed.points);
+      assertGridInterior(routed.points);
+      assertLeadExtensions(routed.points);
     }
   });
 
@@ -438,7 +477,7 @@ describe('routeOrthogonalEdges', () => {
     expect(pathIntersectsRect(points, plainRect(b))).toBe(false);
   });
 
-  it('多个障碍与多条边：所有结果均不穿矩形且互不共线重叠', () => {
+  it('多个障碍与多条边：所有结果均不穿矩形，不同信号零共线重叠、同信号可共享路径', () => {
     const nodes = [
       node('a', 40, 40),
       node('b', 40, 200),
@@ -447,12 +486,14 @@ describe('routeOrthogonalEdges', () => {
       node('c', 600, 40),
       node('d', 600, 200),
     ];
-    const result = routeOrthogonalEdges(nodes, [
+    const edges = [
       edge('e1', 'a', 'c'),
       edge('e2', 'b', 'd'),
-      edge('e3', 'a', 'd'),
-    ]);
+      edge('e3', 'a', 'c'),
+    ];
+    const result = routeOrthogonalEdges(nodes, edges);
     expect(result.map((item) => item.id)).toEqual(['e1', 'e2', 'e3']);
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
     for (const routed of result) {
       assertOrthogonal(routed.points);
       assertGridInterior(routed.points);
@@ -463,19 +504,14 @@ describe('routeOrthogonalEdges', () => {
         }
       }
     }
-    // e1 与 e3 同为源端口 a:y 的同一信号（允许重叠）；e2 与 e3 虽信号不同但同为目标端口 d:u，
-    // 仅允许最后入口桩线重叠；除此之外不同信号主干不得共线
+    // e1 与 e3 同为源端口 a:y 的同一信号（允许共线重叠/共享路径）；e2 为另一信号，
+    // 与 e1/e3 之间必须零共线重叠（只允许垂直交叉或端点接触）
     assertNoOverlap(result[0], result[1]);
-    const withoutEntry = (item: RoutedEdge): RoutedEdge => ({
-      id: item.id,
-      points: item.points.slice(0, -1),
-    });
-    assertNoOverlap(withoutEntry(result[1]), withoutEntry(result[2]));
-    const last = (item: RoutedEdge): [Pt, Pt] => [
-      item.points[item.points.length - 2],
-      item.points[item.points.length - 1],
-    ];
-    expect(segmentsOverlap(...last(result[1]), ...last(result[2]))).toBe(true);
+    assertNoOverlap(result[2], result[1]);
+    expect(
+      segments(result[0].points).some(([p1, p2]) =>
+        segments(result[2].points).some(([q1, q2]) => segmentsOverlap(p1, p2, q1, q2))),
+    ).toBe(true);
   });
 
   it('反向反馈边：从出口绕到目标左侧，路径非平凡且不穿起终节点', () => {
@@ -611,29 +647,39 @@ describe('routeOrthogonalEdges', () => {
     expect(minGridDistance(result, nodes)).toBeGreaterThanOrEqual(GRID_SIZE - 1e-9);
   });
 
-  it('不同信号汇入同一目标端口：共享入口桩线允许重叠，绕行边仍走 margin 外网格列', () => {
+  it('demo 布局中不同信号汇入同一目标端口 c1.u：严格路由不可行，降级路径仍正交合法且保持净距', () => {
     const { nodes, edges } = demoLayout();
-    const result = routeOrthogonalEdges(nodes, edges);
-    const l3 = result.find((item) => item.id === 'L3')!;
-    const l6 = result.find((item) => item.id === 'L6')!;
+    expect(isRoutingFeasible(nodes, edges)).toBe(false);
+    const evaluated = evaluateOrthogonalRouting(nodes, edges);
+    expect(evaluated.feasible).toBe(false);
+    expect(evaluated.edges).toHaveLength(edges.length);
+    const l6 = evaluated.edges.find((item) => item.id === 'L6')!;
     assertOrthogonal(l6.points);
     assertGridInterior(l6.points);
+    assertLeadExtensions(l6.points);
     for (const [x, y] of l6.points) {
       expect(Math.abs(x % GRID_SIZE)).toBe(0);
       expect(Math.abs(y % GRID_SIZE)).toBe(0);
     }
+    assertMarginClear(l6.points, nodes, GRID_SIZE, 'd2', 'c1');
+    expect(pathIntersectsRect(l6.points, plainRect(nodes.find((n) => n.id === 'c1')!))).toBe(false);
+  });
+
+  it('反馈边严格路由：从 margin 外网格列接入目标端口，不贴节点边界列', () => {
+    const { nodes } = demoLayout();
+    const edges = [edge('L6', 'd2', 'c1')];
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+    const l6 = routeOrthogonalEdges(nodes, edges)[0];
+    assertOrthogonal(l6.points);
+    assertGridInterior(l6.points);
+    assertLeadExtensions(l6.points);
+    assertMarginClear(l6.points, nodes, GRID_SIZE, 'd2', 'c1');
     // c1 位于 x=700..860；L6 从上方接入 c1.u，竖直段应落在 c1 左侧 margin 列 x=680，而非贴节点边界列 x=700
     const verticalXs = segments(l6.points)
       .filter(([a, b]) => Math.abs(a[0] - b[0]) < 1e-9)
       .map(([a]) => a[0]);
     expect(verticalXs).toContain(680);
     expect(verticalXs).not.toContain(700);
-    // 与 L3 同为目标端口 c1.u：入口水平段在锚点前一小段重叠属允许的汇入
-    const lastOf = (r: RoutedEdge): [Pt, Pt] => [
-      r.points[r.points.length - 2],
-      r.points[r.points.length - 1],
-    ];
-    expect(segmentsOverlap(...lastOf(l3), ...lastOf(l6))).toBe(true);
     expect(pathIntersectsRect(l6.points, plainRect(nodes.find((n) => n.id === 'c1')!))).toBe(false);
   });
 
@@ -767,12 +813,25 @@ describe('routeOrthogonalEdges', () => {
     expect(points[1][0] - points[0][0]).toBeGreaterThanOrEqual(GRID_SIZE);
   });
 
-  it('evaluateOrthogonalRouting / isRoutingFeasible：可行布局为真，堵塞布局为假', () => {
+  it('evaluateOrthogonalRouting / isRoutingFeasible：可行布局为真，堵塞/争用同一端口的布局为假', () => {
+    const okNodes = [node('a', 40, 40), node('b', 400, 40)];
+    const okEdges = [edge('e1', 'a', 'b')];
+    const ok = evaluateOrthogonalRouting(okNodes, okEdges);
+    expect(ok.feasible).toBe(true);
+    expect(ok.edges.map((item) => item.id)).toEqual(['e1']);
+    expect(isRoutingFeasible(okNodes, okEdges)).toBe(true);
+
+    // demo 布局中 L3 与 L6 不同源却同为目标端口 c1.u：严格无重叠不可行，但结果仍合法
     const { nodes, edges } = demoLayout();
     const demo = evaluateOrthogonalRouting(nodes, edges);
-    expect(demo.feasible).toBe(true);
+    expect(demo.feasible).toBe(false);
     expect(demo.edges.map((item) => item.id)).toEqual(['L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6']);
-    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+    expect(isRoutingFeasible(nodes, edges)).toBe(false);
+    for (const routed of demo.edges) {
+      assertOrthogonal(routed.points);
+      assertGridInterior(routed.points);
+      assertLeadExtensions(routed.points);
+    }
 
     // 一堵跨越整个画布的墙：主搜索无可用通道 → 降级但仍返回合法路径
     const dense = [
@@ -788,7 +847,7 @@ describe('routeOrthogonalEdges', () => {
   });
 
   it('isCanvasMoveFeasible：保留净距且可严格路由的移动可接受，挤压/阻塞布局被拒绝', () => {
-    const { nodes, edges } = demoLayout();
+    const { nodes, edges } = feasibleDemoLayout();
     const canvas = { nodes, edges };
     // 单节点上移一格（下方留出净距且连线仍严格可路由）→ 接受
     expect(isCanvasMoveFeasible(canvas, [{ id: 'i1', x: 260, y: 180 }])).toBe(true);
@@ -839,6 +898,92 @@ describe('routeOrthogonalEdges', () => {
       expect(segmentDistance(p, q, plainRect(a))).toBeGreaterThanOrEqual(2 * GRID_SIZE - 1e-9);
       expect(segmentDistance(p, q, plainRect(b))).toBeGreaterThanOrEqual(2 * GRID_SIZE - 1e-9);
     }
+  });
+
+  it('薄型节点有效 margin 为 0：上下相距 40px 的 Goto/From 之间格线可直线穿过', () => {
+    // 两个薄型节点中心 y=200/240（相距 40px，盒 [185,215] 与 [225,255]），
+    // 中间格线 y=220 到两盒各 5px：margin=0 时信号可沿该格线直线穿过。
+    const thinA = thinNode('g', 'Goto', 300, 200);
+    const thinB = thinNode('f', 'From', 300, 240);
+    expect(thinA.y).toBe(185);
+    expect(thinB.y).toBe(225);
+    const src = node('src', 40, 180);
+    const dst = node('dst', 700, 180);
+    const nodes = [src, thinA, thinB, dst];
+    const edges = [edge('e1', 'src', 'dst')];
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+    const points = routeOrthogonalEdges(nodes, edges)[0].points;
+    expect(points[0]).toEqual(anchorOf(src, 'y', true));
+    expect(points[points.length - 1]).toEqual(anchorOf(dst, 'u', false));
+    assertOrthogonal(points);
+    assertGridInterior(points);
+    assertLeadExtensions(points);
+    // 沿 y=220 的直线段跨过两个薄型节点的 x 范围 [300,420]
+    const gapSegment = segments(points).find(([a, b]) =>
+      Math.abs(a[1] - b[1]) < 1e-9 && Math.abs(a[1] - 220) < 1e-9 &&
+      Math.min(a[0], b[0]) <= 300 + 1e-9 && Math.max(a[0], b[0]) >= 420 - 1e-9);
+    expect(gapSegment).toBeDefined();
+    // 到薄型节点盒的距离仅 5px（远小于 grid margin 20），证明薄型节点未被膨胀
+    expect(segmentDistance(gapSegment![0], gapSegment![1], plainRect(thinA))).toBe(5);
+    expect(pathIntersectsRect(points, plainRect(thinA))).toBe(false);
+    expect(pathIntersectsRect(points, plainRect(thinB))).toBe(false);
+  });
+
+  it('薄型节点有效 margin 为 0：信号可贴着其上方格线（center-20）通过', () => {
+    // 薄型节点盒顶 185，格线 y=180 仅高 5px；margin=0 时允许通过。
+    const thinA = thinNode('ip', 'Inport', 300, 200);
+    const thinB = thinNode('op', 'Outport', 300, 240);
+    const src = node('src', 40, 140);
+    const dst = node('dst', 700, 140);
+    const nodes = [src, thinA, thinB, dst];
+    const edges = [edge('e1', 'src', 'dst')];
+    expect(isRoutingFeasible(nodes, edges)).toBe(true);
+    const points = routeOrthogonalEdges(nodes, edges)[0].points;
+    expect(points[0]).toEqual(anchorOf(src, 'y', true));
+    expect(points[points.length - 1]).toEqual(anchorOf(dst, 'u', false));
+    assertOrthogonal(points);
+    assertGridInterior(points);
+    assertLeadExtensions(points);
+    const topSegment = segments(points).find(([a, b]) =>
+      Math.abs(a[1] - b[1]) < 1e-9 && Math.abs(a[1] - 180) < 1e-9 &&
+      Math.min(a[0], b[0]) <= 300 + 1e-9 && Math.max(a[0], b[0]) >= 420 - 1e-9);
+    expect(topSegment).toBeDefined();
+    expect(segmentDistance(topSegment![0], topSegment![1], plainRect(thinA))).toBe(5);
+  });
+
+  it('对照：普通节点（含 80 高节点）在同样位置仍保持 grid margin，不贴边穿过', () => {
+    // 同尺寸 120×30 但非薄型类型：有效 margin 仍为 grid，中间格线 y=220 被净距带阻断，必须绕行
+    const src = node('src', 40, 180);
+    const dst = node('dst', 700, 180);
+    const normalA = thinNode('n1', 'Compute', 300, 200);
+    const normalB = thinNode('n2', 'Compute', 300, 240);
+    const control = [src, normalA, normalB, dst];
+    const edges = [edge('e1', 'src', 'dst')];
+    expect(isRoutingFeasible(control, edges)).toBe(true);
+    const points = routeOrthogonalEdges(control, edges)[0].points;
+    assertOrthogonal(points);
+    assertGridInterior(points);
+    assertLeadExtensions(points);
+    assertMarginClear(points, control, GRID_SIZE, 'src', 'dst');
+    const throughGap = segments(points).some(([a, b]) =>
+      Math.abs(a[1] - b[1]) < 1e-9 && Math.abs(a[1] - 220) < 1e-9 &&
+      Math.min(a[0], b[0]) <= 300 + 1e-9 && Math.max(a[0], b[0]) >= 420 - 1e-9);
+    expect(throughGap).toBe(false);
+
+    // 同样中心（200/240，相距 40px）的两个普通 80 高节点：y=220 落在其净距/实体范围内，必须绕行
+    const tallA = node('t1', 300, 160, { w: 120, h: 80 });
+    const tallB = node('t2', 300, 200, { w: 120, h: 80 });
+    const tallNodes = [src, tallA, tallB, dst];
+    expect(isRoutingFeasible(tallNodes, edges)).toBe(true);
+    const tallPoints = routeOrthogonalEdges(tallNodes, edges)[0].points;
+    assertOrthogonal(tallPoints);
+    assertGridInterior(tallPoints);
+    assertLeadExtensions(tallPoints);
+    assertMarginClear(tallPoints, tallNodes, GRID_SIZE, 'src', 'dst');
+    const tallThroughGap = segments(tallPoints).some(([a, b]) =>
+      Math.abs(a[1] - b[1]) < 1e-9 && Math.abs(a[1] - 220) < 1e-9 &&
+      Math.min(a[0], b[0]) <= 300 + 1e-9 && Math.max(a[0], b[0]) >= 420 - 1e-9);
+    expect(tallThroughGap).toBe(false);
   });
 });
 

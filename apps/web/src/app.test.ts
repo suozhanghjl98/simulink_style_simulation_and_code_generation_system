@@ -6,7 +6,7 @@ import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeDiagnostic, type Command, type DiagnosticOrigin, type ModelDocument } from '@ode/contracts';
 import { blockRegistry, validateBlockParams } from '../../../packages/blockspecs/src/index';
-import { createEditorAdapter, type EditorAdapterHandle } from './adapter';
+import { createEditorAdapter, foldEvent, type EditorAdapterHandle } from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
 import { PALETTE_DND_MIME } from './ui/palette';
@@ -755,7 +755,7 @@ describe('P0 新增/复制模块语义', () => {
     }
   });
 
-  it('Constant / Goto / From 插入：schema 默认参数、默认 120×40、校验通过，复制保持紧凑尺寸', async () => {
+  it('Constant / Goto / From 插入：schema 默认参数、Constant 120×40、薄型 120×30（中心落格线），校验通过，复制保持尺寸', async () => {
     const { app, dispose } = await mountApp();
     try {
       const constant = blockRegistry.get('Constant')!;
@@ -785,18 +785,32 @@ describe('P0 新增/复制模块语义', () => {
       expect(validateBlockParams(from, blockOf(fid).params).valid).toBe(true);
       const nodeOf = (id: string) =>
         app.store.getDocument().view?.nodes?.find((node) => node.id === id)!;
-      for (const id of [cid, gid, fid]) {
+      // Constant 仍为紧凑 120×40，四角网格对齐
+      expect({ w: nodeOf(cid).w, h: nodeOf(cid).h }).toEqual({ w: 120, h: 40 });
+      expect(nodeOf(cid).x % 20).toBe(0);
+      expect(nodeOf(cid).y % 20).toBe(0);
+      // Goto / From 薄型 120×30：x 网格对齐，纵向中心落在格线（30 高时 y ≡ 5 mod 20）
+      for (const id of [gid, fid]) {
         const node = nodeOf(id);
-        expect({ w: node.w, h: node.h }).toEqual({ w: 120, h: 40 });
+        expect({ w: node.w, h: node.h }).toEqual({ w: 120, h: 30 });
         expect(node.x % 20).toBe(0);
-        expect(node.y % 20).toBe(0);
+        expect((node.y - 5) % 20).toBe(0);
       }
+      // Goto 落点中心 60 → y=45；From 落点中心 220 → y=205
+      expect(nodeOf(gid)).toMatchObject({ x: 500, y: 45, w: 120, h: 30 });
+      expect(nodeOf(fid)).toMatchObject({ x: 40, y: 205, w: 120, h: 30 });
 
       // 复制紧凑块：保持 120×40，落点按紧凑宽度避让（40 + 120 + 20 = 180）
       const dupId = app.duplicateBlock(cid)!;
       expect(dupId).toBe('Constant-2');
       expect(nodeOf(dupId)).toMatchObject({ x: 180, y: 40, w: 120, h: 40 });
       expect(blockOf(dupId).params).toEqual({ value: 1 });
+
+      // 复制薄型块：继承 120×30 且纵向中心仍在格线上，不因网格量化变回 40 高
+      const dupGotoId = app.duplicateBlock(gid)!;
+      expect(dupGotoId).toBe('Goto-2');
+      expect(nodeOf(dupGotoId)).toMatchObject({ x: 640, y: 45, w: 120, h: 30 });
+      expect(blockOf(dupGotoId).params).toEqual({ tag: 'A' });
 
       // 从块库点击插入（addBlock）同样带默认参数且尺寸紧凑
       await act(async () => {
@@ -1701,6 +1715,102 @@ describe('工程保存与加载', () => {
       expect(app.store.getDocument().semantic.lines).toHaveLength(3);
     } finally {
       await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+});
+
+describe('薄型节点几何契约（Goto / From / Inport / Outport）', () => {
+  it('foldEvent move-node / add-block：薄型高度固定 30 且纵向中心吸附格线；普通节点保持原量化', () => {
+    const base = emptyModelDocument();
+    const document: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'g1', type: 'Goto', params: { tag: 'A' } },
+          { id: 'f1', type: 'From', params: { tag: 'A' } },
+          { id: 'c1', type: 'Constant', params: { value: 1 } },
+        ],
+      },
+      view: {
+        nodes: [
+          { id: 'g1', x: 100, y: 45, w: 120, h: 30 },
+          { id: 'f1', x: 200, y: 105, w: 120, h: 30 },
+          { id: 'c1', x: 40, y: 40, w: 120, h: 40 },
+        ],
+        edges: [],
+      },
+    };
+    const context = { document, registry: blockRegistry };
+    const moved = foldEvent(
+      {
+        type: 'move-node',
+        nodes: [
+          { id: 'g1', x: 137, y: 93, h: 40 },
+          { id: 'f1', x: 233 },
+          { id: 'c1', x: 41, y: 58 },
+        ],
+      },
+      { context },
+    );
+    expect(moved).toHaveLength(1);
+    expect(moved[0]).toMatchObject({ kind: 'move-node', target: 'view' });
+    // g1: 中心按当前高度 40 计算 round((93+20)/20)*20=120 → y=120-15=105，h 覆盖为 30
+    // f1: 仅 x 变化，y 不输出；c1 普通块仍按网格量化 y=58→60
+    expect(moved[0].payload).toEqual({
+      nodes: [
+        { id: 'g1', x: 140, y: 105, h: 30 },
+        { id: 'f1', x: 240, h: 30 },
+        { id: 'c1', x: 40, y: 60 },
+      ],
+    });
+
+    // add-block 薄型：x 网格量化，y 按中心格线定位（center=60 → y=45）并写入 h=30
+    const added = foldEvent(
+      { type: 'add-block', id: 'g2', blockType: 'Goto', params: { tag: 'B' }, x: 7, y: 53 },
+      { context },
+    );
+    expect(added[0].payload).toMatchObject({ x: 0, y: 45, h: 30 });
+    // y 缺省时不写 x/y，由 selector 默认布局处理；h=30 仍写入
+    const noPos = foldEvent(
+      { type: 'add-block', id: 'f2', blockType: 'From', params: { tag: 'B' } },
+      { context },
+    );
+    expect(noPos[0].payload).toMatchObject({ h: 30 });
+    expect(noPos[0].payload).not.toHaveProperty('x');
+    expect(noPos[0].payload).not.toHaveProperty('y');
+  });
+
+  it('foldEvent add-block 折出的薄型几何可直接落入视图：h=30、y 中心格线', () => {
+    const base = emptyModelDocument();
+    const store = createAppStore(base);
+    const cmd = foldEvent(
+      { type: 'add-block', id: 'g10', blockType: 'Goto', params: { tag: 'B' }, x: 7, y: 53 },
+      { context: { document: store.getDocument(), registry: blockRegistry } },
+    )[0];
+    store.dispatch(cmd);
+    expect(store.getView()!.nodes!.find((node) => node.id === 'g10')).toMatchObject({
+      x: 0,
+      y: 45,
+      h: 30,
+    });
+  });
+
+  it('薄型节点贴合放置：addBlockAt 允许与已有薄型节点零净距相邻且中心保持格线', async () => {
+    const { app, dispose } = await mountApp();
+    try {
+      const goto = blockRegistry.get('Goto')!;
+      let first = '';
+      let second = '';
+      await act(async () => {
+        first = app.addBlockAt(goto, { x: 40, y: 40 });
+        second = app.addBlockAt(goto, { x: 160, y: 40 });
+      });
+      const nodeOf = (id: string) => app.store.getView()!.nodes!.find((n) => n.id === id)!;
+      expect(nodeOf(first)).toMatchObject({ x: 40, y: 45, w: 120, h: 30 });
+      expect(nodeOf(second)).toMatchObject({ x: 160, y: 45, w: 120, h: 30 });
+    } finally {
       await dispose();
     }
   });

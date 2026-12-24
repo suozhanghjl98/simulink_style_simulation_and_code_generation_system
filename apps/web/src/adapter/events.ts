@@ -14,7 +14,12 @@ import type {
   ModelDocument,
   SemanticBlock,
 } from '@ode/contracts';
-import { quantizePoints, quantizeToGrid } from './geometry';
+import {
+  defaultNodeSize,
+  isThinBlockType,
+  quantizePoints,
+  quantizeToGrid,
+} from './geometry';
 import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
 
 export interface NodeGeometryPatch {
@@ -138,19 +143,53 @@ export function isValidConnection(
   );
 }
 
+/**
+ * 薄型节点（Goto / From / Inport / Outport）纵向中心吸附到格线：
+ * 绘制高度固定 1.5 格（默认 30），由当前高度推出中心后反算左上角 y。
+ */
+function thinCenterY(y: number, currentHeight: number, grid: number | undefined): number {
+  return quantizeToGrid(y + currentHeight / 2, grid);
+}
+
 function moveNodesCommand(
   event: Extract<AdapterEvent, { type: 'move-node' }>,
+  context: FoldContext | undefined,
   grid: number | undefined,
 ): Command[] {
+  const types = context ? blockTypes(context.document) : new Map<string, string>();
+  const viewNodes = new Map<string, { h?: number }>();
+  for (const node of context?.document.view?.nodes ?? []) {
+    if (node && typeof node.id === 'string') viewNodes.set(node.id, node);
+  }
   const nodes = event.nodes
     .filter((node) => typeof node.id === 'string' && node.id.length > 0)
-    .map((node) => ({
-      id: node.id,
-      ...(node.x !== undefined ? { x: quantizeToGrid(node.x, grid) } : {}),
-      ...(node.y !== undefined ? { y: quantizeToGrid(node.y, grid) } : {}),
-      ...(node.w !== undefined ? { w: quantizeToGrid(node.w, grid) } : {}),
-      ...(node.h !== undefined ? { h: quantizeToGrid(node.h, grid) } : {}),
-    }))
+    .map((node) => {
+      const blockType = types.get(node.id);
+      if (!isThinBlockType(blockType)) {
+        return {
+          id: node.id,
+          ...(node.x !== undefined ? { x: quantizeToGrid(node.x, grid) } : {}),
+          ...(node.y !== undefined ? { y: quantizeToGrid(node.y, grid) } : {}),
+          ...(node.w !== undefined ? { w: quantizeToGrid(node.w, grid) } : {}),
+          ...(node.h !== undefined ? { h: quantizeToGrid(node.h, grid) } : {}),
+        };
+      }
+      // 薄型节点：高度恒为 1.5 格（30），x/w 对齐网格，y 满足纵向中心落在格线上
+      const hasGeometry =
+        node.x !== undefined || node.y !== undefined || node.w !== undefined || node.h !== undefined;
+      if (!hasGeometry) return { id: node.id };
+      const thinHeight = defaultNodeSize(String(blockType), undefined, grid).h;
+      const rawViewH = viewNodes.get(node.id)?.h;
+      const candidate = node.h ?? rawViewH;
+      const currentH =
+        typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : thinHeight;
+      const patch: NodeGeometryPatch = { id: node.id };
+      if (node.x !== undefined) patch.x = quantizeToGrid(node.x, grid);
+      if (node.y !== undefined) patch.y = thinCenterY(node.y, currentH, grid) - thinHeight / 2;
+      if (node.w !== undefined) patch.w = quantizeToGrid(node.w, grid);
+      patch.h = thinHeight;
+      return patch;
+    })
     .filter((node) => Object.keys(node).length > 1);
   const coalesce =
     typeof event.coalesce === 'string' && event.coalesce.length > 0 ? event.coalesce : undefined;
@@ -165,7 +204,7 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
   const grid = context?.grid;
   switch (event.type) {
     case 'move-node':
-      return moveNodesCommand(event, grid);
+      return moveNodesCommand(event, context, grid);
     case 'move-edge': {
       const points = quantizePoints(event.points, grid) ?? [];
       return [command('move-node', 'view', { id: event.id, edgeId: event.id, points })];
@@ -215,6 +254,22 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
         .map((id) => command('remove-block', 'both', { id, blockId: id }));
     case 'add-block': {
       if (context && !context.registry.get(event.blockType)) return [];
+      const thin = isThinBlockType(event.blockType);
+      if (thin) {
+        // 薄型默认 120×30，纵向中心落在格线上（y 缺省时不写入，由 selector 默认布局处理）
+        const thinHeight = defaultNodeSize(event.blockType, event.params, grid).h;
+        return [
+          command('add-block', 'both', {
+            id: event.id,
+            block: { id: event.id, type: event.blockType, params: event.params ?? {} },
+            ...(event.x !== undefined ? { x: quantizeToGrid(event.x, grid) } : {}),
+            ...(event.y !== undefined
+              ? { y: thinCenterY(event.y, thinHeight, grid) - thinHeight / 2 }
+              : {}),
+            h: thinHeight,
+          }),
+        ];
+      }
       return [
         command('add-block', 'both', {
           id: event.id,

@@ -24,6 +24,7 @@ import type {
 import {
   defaultGridLayout,
   defaultNodeSize,
+  isThinBlockType,
   minNodeHeightForPorts,
   normalizedRect,
   portAnchors,
@@ -46,9 +47,15 @@ export interface CanvasNodeData extends Record<string, unknown> {
   type: string;
   /** 画布中心类型标签（UI 显示名；未配置时回退 type） */
   typeLabel?: string;
-  /** 画布中心主符号（语义派生：常量值 / Goto / From / 无输入源 Compute；缺省用 typeLabel） */
+  /**
+   * 画布中心主符号（语义派生）：
+   * - Constant：常量数值字符串，非法时回退 'C'；
+   * - Goto / From：`[tag]`（tag 为空时为空串，避免回退显示类型名）；
+   * - Inport / Outport：接口端口名（params.name，去首尾空白，空时为空串）；
+   * - 无输入源 Compute：'~'；其余块不派生，缺省用 typeLabel。
+   */
   symbol?: string;
-  /** 主符号旁的小字细节（常量标记 / 别名 tag / 源模式提示），纯显示数据 */
+  /** 主符号旁的小字细节（仅无输入源 Compute 的 '源' 提示），纯显示数据 */
   detail?: string;
   label: string;
   params: Record<string, unknown>;
@@ -58,6 +65,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
   collapsed?: boolean;
   /** 输入/输出端口名文字是否可见（已按 view 设置或类型默认值解析） */
   portLabelsVisible: boolean;
+  /** 是否薄型节点（Goto / From / Inport / Outport）：高 1.5 格、中心落在格线上 */
+  thin?: boolean;
   width: number;
   height: number;
 }
@@ -86,10 +95,12 @@ function trimmedText(value: unknown): string {
 
 /**
  * 画布中心符号派生（纯显示数据，不引入端口名清单与几何/颜色字段）：
- * - constant 类别（Constant）：优先显示常量数值，小字细节 'C'；数值非法时回退 'C'；
- * - alias 类别（Goto / From）：中心显示语义名，小字细节 `[tag]`；
+ * - constant 类别（Constant）：显示参数 value 的数值字符串，非法时回退 'C'；无 detail；
+ * - alias 类别（Goto / From）：显示 `[tag]`（tag 为空时为空串），不显示类型名；无 detail；
+ * - 子模块接口标签（Inport / Outport）：显示接口端口名 params.name（去首尾空白），空时为 ''；
  * - compute 类别且端口派生为「0 输入 + 有输出」：无输入源模式，显示 '~' 与小字 '源'；
  * - 其余块不派生，沿用 typeLabel（displayName）/ blockType 既有外观。
+ * 空串 symbol 也是有效返回值：渲染层用 `??` 回退，空串会阻止回退为类型名。
  */
 function deriveBlockSymbol(
   blockType: string,
@@ -101,16 +112,16 @@ function deriveBlockSymbol(
   if (kind === 'constant' || blockType === 'Constant') {
     const value = params.value;
     if (typeof value === 'number' && Number.isFinite(value)) {
-      return { symbol: String(value), detail: 'C' };
+      return { symbol: String(value) };
     }
     return { symbol: 'C' };
   }
   if (blockType === 'Goto' || blockType === 'From') {
     const tag = trimmedText(params.tag);
-    return {
-      symbol: blockType,
-      ...(tag.length > 0 ? { detail: `[${tag}]` } : {}),
-    };
+    return { symbol: tag.length > 0 ? `[${tag}]` : '' };
+  }
+  if (blockType === 'Inport' || blockType === 'Outport') {
+    return { symbol: trimmedText(params.name) };
   }
   if (kind === 'compute' || blockType === 'Compute') {
     const hasInput = ports.some((port) => port.direction === 'in');
@@ -176,10 +187,12 @@ export function buildCanvasModel(
       h: defaultSize.h,
     };
     const viewNode = nodesById.get(block.id);
-    const normalized = normalizedRect(viewNode, fallback, grid);
+    const thin = isThinBlockType(String(block.type));
+    // 薄型节点（Goto/From/Inport/Outport）：高固定 1.5 格、纵向中心锁在格线上（忽略旧 view h）
+    const normalized = normalizedRect(viewNode, fallback, grid, thin);
     // 端口变多时按 2 格间隔需要更高节点：自动向上扩展（底边不动，保持与下方模块净距）；
     // 紧凑块（默认 40 高、单端口）以自身默认高度为下限，不会被强行拉回 80。
-    const requiredH = minNodeHeightForPorts(ports, fallback.h);
+    const requiredH = thin ? normalized.h : minNodeHeightForPorts(ports, fallback.h);
     const rect =
       normalized.h < requiredH
         ? {
@@ -208,6 +221,7 @@ export function buildCanvasModel(
         typeof viewNode?.portLabelsVisible === 'boolean'
           ? viewNode.portLabelsVisible
           : defaultPortLabelsVisible(String(block.type), spec),
+      ...(thin ? { thin: true } : {}),
     };
     return {
       id: block.id,

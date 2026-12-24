@@ -39,12 +39,16 @@ export {
   GRID_SIZE,
   GRID_STEP_X,
   GRID_STEP_Y,
+  THIN_NODE_HEIGHT,
   defaultGridLayout,
+  isThinBlockType,
+  isThinCanvasNode,
   nodePortAnchors,
   normalizedRect,
   portAnchors,
   quantizePoint,
   quantizePoints,
   quantizeToGrid,
+  thinNodeRect,
 } from './geometry';
 export type { Point, Rect } from './geometry';

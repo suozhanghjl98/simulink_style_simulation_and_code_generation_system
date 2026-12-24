@@ -314,8 +314,8 @@ function defaultSizeOf(block: { type?: unknown; params?: unknown } | undefined):
 
 /**
  * 端口数决定的最小节点高度（与 adapter/geometry.minNodeHeightForPorts 同口径）：
- * 同侧端口按 2 个网格单位（40px）间隔；基础高度取该块默认尺寸高度
- * （常量/别名/无输入源 Compute 为 40，其余保持 80）。
+ * 单端口保持基础高度（薄型 30，紧凑 / 常量 / 无输入源 Compute 为 40，其余 80）；
+ * 同侧多端口按 2 个网格单位（40px）间隔，高度至少为 端口数 × 40。
  */
 function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
   const type = String(block?.type ?? '');
@@ -341,6 +341,7 @@ function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
       maxSide = Math.max(1, inputs, outputs);
     }
   }
+  if (maxSide <= 1) return baseHeight;
   return Math.max(baseHeight, maxSide * 2 * GRID);
 }
 
@@ -605,13 +606,15 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         if (view) {
           const node = recordField(payload, 'node') ?? {};
+          const w = asNumber(node.w) ?? asNumber(payload.w);
+          const h = asNumber(node.h) ?? asNumber(payload.h);
           const v = scope.view();
           v.nodes!.push({
             id,
             x: asNumber(node.x) ?? asNumber(payload.x) ?? 0,
             y: asNumber(node.y) ?? asNumber(payload.y) ?? 0,
-            ...(asNumber(node.w) !== undefined ? { w: asNumber(node.w) } : {}),
-            ...(asNumber(node.h) !== undefined ? { h: asNumber(node.h) } : {}),
+            ...(w !== undefined ? { w } : {}),
+            ...(h !== undefined ? { h } : {}),
             ...(asString(node.label) ? { label: asString(node.label) } : {}),
             ...(asString(node.style) ? { style: asString(node.style) } : {}),
             ...(asString(node.icon) ? { icon: asString(node.icon) } : {}),
@@ -1029,7 +1032,8 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             type: 'Inport',
             params: { name, order: index + 1 },
           });
-          inLabelNodes.push({ id: labelId, x: 0, y: 40 + index * 120, w: 120, h: 40 });
+          // 薄型接口标签：高 30，纵向中心与旧布局一致（60 + index*120 格线）→ y = 45 + index*120
+          inLabelNodes.push({ id: labelId, x: 0, y: 45 + index * 120, w: 120, h: 30 });
           for (const target of group.targets) {
             defLines.push({
               id: uniqueLineId(defLineIds, 'line'),
@@ -1056,9 +1060,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           outLabelNodes.push({
             id: labelId,
             x: innerMaxRight + 80,
-            y: 40 + index * 120,
+            y: 45 + index * 120,
             w: 120,
-            h: 40,
+            h: 30,
           });
           defLines.push({
             id: uniqueLineId(defLineIds, 'line'),

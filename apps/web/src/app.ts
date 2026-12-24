@@ -45,7 +45,10 @@ import {
   GRID_SIZE,
   GRID_STEP_X,
   GRID_STEP_Y,
+  THIN_NODE_HEIGHT,
+  isThinBlockType,
   quantizeToGrid,
+  thinNodeRect,
   type EditorAdapterHandle,
 } from './adapter';
 import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
@@ -298,15 +301,18 @@ interface RectLike {
   y: number;
   w: number;
   h: number;
+  /** 薄型节点（Goto/From/Inport/Outport）：允许几乎贴合，不强制 20px 净距 */
+  thin?: boolean;
 }
 
-/** 两矩形是否重叠或相距不足一个网格净距（含 20px 净距） */
+/** 两矩形是否重叠或相距不足净距：薄型与任意矩形之间净距为 0（仅禁止重叠），其余保持一个网格净距 */
 function rectsConflict(a: RectLike, b: RectLike): boolean {
+  const clearance = a.thin || b.thin ? 0 : GRID_SIZE;
   return !(
-    a.x + a.w + GRID_SIZE <= b.x ||
-    a.x >= b.x + b.w + GRID_SIZE ||
-    a.y + a.h + GRID_SIZE <= b.y ||
-    a.y >= b.y + b.h + GRID_SIZE
+    a.x + a.w + clearance <= b.x ||
+    a.x >= b.x + b.w + clearance ||
+    a.y + a.h + clearance <= b.y ||
+    a.y >= b.y + b.h + clearance
   );
 }
 
@@ -316,8 +322,9 @@ function isSlotFree(
   w: number,
   h: number,
   occupied: readonly RectLike[],
+  thin = false,
 ): boolean {
-  const rect: RectLike = { x, y, w, h };
+  const rect: RectLike = { x, y, w, h, ...(thin ? { thin: true } : {}) };
   return occupied.every((item) => !rectsConflict(rect, item));
 }
 
@@ -327,21 +334,29 @@ function occupiedRects(document: ModelDocument, registry: BlockRegistry): RectLi
   const byId = new Map<string, RectLike>();
   for (const node of canvas.nodes) {
     const data = (node.data ?? {}) as { type?: unknown; params?: Record<string, unknown> };
-    const fallback = defaultNodeSize(String(data.type ?? ''), data.params);
+    const type = String(data.type ?? '');
+    const fallback = defaultNodeSize(type, data.params);
     byId.set(node.id, {
       x: node.x,
       y: node.y,
       w: node.w ?? fallback.w,
       h: node.h ?? fallback.h,
+      ...(isThinBlockType(type) ? { thin: true } : {}),
     });
   }
   for (const node of document.view?.nodes ?? []) {
     if (!node || typeof node.id !== 'string' || byId.has(node.id)) continue;
+    const thin = node.h === THIN_NODE_HEIGHT;
     byId.set(node.id, {
       x: quantizeToGrid(node.x),
-      y: quantizeToGrid(node.y),
+      y: thin ? node.y : quantizeToGrid(node.y),
       w: node.w !== undefined ? Math.max(GRID_SIZE, quantizeToGrid(node.w)) : DEFAULT_NODE_WIDTH,
-      h: node.h !== undefined ? Math.max(GRID_SIZE, quantizeToGrid(node.h)) : DEFAULT_NODE_HEIGHT,
+      h: thin
+        ? THIN_NODE_HEIGHT
+        : node.h !== undefined
+          ? Math.max(GRID_SIZE, quantizeToGrid(node.h))
+          : DEFAULT_NODE_HEIGHT,
+      ...(thin ? { thin: true } : {}),
     });
   }
   return [...byId.values()];
@@ -383,10 +398,12 @@ function nearestFreeSlot(
   h: number,
   occupied: readonly RectLike[],
   fallback: () => { x: number; y: number },
+  thin = false,
 ): { x: number; y: number } {
   const startX = quantizeToGrid(desired.x);
-  const startY = quantizeToGrid(desired.y);
-  if (isSlotFree(startX, startY, w, h, occupied)) return { x: startX, y: startY };
+  // 薄型候选的 y 已按中心格线定位（可为半格偏移），不再量化到整格
+  const startY = thin ? desired.y : quantizeToGrid(desired.y);
+  if (isSlotFree(startX, startY, w, h, occupied, thin)) return { x: startX, y: startY };
   for (let ring = 1; ring <= 64; ring += 1) {
     const candidates: Array<{ x: number; y: number; dx: number; dy: number }> = [];
     for (let dy = -ring; dy <= ring; dy += 1) {
@@ -411,7 +428,7 @@ function nearestFreeSlot(
       return a.dy - b.dy;
     });
     for (const candidate of candidates) {
-      if (isSlotFree(candidate.x, candidate.y, w, h, occupied)) {
+      if (isSlotFree(candidate.x, candidate.y, w, h, occupied, thin)) {
         return { x: candidate.x, y: candidate.y };
       }
     }
@@ -880,16 +897,24 @@ export function createAppServices(
     const projection = currentProjection(current);
     const id = nextBlockId(spec.id, current);
     const params = initialParamsFor(spec, projection.blocks);
-    // 默认尺寸按块类型/参数派生（Constant/Goto/From/Inport/Outport/无输入源 Compute 为 120×40，其余 160×80）
+    // 默认尺寸按块类型/参数派生（Constant 为 120×40，薄型 Goto/From/Inport/Outport 为 120×30，其余 160×80）
     const size = defaultNodeSize(spec.id, params);
+    const thin = isThinBlockType(spec.id);
     const occupied = occupiedRects(projection.projected, registry);
-    const desired = { x: quantizeToGrid(position.x), y: quantizeToGrid(position.y) };
+    // 薄型节点纵向中心必须落在格线上：desired.y = center - h/2（默认 30 高时即 y ≡ 5 mod 20）
+    const desired = thin
+      ? {
+          x: quantizeToGrid(position.x),
+          y: quantizeToGrid(position.y + size.h / 2) - size.h / 2,
+        }
+      : { x: quantizeToGrid(position.x), y: quantizeToGrid(position.y) };
     const slot = nearestFreeSlot(
       desired,
       size.w,
       size.h,
       occupied,
-      () => freeGridSlot(projection.projected, registry, size),
+      () => freeGridSlot(projection.projected, registry, size, thin),
+      thin,
     );
     const defId = projection.definitionId;
     const cmd: Command = {
@@ -917,20 +942,23 @@ export function createAppServices(
     const canvas = buildCanvasModel(projection.projected.semantic, projection.projected.view, registry);
     const sourceNode = canvas.nodes.find((node) => node.id === sourceId);
     const viewNode = (projection.view?.nodes ?? []).find((node) => node.id === sourceId);
-    const originX = quantizeToGrid(sourceNode?.x ?? viewNode?.x ?? 0);
-    const originY = quantizeToGrid(sourceNode?.y ?? viewNode?.y ?? 0);
+    const thin = isThinBlockType(String(source.type));
     const defaultSize = defaultNodeSize(
       String(source.type),
       (source.params ?? {}) as Record<string, unknown>,
     );
-    const width = Math.max(
-      GRID_SIZE,
-      quantizeToGrid(sourceNode?.w ?? viewNode?.w ?? defaultSize.w),
-    );
-    const height = Math.max(
-      GRID_SIZE,
-      quantizeToGrid(sourceNode?.h ?? viewNode?.h ?? defaultSize.h),
-    );
+    const rawX = sourceNode?.x ?? viewNode?.x ?? 0;
+    const rawY = sourceNode?.y ?? viewNode?.y ?? 0;
+    const rawW = sourceNode?.w ?? viewNode?.w ?? defaultSize.w;
+    const rawH = sourceNode?.h ?? viewNode?.h ?? defaultSize.h;
+    // 薄型继承 120×30 并保持中心落在格线上（普通节点仍按网格量化）
+    const aligned = thin
+      ? thinNodeRect({ x: rawX, y: rawY, w: rawW, h: rawH })
+      : undefined;
+    const originX = aligned ? aligned.x : quantizeToGrid(rawX);
+    const originY = aligned ? aligned.y : quantizeToGrid(rawY);
+    const width = aligned ? aligned.w : Math.max(GRID_SIZE, quantizeToGrid(rawW));
+    const height = aligned ? aligned.h : Math.max(GRID_SIZE, quantizeToGrid(rawH));
     const newId = nextBlockId(String(source.type), current);
 
     // 显示名称：仅当原视图节点带 label 时替换其中原 id；替换后为空则省略（回退显示新 id）
@@ -952,8 +980,13 @@ export function createAppServices(
 
     const desired = { x: quantizeToGrid(originX + width + GRID_SIZE), y: originY };
     const occupied = occupiedRects(projection.projected, registry);
-    const slot = nearestFreeSlot(desired, width, height, occupied, () =>
-      freeGridSlot(projection.projected, registry),
+    const slot = nearestFreeSlot(
+      desired,
+      width,
+      height,
+      occupied,
+      () => freeGridSlot(projection.projected, registry, { w: width, h: height }, thin),
+      thin,
     );
 
     const node: Record<string, unknown> = { x: slot.x, y: slot.y, w: width, h: height };
@@ -1141,7 +1174,7 @@ export function createAppServices(
     addBlock(spec) {
       const projection = currentProjection();
       const size = defaultNodeSize(spec.id, initialParamsFor(spec, projection.blocks));
-      const slot = freeGridSlot(projection.projected, registry, size);
+      const slot = freeGridSlot(projection.projected, registry, size, isThinBlockType(spec.id));
       addBlockAt(spec, slot);
     },
     addBlockAt,
@@ -1222,7 +1255,7 @@ export function createAppServices(
 /**
  * 格点定位：新增块落在网格上第一个与已有节点保持一个网格净距的空位。
  * 只读取 view 几何（显示数据），不参与语义推导；坐标与步长均为 GRID_SIZE 整数倍。
- * `size` 为待放入块的默认尺寸（紧凑块 120×40，其余 160×80），保证落位判定与实际占用一致。
+ * `size` 为待放入块的默认尺寸（薄型 120×30、紧凑块 120×40、其余 160×80），保证落位判定与实际占用一致。
  */
 function freeGridSlot(
   current: ModelDocument,
@@ -1231,29 +1264,37 @@ function freeGridSlot(
     w: DEFAULT_NODE_WIDTH,
     h: DEFAULT_NODE_HEIGHT,
   },
+  thin = false,
 ): { x: number; y: number } {
   const canvas = buildCanvasModel(current.semantic, current.view, registry);
-  const occupied = canvas.nodes.map((node) => {
+  const occupied: RectLike[] = canvas.nodes.map((node) => {
     const data = (node.data ?? {}) as { type?: unknown; params?: Record<string, unknown> };
-    const fallback = defaultNodeSize(String(data.type ?? ''), data.params);
+    const type = String(data.type ?? '');
+    const fallback = defaultNodeSize(type, data.params);
     return {
       x: node.x,
       y: node.y,
       w: node.w ?? fallback.w,
       h: node.h ?? fallback.h,
+      ...(isThinBlockType(type) ? { thin: true } : {}),
     };
   });
-  const clearance = GRID_SIZE;
   for (let row = 0; row < 64; row += 1) {
     for (let column = 0; column < GRID_COLUMNS; column += 1) {
       const x = quantizeToGrid(GRID_ORIGIN_X + column * GRID_STEP_X);
-      const y = quantizeToGrid(GRID_ORIGIN_Y + row * GRID_STEP_Y);
-      const free = occupied.every((rect) =>
-        x + size.w + clearance <= rect.x ||
-        x >= rect.x + rect.w + clearance ||
-        y + size.h + clearance <= rect.y ||
-        y >= rect.y + rect.h + clearance,
-      );
+      const baseY = quantizeToGrid(GRID_ORIGIN_Y + row * GRID_STEP_Y);
+      // 薄型节点的行落点以格线为纵向中心
+      const y = thin ? baseY - size.h / 2 : baseY;
+      const free = occupied.every((rect) => {
+        // 薄型参与时净距为 0（允许几乎贴合），其余保持一个网格净距
+        const clearance = thin || rect.thin ? 0 : GRID_SIZE;
+        return (
+          x + size.w + clearance <= rect.x ||
+          x >= rect.x + rect.w + clearance ||
+          y + size.h + clearance <= rect.y ||
+          y >= rect.y + rect.h + clearance
+        );
+      });
       if (free) return { x, y };
     }
   }

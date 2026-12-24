@@ -101,7 +101,13 @@ describe('pack-subsystem：打包为子模块', () => {
     );
     for (const node of defView?.nodes ?? []) {
       expect(node.x % 20).toBe(0);
-      expect(node.y % 20).toBe(0);
+      if (labels.some((label) => label.id === node.id)) {
+        // 薄型接口标签：高 30、纵向中心落在格线（y = 45 + index * 120）
+        expect(node.h).toBe(30);
+        expect((node.y + 15) % 20).toBe(0);
+      } else {
+        expect(node.y % 20).toBe(0);
+      }
     }
     expect(defView?.edges?.map((e) => e.id).sort()).toEqual(def!.lines.map((l) => l.id).sort());
 
