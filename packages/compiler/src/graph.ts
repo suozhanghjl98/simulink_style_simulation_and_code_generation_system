@@ -956,6 +956,72 @@ function continuousRoots(ctx: Ctx): string[] {
   return [...keys].sort();
 }
 
+/** 合并观测支路的闭包顶点与边，保持原分区的 roots 口径不变 */
+function mergeObserverClosure(target: Closure, extra: Closure): Closure {
+  const vertices = new Set(target.vertices);
+  for (const v of extra.vertices) vertices.add(v);
+  const edges = new Map(target.edges.map((e) => [e.id, e]));
+  for (const e of extra.edges) if (!edges.has(e.id)) edges.set(e.id, e);
+  return {
+    vertices,
+    edges: [...edges.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    roots: target.roots,
+  };
+}
+
+/**
+ * 纯观测支路保活：只连到 Observer.u 的计算链不在状态输入 / 对外输出的反向闭包内，
+ * 若不放行则不进入任何执行分区，探针只能回退读到状态槽 0。
+ * 按支路上游状态域并入连续或离散闭包（含 Integrator → 连续，避免误触发 C3），
+ * 使观测支路真实求值并由 makePlan 绑定到真实槽位；纯常量支路仍走静态折叠。
+ * observer.lineId 为展平前的原始线 id，故这里按规范化端点 + from 端点定位边，
+ * 不依赖线 id 拼写。
+ */
+function withObserverClosures(
+  ctx: Ctx,
+  E: readonly Edge[],
+  stateKeys: ReadonlySet<string>,
+  discrete: Closure,
+  continuous: Closure,
+): { discrete: Closure; continuous: Closure } {
+  const observers = ctx.flat.observers ?? [];
+  if (observers.length === 0) return { discrete, continuous };
+  const edgeById = new Map(E.map((e) => [e.id, e]));
+  const observed = new Set<string>();
+  for (const observer of observers) {
+    const to = `${observer.blockId}:u`;
+    const from = observer.from !== undefined
+      ? `${observer.from.block}:${observer.from.port ?? ''}`
+      : undefined;
+    for (const e of ctx.E) {
+      if (e.to !== to) continue;
+      if (from !== undefined && e.from !== from &&
+          !(observer.from?.port === undefined && e.from.startsWith(`${observer.from.block}:`))) continue;
+      observed.add(e.edge.id);
+    }
+  }
+  let d = discrete;
+  let c = continuous;
+  for (const edgeId of [...observed].sort()) {
+    const edge = edgeById.get(edgeId);
+    if (edge === undefined) continue;
+    const closure = reverseClosure([endpointKey(edge.to)], E, stateKeys);
+    const stateKinds = new Set(
+      [...closure.vertices]
+        .map((v) => ctx.S.get(v)?.kind)
+        .filter((kind): kind is StateNode['kind'] => kind !== undefined),
+    );
+    const hasInput = [...closure.vertices].some((v) => v.startsWith('@input:'));
+    // 纯常量观测链不进入分区，沿用 plan.ts 的 FunctionSpec.eval 静态折叠口径
+    if (stateKinds.size === 0 && !hasInput) continue;
+    const isContinuous = stateKinds.has('integrator') ||
+      (stateKinds.size === 0 && closure.edges.every((e) => e.edge.period === 'continuous'));
+    if (isContinuous) c = mergeObserverClosure(c, closure);
+    else d = mergeObserverClosure(d, closure);
+  }
+  return { discrete: d, continuous: c };
+}
+
 function c3Diagnostics(ctx: Ctx, closure: Closure): Diagnostic[] {
   const out: Diagnostic[] = [];
   for (const key of [...closure.vertices].sort()) {
@@ -1102,10 +1168,12 @@ export const buildGraph: BuildGraphStage = (
   for (const body of Object.values(bodyIR)) addDiagnostics(ctx, body.warnings ?? []);
 
   // C3：先做闭包（不依赖分区），再由闭包构造候选离散分区
-  const dClosure = reverseClosure(discreteRoots(ctx), E, stateKeys);
+  const dBase = reverseClosure(discreteRoots(ctx), E, stateKeys);
+  const cBase = reverseClosure(continuousRoots(ctx), E, stateKeys);
+  const { discrete: dClosure, continuous: cClosure } =
+    withObserverClosures(ctx, E, stateKeys, dBase, cBase);
   const c3 = c3Diagnostics(ctx, dClosure);
   addDiagnostics(ctx, c3);
-  const cClosure = reverseClosure(continuousRoots(ctx), E, stateKeys);
 
   const discrete = makePartition('discrete', 'discrete', ctx, dClosure, true, c3);
   const continuous = makePartition('continuous', 'continuous', ctx, cClosure, false, []);
