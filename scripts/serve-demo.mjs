@@ -25,7 +25,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'apps', 'web', 'dist');
-const DEMO_MODEL = path.join(ROOT, 'examples', 'demo-model.json');
+const DEMO_MODEL = process.env.DEMO_MODEL
+  ? path.resolve(ROOT, process.env.DEMO_MODEL)
+  : path.join(ROOT, 'examples', 'demo-model.json');
 const HOST = process.env.DEMO_HOST ?? '127.0.0.1';
 const PORT = Number(process.env.DEMO_PORT ?? 4173);
 
