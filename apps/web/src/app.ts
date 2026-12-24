@@ -1145,6 +1145,36 @@ export function createAppServices(
     selectionStore.getState().clear();
   };
 
+  /** 加载工程后按 selector 同口径补齐缺失的 view.nodes（含子模块作用域）
+   *  工程文件可只含 semantic.subsystems 而省略 view.subsystems[defId].nodes；
+   *  此时画布按默认网格渲染节点，但 store 中无对应 view node，
+   *  move-node 等视图命令会找不到节点而静默失效（表现为模块拖不动）。 */
+  const materializeLoadedViewNodes = (doc: ModelDocument): ModelDocument => {
+    const ensure = (semantic: Semantic, view: View | undefined): { view: View; added: boolean } => {
+      const base: View = view ?? {};
+      const canvas = buildCanvasModel(semantic, base, registry);
+      const existing = new Set((base.nodes ?? []).map((node) => node.id));
+      const missing = canvas.nodes
+        .filter((node) => !existing.has(node.id))
+        .map((node) => ({ id: node.id, x: node.x, y: node.y, w: node.w, h: node.h }));
+      if (missing.length === 0) return { view: base, added: false };
+      return { view: { ...base, nodes: [...(base.nodes ?? []), ...missing] }, added: true };
+    };
+    const root = ensure(doc.semantic, doc.view);
+    const subsystems: Record<string, View> = { ...(doc.view?.subsystems ?? {}) };
+    let changed = root.added;
+    for (const [defId, def] of Object.entries(doc.semantic.subsystems ?? {})) {
+      const scoped: Semantic = { ...doc.semantic, blocks: def.blocks, lines: def.lines };
+      const next = ensure(scoped, subsystems[defId]);
+      if (next.added) {
+        subsystems[defId] = next.view;
+        changed = true;
+      }
+    }
+    if (!changed) return doc;
+    return { ...doc, view: { ...root.view, subsystems } };
+  };
+
   /** 应用新工程：替换文档、清空历史/选择/诊断、作废后端同步缓存并切回建模页 */
   const applyLoadedProject = (next: ModelDocument, filename?: string): void => {
     clearNotice();
@@ -1152,8 +1182,9 @@ export function createAppServices(
     navigation.getState().reset();
     adapter.setScope?.(undefined);
     resetSelectionForProject();
-    store.reset(next);
-    adapter.render(next);
+    const normalized = materializeLoadedViewNodes(next);
+    store.reset(normalized);
+    adapter.render(normalized);
     currentProjectFilename = normalizeProjectFilename(filename ?? suggestProjectFilename(next));
     // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
     lastSyncedBody = '';

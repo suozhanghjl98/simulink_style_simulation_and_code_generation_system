@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 /** T27 装配层自测：静态纪律断言 + 单页装配与接线。 */
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeDiagnostic, type Command, type DiagnosticOrigin, type ModelDocument } from '@ode/contracts';
 import { blockRegistry, validateBlockParams } from '../../../packages/blockspecs/src/index';
-import { createEditorAdapter, foldEvent, type EditorAdapterHandle } from './adapter';
+import { buildCanvasModel, createEditorAdapter, foldEvent, type EditorAdapterHandle } from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
 import { PALETTE_DND_MIME } from './ui/palette';
@@ -2248,6 +2249,47 @@ describe('多选整体编辑：整组删除 / 整组复制（工具条与快捷�
         app.undo();
       });
       expect(app.store.getDocument()).toEqual(initial);
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+describe('加载工程补齐视图节点', () => {
+  it('加载缺 view.subsystems 的 demo-codegen 工程：补齐子模块 view.nodes 后 move-node 生效', async () => {
+    const raw = readFileSync(resolve(process.cwd(), 'examples/demo-codegen.json'), 'utf8');
+    const doc = JSON.parse(raw) as ModelDocument;
+    expect(doc.view?.subsystems).toBeUndefined();
+    const store = createAppStore();
+    const { app, dispose } = await mountApp({ store });
+    try {
+      await act(async () => {
+        app.loadProject(doc);
+      });
+      const loaded = store.getDocument();
+      const def = loaded.semantic.subsystems?.def_ctrl;
+      expect(def).toBeDefined();
+      const scoped = { ...loaded.semantic, blocks: def!.blocks, lines: def!.lines };
+      const expected = buildCanvasModel(scoped, undefined, blockRegistry).nodes.map((node) => ({
+        id: node.id,
+        x: node.x,
+        y: node.y,
+        w: node.w,
+        h: node.h,
+      }));
+      expect(loaded.view?.subsystems?.def_ctrl?.nodes).toEqual(expected);
+      const hashBefore = store.getStateStore().getState().semanticHash;
+      const first = expected[0]!;
+      store.dispatch({
+        kind: 'move-node',
+        target: 'view',
+        scope: 'def_ctrl',
+        payload: { id: first.id, x: first.x + 20, y: first.y },
+      });
+      expect(
+        store.getDocument().view?.subsystems?.def_ctrl?.nodes?.find((node) => node.id === first.id),
+      ).toMatchObject({ x: first.x + 20, y: first.y });
+      expect(store.getStateStore().getState().semanticHash).toBe(hashBefore);
     } finally {
       await dispose();
     }
