@@ -59,9 +59,38 @@
     },
     "eval": {
       "description": "运行时注入：eval(stateSnapshot, time, inputs) -> slots；无状态纯函数，JSON 中不存在"
+    },
+    "types": {
+      "description": "类型化仿真的计划级类型标注；未标注 dtype 的模型缺省",
+      "$ref": "#/definitions/PlanTypes"
     }
   },
   "definitions": {
+    "DataType": {
+      "type": "string",
+      "enum": ["bool", "int8", "int16", "int32", "uint8", "uint16", "uint32", "float32", "float64"]
+    },
+    "PlanNodeTypes": {
+      "type": "object",
+      "required": ["out", "in"],
+      "properties": {
+        "out": { "$ref": "#/definitions/DataType" },
+        "in": { "type": "array", "items": { "$ref": "#/definitions/DataType" } }
+      }
+    },
+    "PlanTypes": {
+      "type": "object",
+      "required": ["nodes", "sources", "sinks", "outputs"],
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": { "oneOf": [{ "$ref": "#/definitions/PlanNodeTypes" }, { "type": "null" }] }
+        },
+        "sources": { "type": "array", "items": { "$ref": "#/definitions/DataType" } },
+        "sinks": { "type": "array", "items": { "$ref": "#/definitions/DataType" } },
+        "outputs": { "type": "array", "items": { "$ref": "#/definitions/DataType" } }
+      }
+    },
     "RateGroup": {
       "type": "object",
       "required": ["period", "k"],

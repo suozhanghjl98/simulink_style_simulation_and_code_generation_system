@@ -336,6 +336,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     outputs: normalized.outputs,
     blockOrder: blocks.map((block) => block.id),
     lineOrder: lines.map((line) => line.id),
+    ...(normalized.resolvedParameters ? { resolvedParameters: normalized.resolvedParameters } : {}),
   };
   return { ok: true, diagnostics, expanded };
 }

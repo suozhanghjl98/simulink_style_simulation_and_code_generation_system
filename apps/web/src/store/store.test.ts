@@ -254,6 +254,111 @@ describe('Immer patches Command 栈', () => {
   });
 });
 
+describe('全局参数命令 set-parameters', () => {
+  it('整表写入 semantic.parameters：仅写语义段、重算哈希、标记需编译；payload 深拷贝', () => {
+    const store = createAppStore(mockDocument());
+    const view0 = store.getView();
+    const hash0 = store.getSemanticHash();
+    const parameters = {
+      kp: { value: 2.5, type: 'float64' as const, tunable: true },
+      n: { value: 3, type: 'int32' as const },
+    };
+    store.dispatch({ kind: 'set-parameters', target: 'semantic', payload: { parameters } });
+
+    expect(store.getSemantic().parameters).toEqual(parameters);
+    expect(store.getView()).toBe(view0);
+    expect(store.getSemanticHash()).not.toBe(hash0);
+    expect(store.getSemanticHash()).toBe(semanticHash(store.getSemantic()));
+    expect(store.needsCompile()).toBe(true);
+    const entry = store.getHistory().undo[0];
+    expect(entry.cmd.kind).toBe('set-parameters');
+    expect(entry.patches.every((patch) => patch.path[0] === 'semantic')).toBe(true);
+    // 不共享引用：外部修改载荷不影响已写入语义
+    parameters.kp.value = 99;
+    expect(store.getSemantic().parameters?.kp?.value).toBe(2.5);
+  });
+
+  it('新增/编辑/删除各为一条独立命令：逐条撤销/重做整表还原，空表删除字段', () => {
+    const base = mockDocument();
+    const initial: ModelDocument = {
+      ...base,
+      semantic: { ...base.semantic, parameters: { k: { value: 1, type: 'int32' } } },
+    };
+    const store = createAppStore(initial);
+    const snapshots: ModelDocument[] = [structuredClone(store.getDocument())];
+    const cmds: Command[] = [
+      {
+        kind: 'set-parameters',
+        target: 'semantic',
+        payload: {
+          parameters: {
+            k: { value: 1, type: 'int32' },
+            Ts: { value: 0.02, type: 'float64' },
+          },
+        },
+      },
+      {
+        kind: 'set-parameters',
+        target: 'semantic',
+        payload: {
+          parameters: {
+            k: { value: 1, type: 'int32', tunable: true },
+            Ts: { value: 0.05, type: 'defaultFloat' },
+          },
+        },
+      },
+      {
+        kind: 'set-parameters',
+        target: 'semantic',
+        payload: { parameters: { Ts: { value: 0.05, type: 'defaultFloat' } } },
+      },
+      { kind: 'set-parameters', target: 'semantic', payload: { parameters: {} } },
+    ];
+    for (const cmd of cmds) {
+      store.dispatch(cmd);
+      snapshots.push(structuredClone(store.getDocument()));
+    }
+    expect(store.getHistory().undo).toHaveLength(cmds.length);
+    // 最后一条空表命令删除 semantic.parameters 字段，模型保持干净
+    expect(store.getSemantic().parameters).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(store.getSemantic(), 'parameters')).toBe(false);
+    expect(store.getDocument().semantic.parameters).toBeUndefined();
+
+    for (let i = cmds.length - 1; i >= 0; i -= 1) {
+      store.undo();
+      expect(store.getDocument()).toEqual(snapshots[i]);
+    }
+    expect(store.getSemantic().parameters).toEqual({ k: { value: 1, type: 'int32' } });
+    expect(store.getHistory().redo).toHaveLength(cmds.length);
+    for (let i = 1; i <= cmds.length; i += 1) {
+      store.redo();
+      expect(store.getDocument()).toEqual(snapshots[i]);
+    }
+    expect(store.getSemantic().parameters).toBeUndefined();
+  });
+
+  it('target=view 的 set-parameters 被拒绝且不产生历史', () => {
+    const store = createAppStore(mockDocument());
+    const before = structuredClone(store.getDocument());
+    expect(() =>
+      store.dispatch({
+        kind: 'set-parameters',
+        target: 'view',
+        payload: { parameters: { k: { value: 1, type: 'int32' } } },
+      }),
+    ).toThrow(/illegally writes "semantic"/);
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getHistory().undo).toHaveLength(0);
+  });
+
+  it('无既有参数时的空表命令为 no-op：不产生历史、不写字段', () => {
+    const store = createAppStore(mockDocument());
+    store.dispatch({ kind: 'set-parameters', target: 'semantic', payload: { parameters: {} } });
+    expect(store.getHistory().undo).toHaveLength(0);
+    expect(store.getSemantic().parameters).toBeUndefined();
+  });
+});
+
 describe('选中态 / 运行态 / 波形独立 store', () => {
   it('select 命令不写 ModelDocument.view、不进 Command 栈', () => {
     const selection = createSelectionStore();
@@ -1063,10 +1168,10 @@ function emptySubsystemDoc(): ModelDocument {
         d1: {
           name: '内层',
           blocks: [
-            { id: 'in1', type: 'Inport', params: { name: 'x', order: 1 } },
+            { id: 'in1', type: 'Inport', params: { name: 'x' } },
             { id: 'g1', type: 'Integrator', params: { x0: 0 } },
             { id: 's', type: 'Subsystem', params: { definition: 'd2' } },
-            { id: 'out1', type: 'Outport', params: { name: 'y', order: 1 } },
+            { id: 'out1', type: 'Outport', params: { name: 'y' } },
           ],
           lines: [
             { id: 'dl1', from: { block: 'in1', port: 'y' }, to: { block: 'g1', port: 'dx/dt' } },

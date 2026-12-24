@@ -16,7 +16,8 @@ import type {
 import { EXTENDED_DIAGNOSTIC_CODES, makeDiagnostic } from '../../../packages/contracts/src/index';
 import { DEFAULT_SOLVER_H, gcdSampleTimes } from '../../../packages/compiler/src/rates';
 import { resolveBinaryOperatorId, resolveUnaryOperatorId } from '../../../packages/compiler/src/body/operators';
-import type { ComponentBlock, ComponentGraph } from './extract';
+import { parameterCIdentifier } from '../../../packages/compiler/src/parameters';
+import { constantSourceOf, type ComponentBlock, type ComponentGraph } from './extract';
 import type { ComputeInfo, InferenceResult } from './infer';
 import {
   C_TYPE,
@@ -116,7 +117,7 @@ export function planComponentSchedule(
   const byId = new Map(blocks.map((b) => [b.id, b]));
   const states = blocks.filter((b) => b.type === 'UnitDelay').sort((a, b) => (a.id < b.id ? -1 : 1));
   const comb = blocks
-    .filter((b) => b.type !== 'UnitDelay')
+    .filter((b) => b.type !== 'UnitDelay' && b.type !== 'SignalWrite' && b.type !== 'SignalRead')
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   // ---- 采样倍率 ----
@@ -260,6 +261,7 @@ interface EmitCtx {
   stateFields: Map<string, string>;
   inFields: Map<string, string>;
   outFields: Map<string, string>;
+  storeFields: Map<string, string>;
   helpers: Map<string, { name: string; from: DataType; to: DataType }>;
 }
 
@@ -379,6 +381,9 @@ function emitExpr(expr: IRExpr, env: ExprEnv, ctx: EmitCtx, info: ComputeInfo): 
     case 'literal':
       return formatLiteral(expr.value, type);
     case 'constant': {
+      if (ctx.graph.parameters && ctx.graph.parameters[expr.name]) {
+        return `model_params.${parameterCIdentifier(expr.name)}`;
+      }
       const value = ctx.graph.constants[expr.name];
       return formatLiteral(typeof value === 'number' ? value : 0, type);
     }
@@ -566,6 +571,10 @@ export interface ComponentCodegenReport {
   inputTypes: Record<string, DataType>;
   outputTypes: Record<string, DataType>;
   stateTypes: Record<string, DataType>;
+  /** 全局参数名 → 具体数据类型 */
+  parameters: Record<string, DataType>;
+  /** Signal Write 变量名 → 存储数据类型 */
+  signalStores: Record<string, DataType>;
   warnings: string[];
   blockStatements: ComponentBlockStatement[];
 }
@@ -601,11 +610,59 @@ export function emitComponentC(
   const stateFields = new Map<string, string>();
   for (const state of schedule.states) stateFields.set(state.id, stateTable.take(state.id, `x_${sanitize(state.id)}`));
 
+  // 全局参数结构体（按名称排序保证输出稳定）
+  const parameters = graph.parameters ?? {};
+  const parameterNames = Object.keys(parameters).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const parameterField = (paramName: string): string => parameterCIdentifier(paramName);
+  const paramExpr = (paramName: string): string => `model_params.${parameterField(paramName)}`;
+
+  // Signal Write 变量存储（同一变量只允许一个写者）
+  const writeName = (block: ComponentBlock): string =>
+    typeof block.params.name === 'string' ? block.params.name.trim() : '';
+  const writeBlocks = blocks
+    .filter((b) => b.type === 'SignalWrite')
+    .sort((a, b) => {
+      const an = writeName(a);
+      const bn = writeName(b);
+      return an < bn ? -1 : an > bn ? 1 : a.id < b.id ? -1 : 1;
+    });
+  const storeTable = new NameTable();
+  const storeFields = new Map<string, string>();
+  for (const block of writeBlocks) {
+    const variable = writeName(block);
+    if (!variable || storeFields.has(variable)) continue;
+    storeFields.set(variable, storeTable.take(variable, sanitize(variable)));
+  }
+  const storeDtype = (variable: string): DataType => inference.storeTypes[variable] ?? options.defaults.float;
+  const constantInitSource = new Map<string, ComponentBlock>();
+  for (const block of writeBlocks) {
+    const source = constantSourceOf(block, blocks);
+    if (source) constantInitSource.set(block.id, source);
+  }
+  // 仅服务于常值初值写块的 Constant：不分配信号变量、不逐拍赋值（避免未使用变量）
+  const constantInitSignals = new Set<string>();
+  for (const source of constantInitSource.values()) constantInitSignals.add(`${source.id}:y`);
+  const otherwiseUsedSignals = new Set<string>();
+  for (const block of blocks) {
+    if (block.type === 'SignalWrite' && constantInitSource.has(block.id)) continue;
+    for (const port of block.inputPorts) {
+      const signal = block.inputs[port];
+      if (signal) otherwiseUsedSignals.add(signal);
+    }
+  }
+  for (const output of graph.outputs) otherwiseUsedSignals.add(output.source);
+  for (const label of graph.labelConstraints) otherwiseUsedSignals.add(label.signal);
+  const elidedConstantSignals = new Set<string>();
+  for (const signal of constantInitSignals) {
+    if (!otherwiseUsedSignals.has(signal)) elidedConstantSignals.add(signal);
+  }
+
   const signalTable = new NameTable('sig_');
   const signalVars = new Map<string, string>();
   const signalDecls: { signal: string; varName: string; type: DataType }[] = [];
   for (const block of blocks) {
-    if (block.type === 'UnitDelay') continue;
+    if (block.type === 'UnitDelay' || block.type === 'SignalWrite' || block.type === 'SignalRead') continue;
+    if (block.type === 'Constant' && elidedConstantSignals.has(`${block.id}:y`)) continue;
     for (const port of block.outputPorts) {
       const signal = `${block.id}:${port}`;
       const type = inference.signalTypes.get(signal) ?? options.defaults.float;
@@ -625,10 +682,18 @@ export function emitComponentC(
     stateFields,
     inFields,
     outFields,
+    storeFields,
     helpers: new Map(),
   };
 
   const signalExpr = (signal: string): string => {
+    if (signal.startsWith('store:')) {
+      const variable = signal.slice('store:'.length);
+      const field = storeFields.get(variable);
+      if (field) return `g_signal_store.${field}`;
+      const type = inference.signalTypes.get(signal) ?? options.defaults.float;
+      return zeroLiteral(type);
+    }
     if (signal.startsWith('in:')) {
       const field = inFields.get(signal.slice(3)) ?? sanitize(signal.slice(3));
       return `in->${field}`;
@@ -648,8 +713,7 @@ export function emitComponentC(
   for (const block of blocks) {
     if (block.type !== 'Convert') continue;
     const from = inference.convertInputTypes[block.id] ?? options.defaults.float;
-    const rawTo = block.params.to;
-    const to = isDataTypeName(rawTo) ? rawTo : options.defaults.float;
+    const to = inference.signalTypes.get(`${block.id}:y`) ?? options.defaults.float;
     const key = `${from}->${to}`;
     if (!convertCalls.has(key)) {
       convertCalls.set(key, { name: `conv_${from}_${to}`, from, to });
@@ -715,6 +779,30 @@ export function emitComponentC(
   const src: string[] = [];
   src.push(`#include "${name}.h"`);
   src.push('');
+  if (parameterNames.length > 0) {
+    src.push('typedef struct {');
+    for (const paramName of parameterNames) {
+      const param = parameters[paramName]!;
+      src.push(`  ${C_TYPE[param.type]} ${parameterField(paramName)}; /* 全局参数 ${sanitize(paramName)} */`);
+    }
+    src.push('} ModelParams;');
+    src.push('static const ModelParams model_params = {');
+    for (const paramName of parameterNames) {
+      const param = parameters[paramName]!;
+      src.push(`  .${parameterField(paramName)} = ${formatLiteral(param.value, param.type)},`);
+    }
+    src.push('};');
+    src.push('');
+  }
+  if (storeFields.size > 0) {
+    src.push('typedef struct {');
+    for (const [variable, field] of storeFields) {
+      src.push(`  ${C_TYPE[storeDtype(variable)]} ${field}; /* Signal Write ${sanitize(variable)} */`);
+    }
+    src.push('} SignalStore;');
+    src.push('static SignalStore g_signal_store = {0};');
+    src.push('');
+  }
   for (const helper of convertCalls.values()) {
     src.push(...emitConvertHelper(helper.from, helper.to, helper.name));
     src.push('');
@@ -723,6 +811,7 @@ export function emitComponentC(
   // init
   src.push('void init(State *state) {');
   src.push('  (void)state;');
+  if (parameterNames.length > 0) src.push('  (void)model_params;');
   if (schedule.states.length === 0 && !schedule.multiRate) {
     src.push('  /* 无 1/z 状态与计数器 */');
   }
@@ -732,9 +821,44 @@ export function emitComponentC(
     let x0 = rawX0 === undefined ? 0 : typeof rawX0 === 'number' ? rawX0 : Number(rawX0);
     if (!Number.isFinite(x0) || !valueFits(x0, type)) x0 = 0;
     const field = stateFields.get(state.id)!;
-    src.push(`  state->${field} = ${formatLiteral(x0, type)}; /* ${sanitize(state.id)} */`);
+    const ref = state.paramRefs?.x0;
+    const initExpr = ref ? castTo(type, paramExpr(ref)) : formatLiteral(x0, type);
+    src.push(`  state->${field} = ${initExpr}; /* ${sanitize(state.id)} */`);
   }
   if (schedule.multiRate) src.push('  state->n = 0u;');
+  if (writeBlocks.length > 0) {
+    src.push('  /* ---- 信号变量初值（Signal Write） ---- */');
+    for (const block of writeBlocks) {
+      const variable = writeName(block);
+      const field = storeFields.get(variable);
+      if (!field) continue;
+      const dtype = storeDtype(variable);
+      const constSource = constantInitSource.get(block.id);
+      let initExpr: string;
+      if (constSource) {
+        // 常值源充当初值（x0 忽略）；来自全局参数时读参数结构体字段
+        const ref = constSource.paramRefs?.value;
+        if (ref) {
+          initExpr = castTo(dtype, paramExpr(ref));
+        } else {
+          const raw = constSource.params.value;
+          const value = typeof raw === 'number' ? raw : Number(raw);
+          initExpr = formatLiteral(Number.isFinite(value) && valueFits(value, dtype) ? value : 0, dtype);
+        }
+      } else {
+        const ref = block.paramRefs?.x0;
+        if (ref) {
+          initExpr = castTo(dtype, paramExpr(ref));
+        } else {
+          const raw = block.params.x0;
+          let x0 = raw === undefined ? 0 : typeof raw === 'number' ? raw : Number(raw);
+          if (!Number.isFinite(x0) || !valueFits(x0, dtype)) x0 = 0;
+          initExpr = formatLiteral(x0, dtype);
+        }
+      }
+      src.push(`  g_signal_store.${field} = ${initExpr}; /* ${sanitize(variable)} */`);
+    }
+  }
   src.push('}');
   src.push('');
 
@@ -760,21 +884,26 @@ export function emitComponentC(
   src.push('');
   src.push('  /* ---- 组合块（拓扑序，每拍求值） ---- */');
   for (const block of schedule.order) {
+    if (block.type === 'Constant' && elidedConstantSignals.has(`${block.id}:y`)) continue;
     const statements: string[] = [];
     if (block.type === 'Constant') {
       const type = inference.signalTypes.get(`${block.id}:y`) ?? options.defaults.float;
-      const raw = block.params.value;
-      const value = typeof raw === 'number' ? raw : Number(raw);
       const varName = signalVars.get(`${block.id}:y`) ?? 'sig_const';
-      statements.push(`${varName} = ${formatLiteral(Number.isFinite(value) ? value : 0, type)};`);
+      const ref = block.paramRefs?.value;
+      if (ref) {
+        statements.push(`${varName} = ${paramExpr(ref)};`);
+      } else {
+        const raw = block.params.value;
+        const value = typeof raw === 'number' ? raw : Number(raw);
+        statements.push(`${varName} = ${formatLiteral(Number.isFinite(value) ? value : 0, type)};`);
+      }
     } else if (block.type === 'TypeSpec') {
       const source = block.inputs.u ? signalExpr(block.inputs.u) : '0';
       const varName = signalVars.get(`${block.id}:y`) ?? 'sig_typespec';
       statements.push(`${varName} = ${castTo(inference.signalTypes.get(`${block.id}:y`) ?? options.defaults.float, source)};`);
     } else if (block.type === 'Convert') {
       const from = inference.convertInputTypes[block.id] ?? options.defaults.float;
-      const rawTo = block.params.to;
-      const to = isDataTypeName(rawTo) ? rawTo : options.defaults.float;
+      const to = inference.signalTypes.get(`${block.id}:y`) ?? options.defaults.float;
       const helper = convertCalls.get(`${from}->${to}`)!;
       const source = block.inputs.u ? signalExpr(block.inputs.u) : `${zeroLiteral(from)}`;
       const varName = signalVars.get(`${block.id}:y`) ?? 'sig_convert';
@@ -849,6 +978,28 @@ export function emitComponentC(
     src.push('  state->n = state->n + 1u;');
     src.push(`  if (state->n >= ${schedule.lcm}u) { state->n = 0u; }`);
   }
+  const runtimeWrites = writeBlocks.filter((block) => !constantInitSource.has(block.id));
+  if (runtimeWrites.length > 0) {
+    src.push('');
+    src.push('  /* ---- 信号变量写回（先读后写：先基于旧值求全部次值，再统一提交） ---- */');
+    const pending: { blockId: string; field: string; temp: string; tempStmt: string; commitStmt: string }[] = [];
+    for (const block of runtimeWrites) {
+      const variable = writeName(block);
+      const field = storeFields.get(variable);
+      if (!field) continue;
+      const dtype = storeDtype(variable);
+      const source = block.inputs.u ? signalExpr(block.inputs.u) : zeroLiteral(dtype);
+      const temp = `next_store_${field}`;
+      const tempStmt = `const ${C_TYPE[dtype]} ${temp} = ${castTo(dtype, source)};`;
+      const commitStmt = `g_signal_store.${field} = ${temp};`;
+      pending.push({ blockId: block.id, field, temp, tempStmt, commitStmt });
+    }
+    for (const item of pending) src.push(`  ${item.tempStmt}`);
+    for (const item of pending) src.push(`  ${item.commitStmt}`);
+    for (const item of pending) {
+      blockStatements.push({ blockId: item.blockId, statements: [item.tempStmt, item.commitStmt] });
+    }
+  }
   src.push('}');
   const source = `${src.join('\n')}\n`;
   const code = `${header}\n${source.replace(`#include "${name}.h"\n`, '')}`;
@@ -866,6 +1017,8 @@ export function emitComponentC(
     inputTypes: { ...inference.inputTypes },
     outputTypes: { ...inference.outputTypes },
     stateTypes: { ...inference.stateTypes },
+    parameters: Object.fromEntries(parameterNames.map((paramName) => [paramName, parameters[paramName]!.type])),
+    signalStores: Object.fromEntries(writeBlocks.map((block) => [writeName(block), storeDtype(writeName(block))])),
     warnings: graph.warnings.map((w) => w.code),
     blockStatements: blockStatements.sort((a, b) => (a.blockId < b.blockId ? -1 : 1)),
   };
@@ -881,29 +1034,28 @@ export function emitComponentC(
   };
 }
 
-function isDataTypeName(value: unknown): value is DataType {
-  return (
-    value === 'bool' ||
-    value === 'int8' ||
-    value === 'int16' ||
-    value === 'int32' ||
-    value === 'uint8' ||
-    value === 'uint16' ||
-    value === 'uint32' ||
-    value === 'float32' ||
-    value === 'float64'
-  );
-}
-
-/** 生成代码静态不变式：无动态内存、无递归、无全局可变状态、无 goto */
+/**
+ * 生成代码静态不变式：无动态内存、无递归、无 goto。
+ * 文件级 static 仅允许两处白名单：全局参数只读结构体 `model_params` 与
+ * Signal Write 变量存储结构体 `g_signal_store`；其余 static 一律拒绝。
+ */
 export function checkComponentInvariants(code: string): string[] {
   const issues: string[] = [];
   if (/\b(malloc|calloc|realloc|free)\s*\(/.test(code)) issues.push('禁用动态内存函数');
   if (/\bgoto\b/.test(code)) issues.push('禁用 goto');
+  const allowedStatics: readonly RegExp[] = [
+    /^static\s+const\s+ModelParams\s+model_params\b/,
+    /^static\s+SignalStore\s+g_signal_store\b/,
+  ];
   const staticNonInline = code
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => /^static\b/.test(line) && !/^static\s+inline\b/.test(line));
+    .filter(
+      (line) =>
+        /^static\b/.test(line) &&
+        !/^static\s+inline\b/.test(line) &&
+        !allowedStatics.some((pattern) => pattern.test(line)),
+    );
   if (staticNonInline.length > 0) issues.push(`禁用文件级静态变量/函数：${staticNonInline[0]}`);
   return issues;
 }

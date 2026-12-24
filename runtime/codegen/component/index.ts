@@ -65,26 +65,28 @@ export function generateSubsystemC99(
     return { ok: true, files: [], diagnostics: [], skipped: true, invariantIssues: [] };
   }
 
+  const defaults = resolveDefaultTypes(semantic.config?.codegen);
   const extracted = extractComponentGraph(semantic, {
     targetId: target.targetId,
     defId: target.defId,
     def: target.def,
     registry,
+    defaults,
   });
   if (!extracted.ok || !extracted.graph) {
     return failure([...target.diagnostics, ...extracted.diagnostics]);
   }
   const graph = extracted.graph;
 
-  const defaults = resolveDefaultTypes(semantic.config?.codegen);
   const inferred = inferComponentTypes(graph, { defaults, registry });
-  if (!inferred.ok) {
-    return failure([...target.diagnostics, ...extracted.diagnostics, ...inferred.diagnostics]);
-  }
-
+  // 调度（含组合环/多速率校验）不依赖类型推定结果：先判定结构错误，
+  // 使未经类型锚定的组合环仍能报 E_CODEGEN_LOOP 而非仅报类型未定。
   const schedule = planComponentSchedule(graph, graph.blocks);
   if (!schedule.ok) {
     return failure([...inferred.diagnostics, ...schedule.diagnostics]);
+  }
+  if (!inferred.ok) {
+    return failure([...target.diagnostics, ...extracted.diagnostics, ...graph.warnings, ...inferred.diagnostics]);
   }
 
   let emitted: ComponentEmitResult;
@@ -117,7 +119,7 @@ export function generateSubsystemC99(
   return {
     ok: true,
     files: emitted.files,
-    diagnostics: [...inferred.diagnostics, ...schedule.diagnostics],
+    diagnostics: [...inferred.diagnostics, ...schedule.diagnostics, ...graph.warnings],
     header: emitted.header,
     source: emitted.source,
     code: emitted.code,

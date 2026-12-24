@@ -1,7 +1,8 @@
 /**
  * 组件代码生成的静态类型推定：
- *  - 每个信号网一个类型量；状态块 dtype、Inport/Outport dtype、Convert.to、
- *    TypeSpec.type 为锚点；Constant 无 dtype 时为“未定字面量”，可由上下文约束或有缺省类型回退；
+ *  - 每个信号网一个类型量；状态块 dtype、Inport dtype、Convert.to、
+ *    TypeSpec.type 为锚点；Outport 不声明 dtype（输出类型由上游驱动信号推断）；
+ *    Constant 无 dtype 时为“未定字面量”，可由上下文约束或有缺省类型回退；
  *  - Compute 块内按表达式树做双向类型检查：操作数同型，字面量可被目标类型吸收；
  *    跨块不做隐式转换，只有 Convert 块能改变类型；
  *  - 迭代到不动点后给出每个信号的确定类型、每个 Compute 的表达式类型标注与诊断。
@@ -13,6 +14,7 @@ import type {
   FunctionRegistry,
   IRExpr,
   IRStatement,
+  ResolvedParameter,
 } from '../../../packages/contracts/src/index';
 import { EXTENDED_DIAGNOSTIC_CODES, makeDiagnostic } from '../../../packages/contracts/src/index';
 import {
@@ -22,15 +24,22 @@ import {
   resolveBinaryOperatorId,
   resolveUnaryOperatorId,
 } from '../../../packages/compiler/src/body/operators';
-import type { ComponentBlock, ComponentGraph } from './extract';
+import { constantSourceOf, type ComponentBlock, type ComponentGraph } from './extract';
 import {
   type DefaultTypes,
   isFloatType,
   isIntType,
   valueFits,
 } from './types';
+import {
+  isConcreteType as isConcrete,
+  operatorTypeRule,
+  resolveDtypeChoice,
+  untypedOf,
+  type MaybeType,
+} from '../../../packages/compiler/src/typeRules';
 
-export type MaybeType = DataType | 'unknown' | 'untypedInt' | 'untypedFloat';
+export type { MaybeType };
 
 interface TypeInfo {
   type: MaybeType;
@@ -62,6 +71,8 @@ export interface InferenceResult {
   inputTypes: Record<string, DataType>;
   outputTypes: Record<string, DataType>;
   compute: Record<string, ComputeInfo>;
+  /** Signal Write 定义的变量名 → 变量数据类型（写端 dtype 锚点） */
+  storeTypes: Record<string, DataType>;
 }
 
 export interface InferOptions {
@@ -69,25 +80,9 @@ export interface InferOptions {
   registry?: FunctionRegistry;
 }
 
-const COMPARE_OPS = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge']);
-const FLOAT_UNARY = new Set(['sin', 'cos', 'tan', 'atan', 'sqrt', 'exp', 'log', 'tanh']);
-const FLOAT_BINARY = new Set(['atan2', 'pow', 'floordiv', 'mod']);
-const ARITH = new Set(['add', 'sub', 'mul', 'div', 'gain']);
-const NUMERIC_UNARY = new Set(['neg', 'abs', 'sign']);
-const SAT_OPS = new Set(['sat', 'clamp']);
-const MINMAX = new Set(['min', 'max']);
-
-function isConcrete(type: MaybeType): type is DataType {
-  return type !== 'unknown' && type !== 'untypedInt' && type !== 'untypedFloat';
-}
-
 function sameInfo(a: TypeInfo | undefined, b: TypeInfo | undefined): boolean {
   if (!a || !b) return a === b;
   return a.type === b.type && a.literal === b.literal;
-}
-
-function untypedOf(value: number): MaybeType {
-  return Number.isInteger(value) ? 'untypedInt' : 'untypedFloat';
 }
 
 interface Env {
@@ -99,6 +94,7 @@ interface Env {
 interface BlockCtx {
   block: ComponentBlock;
   constants: Record<string, number>;
+  parameters: Readonly<Record<string, ResolvedParameter>>;
   defaults: DefaultTypes;
   registry: FunctionRegistry;
 }
@@ -107,94 +103,6 @@ function opArity(ctx: BlockCtx, op: string): number | undefined {
   const spec = ctx.registry.get(op);
   if (!spec) return undefined;
   return spec.signature.arity;
-}
-
-function joinArgs(
-  args: readonly MaybeResult[],
-  op: string,
-  options: { numeric?: boolean; requireFloat?: boolean } = {},
-): MaybeResult {
-  let concrete: DataType | undefined;
-  let hasUntypedInt = false;
-  let hasUntypedFloat = false;
-  const literals: number[] = [];
-  let anyUntypedNonLiteral = false;
-  for (const arg of args) {
-    if (arg.error) return arg;
-    if (arg.type === 'unknown') return { type: 'unknown' };
-    if (isConcrete(arg.type)) {
-      if (concrete !== undefined && concrete !== arg.type) {
-        return {
-          type: 'unknown',
-          error: {
-            kind: 'conflict',
-            message: `算子 ${op} 的操作数类型不一致：${concrete} 与 ${arg.type}（跨类型需插入 Convert 块）`,
-          },
-        };
-      }
-      concrete = arg.type;
-      if (arg.literal !== undefined) literals.push(arg.literal);
-    } else if (arg.type === 'untypedInt') {
-      hasUntypedInt = true;
-      if (arg.literal !== undefined) literals.push(arg.literal);
-      else anyUntypedNonLiteral = true;
-    } else {
-      hasUntypedFloat = true;
-      if (arg.literal !== undefined) literals.push(arg.literal);
-      else anyUntypedNonLiteral = true;
-    }
-  }
-  if (concrete !== undefined) {
-    if (options.numeric && concrete === 'bool') {
-      return {
-        type: 'unknown',
-        error: { kind: 'unsupported', message: `算子 ${op} 不支持 bool 操作数` },
-      };
-    }
-    if (options.requireFloat && !isFloatType(concrete)) {
-      return {
-        type: 'unknown',
-        error: {
-          kind: 'unsupported',
-          message: `算子 ${op} 只支持 float32/float64，实际操作数类型为 ${concrete}`,
-        },
-      };
-    }
-    for (const value of literals) {
-      if (!valueFits(value, concrete)) {
-        return {
-          type: 'unknown',
-          error: {
-            kind: 'conflict',
-            message: `字面量 ${String(value)} 不能适配为 ${concrete}`,
-          },
-        };
-      }
-    }
-    if (hasUntypedFloat && !isFloatType(concrete)) {
-      return {
-        type: 'unknown',
-        error: {
-          kind: 'conflict',
-          message: `浮点字面量/表达式不能适配为整数类型 ${concrete}（需使用 Convert 块）`,
-        },
-      };
-    }
-    if (concrete === 'bool' && (hasUntypedInt || hasUntypedFloat) && anyUntypedNonLiteral) {
-      return {
-        type: 'unknown',
-        error: {
-          kind: 'conflict',
-          message: `数值表达式不能隐式适配为 bool（需使用 Convert 块）`,
-        },
-      };
-    }
-    return { type: concrete };
-  }
-  if (options.requireFloat) return { type: 'untypedFloat' };
-  if (hasUntypedFloat) return { type: 'untypedFloat' };
-  if (hasUntypedInt || literals.length > 0) return { type: 'untypedInt' };
-  return { type: 'untypedInt' };
 }
 
 function maybeOf(expr: IRExpr, env: Env, ctx: BlockCtx): MaybeResult {
@@ -213,6 +121,8 @@ function maybeOf(expr: IRExpr, env: Env, ctx: BlockCtx): MaybeResult {
           error: { kind: 'unresolved', message: `编译器常量 const.${expr.name} 不存在或非有限数值` },
         };
       }
+      const param = ctx.parameters[expr.name];
+      if (param) return { type: param.type, literal: value };
       return { type: untypedOf(value), literal: value };
     }
     case 'input': {
@@ -271,89 +181,14 @@ function maybeOf(expr: IRExpr, env: Env, ctx: BlockCtx): MaybeResult {
       const argResults = args.map((arg) => maybeOf(arg, env, ctx));
       const firstError = argResults.find((result) => result.error);
       if (firstError) return firstError;
-      if (COMPARE_OPS.has(op)) {
-        const joined = joinArgs(argResults, op);
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
+      const rule = operatorTypeRule(op, argResults);
+      if (!rule) {
         return {
-          type: 'bool',
-          unified: { type: joined.type, indices: [0, 1] },
-          error: undefined,
+          type: 'unknown',
+          error: { kind: 'unsupported', message: `算子 ${op} 暂无类型规则` },
         };
       }
-      if (op === 'not') {
-        return { type: 'bool', free: [0] };
-      }
-      if (op === 'and' || op === 'or') {
-        const joined = joinArgs(argResults, op);
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
-        return { type: joined.type, unified: { type: joined.type, indices: [0, 1] } };
-      }
-      if (op === 'mux') {
-        const joined = joinArgs([argResults[1]!, argResults[2]!], op);
-        const sel = argResults[0]!;
-        if (sel.error) return sel;
-        if (joined.error) return joined;
-        return {
-          type: joined.type,
-          unified: { type: joined.type, indices: [1, 2] },
-          free: [0],
-        };
-      }
-      if (op === 'demux') {
-        const x = argResults[0]!;
-        const sel = argResults[1]!;
-        if (x.error) return x;
-        if (sel.error) return sel;
-        return {
-          type: x.type,
-          unified: { type: x.type, indices: [0] },
-          free: [1],
-        };
-      }
-      if (FLOAT_UNARY.has(op) || FLOAT_BINARY.has(op)) {
-        const joined = joinArgs(argResults, op, { requireFloat: true });
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
-        return {
-          type: joined.type,
-          unified: { type: joined.type, indices: args.map((_, i) => i) },
-        };
-      }
-      if (ARITH.has(op) || MINMAX.has(op)) {
-        const joined = joinArgs(argResults, op, { numeric: true });
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
-        return {
-          type: joined.type,
-          unified: { type: joined.type, indices: args.map((_, i) => i) },
-        };
-      }
-      if (NUMERIC_UNARY.has(op)) {
-        const joined = joinArgs(argResults, op, { numeric: true });
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
-        return { type: joined.type, unified: { type: joined.type, indices: [0] } };
-      }
-      if (SAT_OPS.has(op)) {
-        const joined = joinArgs(argResults, op, { numeric: true });
-        if (joined.error) return joined;
-        if (joined.type === 'unknown') return { type: 'unknown' };
-        return {
-          type: joined.type,
-          unified: { type: joined.type, indices: [0, 1, 2] },
-        };
-      }
-      if (op === 'identity') {
-        const arg = argResults[0]!;
-        if (arg.error) return arg;
-        return { type: arg.type, unified: { type: arg.type, indices: [0] }, literal: arg.literal };
-      }
-      return {
-        type: 'unknown',
-        error: { kind: 'unsupported', message: `算子 ${op} 暂无类型规则` },
-      };
+      return rule;
     }
   }
 }
@@ -657,6 +492,13 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   const typeSpecTargets: Record<string, DataType> = {};
   const constantDtypes: Record<string, DataType | undefined> = {};
   const constantValues: Record<string, number> = {};
+  const storeTypes: Record<string, DataType> = {};
+  const parameters = graph.parameters ?? {};
+  /** 输入为纯常值源的 Signal Write：常值仅作初值（init 一次），不约束信号类型 */
+  const constantWriteIds = new Set<string>();
+  for (const block of blocks) {
+    if (block.type === 'SignalWrite' && constantSourceOf(block, blocks)) constantWriteIds.add(block.id);
+  }
 
   const readDtype = (
     raw: unknown,
@@ -665,7 +507,6 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
     blockId: string,
     what: string,
   ): DataType | undefined => {
-    const valid = ['bool', 'int8', 'int16', 'int32', 'uint8', 'uint16', 'uint32', 'float32', 'float64'];
     if (raw === undefined) {
       if (required) {
         diag(
@@ -677,7 +518,8 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       }
       return undefined;
     }
-    if (typeof raw !== 'string' || !valid.includes(raw)) {
+    const resolved = resolveDtypeChoice(raw, defaults);
+    if (resolved === undefined) {
       diag(
         EXTENDED_DIAGNOSTIC_CODES.E_TYPE_UNSUPPORTED,
         `${what} 的 params.dtype 非法：${String(raw)}`,
@@ -686,7 +528,7 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       );
       return undefined;
     }
-    return raw as DataType;
+    return resolved;
   };
 
   for (const block of blocks) {
@@ -750,6 +592,17 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
         );
       }
       constantDtypes[block.id] = dtype;
+    } else if (block.type === 'SignalWrite') {
+      const name = typeof block.params.name === 'string' ? block.params.name.trim() : '';
+      const dtype = readDtype(
+        getRawParamDtype(block.params),
+        true,
+        `${block.path}/params/dtype`,
+        block.id,
+        `Signal Write 块 ${block.id}`,
+      );
+      if (dtype && name) storeTypes[name] = dtype;
+      declared[block.id] = dtype;
     }
   }
 
@@ -765,19 +618,12 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
     );
     if (dtype) inputTypes[input.name] = dtype;
   }
+  // Outport 不声明 dtype：输出类型在收尾阶段取上游驱动信号类型
   const outputTypes: Record<string, DataType> = {};
-  for (const output of graph.outputs) {
-    const dtype = readDtype(
-      output.rawDtype,
-      true,
-      `${output.path}/params/dtype`,
-      output.blockId,
-      `Outport ${output.name}`,
-    );
-    if (dtype) outputTypes[output.name] = dtype;
-  }
   const labelTypes: { signal: string; dtype?: DataType; path: string; blockId: string; name: string }[] = [];
   for (const label of graph.labelConstraints) {
+    // 嵌套 Outport 类型同样由上游推断，不作为类型约束
+    if (label.kind === 'Outport') continue;
     const dtype = readDtype(
       label.rawDtype,
       true,
@@ -803,6 +649,11 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   const infoOf = (signal: string): TypeInfo => {
     const existing = signalInfo.get(signal);
     if (existing) return existing;
+    if (signal.startsWith('store:')) {
+      const dtype = storeTypes[signal.slice('store:'.length)];
+      if (dtype) return { type: dtype };
+      return { type: 'untypedInt', literal: 0 };
+    }
     if (signal.startsWith('in:')) return { type: 'unknown' };
     const sep = signal.lastIndexOf(':');
     const blockId = signal.slice(0, sep);
@@ -836,7 +687,7 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   // 3) 前向传播（Compute 输出按表达式可能类型迭代到不动点）
   const blockCtx = new Map<string, BlockCtx>();
   for (const block of blocks) {
-    blockCtx.set(block.id, { block, constants: graph.constants, defaults, registry });
+    blockCtx.set(block.id, { block, constants: graph.constants, parameters, defaults, registry });
   }
   const computeBlocks = blocks.filter((b) => b.type === 'Compute');
   for (let iter = 0; iter < 100; iter += 1) {
@@ -881,10 +732,15 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       const type = typeSpecTargets[block.id];
       const signal = block.inputs.u;
       if (signal) addRequirement(signal, type, block.id, `${block.path}/params/type`, `TypeSpec ${block.id} 输入`);
+    } else if (block.type === 'SignalWrite') {
+      if (constantWriteIds.has(block.id)) continue;
+      const name = typeof block.params.name === 'string' ? block.params.name.trim() : '';
+      const dtype = storeTypes[name];
+      const signal = block.inputs.u;
+      if (signal && dtype) {
+        addRequirement(signal, dtype, block.id, `${block.path}/params/dtype`, `Signal Write ${block.id} 输入`);
+      }
     }
-  }
-  for (const output of graph.outputs) {
-    addRequirement(output.source, outputTypes[output.name], output.blockId, `${output.path}/params/dtype`, `Outport ${output.name}`);
   }
   for (const label of labelTypes) {
     addRequirement(label.signal, label.dtype, label.blockId, `${label.path}/params/dtype`, `标签 ${label.name}`);
@@ -1076,6 +932,14 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       if (signal) {
         requireType(signal, typeSpecTargets[block.id], `${block.path}/params/type`, block.id, `TypeSpec ${block.id} 输入`);
       }
+    } else if (block.type === 'SignalWrite') {
+      if (constantWriteIds.has(block.id)) continue;
+      const name = typeof block.params.name === 'string' ? block.params.name.trim() : '';
+      const dtype = storeTypes[name];
+      const signal = block.inputs.u;
+      if (signal && dtype) {
+        requireType(signal, dtype, `${block.path}/params/dtype`, block.id, `Signal Write ${block.id} 输入`);
+      }
     } else if (block.type === 'Convert') {
       // Convert 输入可任意类型；未定字面量回退缺省
       const signal = block.inputs.u;
@@ -1092,15 +956,6 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       }
     }
   }
-  for (const output of graph.outputs) {
-    requireType(
-      output.source,
-      outputTypes[output.name],
-      `${output.path}/params/dtype`,
-      output.blockId,
-      `Outport ${output.name}`,
-    );
-  }
   for (const label of labelTypes) {
     requireType(label.signal, label.dtype, `${label.path}/params/dtype`, label.blockId, `标签 ${label.name}`);
   }
@@ -1109,6 +964,11 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   const settle = (signal: string): DataType => {
     const existing = finalTypes.get(signal);
     if (existing) return existing;
+    if (signal.startsWith('store:') && storeTypes[signal.slice('store:'.length)] === undefined) {
+      // 无写者的 Signal Read：输出 0；有下游约束时已写入 finalTypes，无约束回退 float64
+      finalTypes.set(signal, defaults.float);
+      return defaults.float;
+    }
     let info = useInfo(signal);
     if (info.type === 'unknown') {
       // 可能来自尚未落地的 Compute 输出：再查一次 resolved
@@ -1131,7 +991,14 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   const collectSignals = new Set<string>();
   for (const input of graph.inputs) collectSignals.add(`in:${input.name}`);
   for (const block of blocks) {
-    for (const port of block.outputPorts) collectSignals.add(`${block.id}:${port}`);
+    if (block.type !== 'SignalRead') {
+      for (const port of block.outputPorts) collectSignals.add(`${block.id}:${port}`);
+    }
+    for (const signal of Object.values(block.inputs)) collectSignals.add(signal);
+    if (block.type === 'SignalWrite' || block.type === 'SignalRead') {
+      const name = typeof block.params.name === 'string' ? block.params.name.trim() : '';
+      if (name) collectSignals.add(`store:${name}`);
+    }
   }
   for (const output of graph.outputs) collectSignals.add(output.source);
   for (const label of labelTypes) collectSignals.add(label.signal);
@@ -1150,6 +1017,36 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       diag(
         EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
         `UnitDelay 块 ${block.id} 的初值 x0=${String(rawX0)} 不能表示为 ${dtype}`,
+        `${block.path}/params/x0`,
+        block.id,
+      );
+    }
+  }
+  // Signal Write 变量初值：常值源充当初值（忽略 x0），否则校验 x0 范围
+  for (const block of blocks) {
+    if (block.type !== 'SignalWrite') continue;
+    const name = typeof block.params.name === 'string' ? block.params.name.trim() : '';
+    const dtype = storeTypes[name];
+    if (!dtype) continue;
+    const constSource = constantSourceOf(block, blocks);
+    if (constSource) {
+      const value = constantValues[constSource.id] ?? 0;
+      if (!Number.isFinite(value) || !valueFits(value, dtype)) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
+          `信号变量 ${name} 的常值初值 ${String(value)} 不能表示为 ${dtype}`,
+          `${block.path}/params/name`,
+          block.id,
+        );
+      }
+      continue;
+    }
+    const rawX0 = block.params.x0;
+    const x0 = rawX0 === undefined ? 0 : typeof rawX0 === 'number' ? rawX0 : Number(rawX0);
+    if (!Number.isFinite(x0) || !valueFits(x0, dtype)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
+        `信号变量 ${name} 的初值 x0=${String(rawX0)} 不能表示为 ${dtype}`,
         `${block.path}/params/x0`,
         block.id,
       );
@@ -1178,5 +1075,6 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
       graph.outputs.map((output) => [output.name, signalTypes.get(output.source) ?? outputTypes[output.name] ?? defaults.float]),
     ),
     compute: computeInfos,
+    storeTypes,
   };
 }

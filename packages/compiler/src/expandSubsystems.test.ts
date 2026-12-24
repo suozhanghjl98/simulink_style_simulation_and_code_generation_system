@@ -553,6 +553,7 @@ describe('展开与直接建模的编译等价性', () => {
   it('块库仍只暴露普通块（Subsystem/Inport/Outport 不进入 list()）', () => {
     expect(blockRegistry.list().map((s) => s.id)).toEqual([
       'Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Observer', 'Goto', 'From',
+      'SignalWrite', 'SignalRead',
     ]);
     for (const id of ['Subsystem', 'Inport', 'Outport']) {
       expect(blockRegistry.has(id)).toBe(true);

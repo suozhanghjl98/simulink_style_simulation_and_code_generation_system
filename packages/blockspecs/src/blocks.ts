@@ -6,7 +6,7 @@
  * 几何与外观完全由 ModelDocument.view / ViewDescriptor 提供。
  */
 import type { BlockSpec, DataType, JsonSchema } from '@ode/contracts';
-import { DATA_TYPES } from '../../contracts/src/constants';
+import { DTYPE_CHOICES } from '../../contracts/src/constants';
 import { checkJsonSchema, type SchemaCheckResult } from './jsonSchema';
 
 /** I1 禁止出现在任何 BlockSpec 深层对象键上的几何/颜色字段 */
@@ -17,29 +17,45 @@ export type GeometryColorKey = (typeof GEOMETRY_COLOR_KEYS)[number];
 export const SAMPLE_PERIOD_CONSTRAINT =
   'T_min = k_min*h; T_i = m_i*T_min (m_i 正整数); k_i = T_i/h = m_i*k_min; n mod k_i == 0 到期';
 
-/** ts 可为显式正周期，或字符串 "default" 由输入周期 gcd 推断（无离散输入回退 T_min） */
+/** 标识符格式（全局参数名 / 变量名 / 模块参数引用） */
+export const PARAM_IDENT_PATTERN = '^[A-Za-z_][A-Za-z0-9_]*$';
+
+/** 采样周期除 "default" 外的参数引用（避免与 default 分支冲突） */
+const TS_PARAM_REF = '^(?![Dd][Ee][Ff][Aa][Uu][Ll][Tt]$)(?![Tt]_[Mm][Ii][Nn]$)[A-Za-z_][A-Za-z0-9_]*$';
+
+/** ts 可为显式正周期、全局参数标识符，或字符串 "default" 由输入周期 gcd 推断 */
 const TS_PROPERTY: JsonSchema = {
   title: '采样周期',
-  description: '显式正周期 T_i 或 "default"（由输入周期 gcd 推断，无离散输入回退 T_min）',
+  description: '显式正周期 T_i、全局参数标识符，或 "default"（由输入周期 gcd 推断，无离散输入回退 T_min）；引用的参数必须不可调',
   oneOf: [
     { title: '指定周期', type: 'number', exclusiveMinimum: 0 },
     { title: '使用 default', enum: ['default'] },
+    { title: '参数引用', type: 'string', pattern: TS_PARAM_REF },
   ],
   default: 'default',
 };
 
+/** 数值或全局参数标识符（整值引用，不支持表达式） */
+const NUMERIC_OR_PARAM_PROPERTY: JsonSchema = {
+  oneOf: [
+    { title: '数值', type: 'number' },
+    { title: '参数引用', type: 'string', pattern: PARAM_IDENT_PATTERN },
+  ],
+};
+
 const INITIAL_STATE_PROPERTY: JsonSchema = {
   title: '状态初值',
-  type: 'number',
+  description: '数值字面量，或全局参数标识符（整值引用）',
+  ...NUMERIC_OR_PARAM_PROPERTY,
   default: 0,
 };
 
-/** 标量数据类型（9 种）；组件代码生成范围内为必填，由类型推定阶段检查 */
+/** 标量数据类型（9 种 + 浮点/整型 default 占位）；组件代码生成范围内为必填，由类型推定阶段检查 */
 export const DTYPE_PROPERTY: JsonSchema = {
   title: '数据类型',
-  description: '标量数据类型：bool / 定宽整数 int8..uint32 / float32 / float64',
+  description: '标量数据类型：bool / 定宽整数 int8..uint32 / float32 / float64，或按配置取默认浮点/整型类型',
   type: 'string',
-  enum: [...DATA_TYPES],
+  enum: [...DTYPE_CHOICES],
 };
 
 /** 类型转换目标类型 */
@@ -47,7 +63,7 @@ export const CONVERT_TO_PROPERTY: JsonSchema = {
   title: '目标类型',
   description: '转换后的输出数据类型（输入可为任意标量类型，运行时显式饱和/截断转换）',
   type: 'string',
-  enum: [...DATA_TYPES],
+  enum: [...DTYPE_CHOICES],
 };
 
 /** 类型指定锚点类型 */
@@ -55,7 +71,7 @@ export const TYPESPEC_TYPE_PROPERTY: JsonSchema = {
   title: '指定类型',
   description: '把所在信号网的类型固定为该类型（恒等断言，不生成运行时代码）',
   type: 'string',
-  enum: [...DATA_TYPES],
+  enum: [...DTYPE_CHOICES],
 };
 
 /** Integrator (1/s)：入 dx/dt、出 x，1 个连续状态；仅仿真侧，不生成目标代码 */
@@ -216,8 +232,8 @@ export const CONSTANT_SPEC: BlockSpec = {
     properties: {
       value: {
         title: '常量值',
-        description: '固定数值输出；编译期内联为字面量',
-        type: 'number',
+        description: '固定数值输出，或全局参数标识符（编译期常量，生成代码经参数结构体访问）',
+        ...NUMERIC_OR_PARAM_PROPERTY,
         default: 1,
       },
       dtype: {
@@ -247,6 +263,7 @@ export const CONSTANT_SPEC: BlockSpec = {
  * Goto / From 别名块：Goto 单入无出，From 无入单出；按 tag 配对，
  * 展平阶段消除并重连为直接边（不进入执行计划）。
  */
+/** Goto/From 别名参数：仅 tag（信号形状由连线属性推导，不在此重复声明） */
 const ALIAS_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
   title: 'Goto/From 别名参数',
@@ -257,18 +274,6 @@ const ALIAS_PARAMS: JsonSchema = {
       description: 'Goto 与 From 按 tag 配对；同一 tag 只能有一个 Goto，From 可多个',
       type: 'string',
       minLength: 1,
-    },
-    type: {
-      title: '信号类型（可选）',
-      description: '可选：用于 Goto/From 形状一致性检查',
-      type: 'string',
-      enum: ['real', 'vector', 'boolean'],
-    },
-    dimension: {
-      title: '维度（可选）',
-      description: '可选：用于 Goto/From 形状一致性检查',
-      type: 'number',
-      minimum: 1,
     },
   },
   required: ['tag'],
@@ -356,6 +361,93 @@ export const OBSERVER_SPEC: BlockSpec = {
     role: 'observer-probe',
   },
   computeKernel: 'observer: 记录连到 u 端口的信号，不进入计算图',
+};
+
+/** 信号变量名属性（Signal Write / Signal Read 共用） */
+const SIGNAL_VARIABLE_PROPERTY: JsonSchema = {
+  title: '变量名',
+  description: '同一 Signal Write / Signal Read 按名称配对；标识符格式，全局作用域',
+  type: 'string',
+  minLength: 1,
+  pattern: PARAM_IDENT_PATTERN,
+};
+
+/**
+ * Signal Write：把输入信号写入信号变量（离散域采样存储）。
+ * 块参数定义变量：name / dtype（组件代码生成必填）/ x0；同一变量仅允许一个写者。
+ * 同一次离散采样内先读取（旧值）后写入（拍末统一提交）；输入为常值源时仅 init 写一次。
+ */
+export const SIGNAL_WRITE_SPEC: BlockSpec = {
+  id: 'SignalWrite',
+  displayName: 'Signal Write',
+  kind: 'signal-store',
+  ports: [{ name: 'u', direction: 'in', type: 'real' }],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: 'Signal Write 参数',
+    type: 'object',
+    properties: {
+      name: SIGNAL_VARIABLE_PROPERTY,
+      dtype: {
+        ...DTYPE_PROPERTY,
+        description: '变量数据类型；组件代码生成必填，仿真缺省按输入类型推定/float64',
+      },
+      x0: {
+        ...INITIAL_STATE_PROPERTY,
+        title: '变量初值',
+        description: '变量初值（数值或全局参数标识符）；输入为纯常值源时由常值充当初值并忽略 x0',
+      },
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '变量继承 Signal Write 输入的离散采样周期；仅离散域可用，禁止连续动态输入',
+  },
+  codegen: {
+    enabled: true,
+    role: 'signal-store-write',
+    template: '/* 拍末统一提交到信号变量存储结构体 */',
+  },
+  computeKernel: 'signal-write: var[k+1] = u[k]，本拍所有读取取旧值，拍末统一写回',
+};
+
+/**
+ * Signal Read：读取信号变量（离散域采样存储的旧值）。
+ * 同一次离散采样中总是先读取后写入；缺少对应 Signal Write 时输出 0 并给 warning。
+ */
+export const SIGNAL_READ_SPEC: BlockSpec = {
+  id: 'SignalRead',
+  displayName: 'Signal Read',
+  kind: 'signal-store',
+  ports: [{ name: 'y', direction: 'out', type: 'real' }],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: 'Signal Read 参数',
+    type: 'object',
+    properties: {
+      name: SIGNAL_VARIABLE_PROPERTY,
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '输出取变量存储值，离散域信号；无写者时为常量 0（类型由上下文确定）',
+  },
+  codegen: {
+    enabled: true,
+    role: 'signal-store-read',
+    template: '/* 读取信号变量存储结构体的当前已提交值（本拍旧值） */',
+  },
+  computeKernel: 'signal-read: y[k] = var[k]（本拍写回前读取）',
 };
 
 /**
@@ -449,6 +541,8 @@ export const BLOCK_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
   OBSERVER_SPEC,
   GOTO_SPEC,
   FROM_SPEC,
+  SIGNAL_WRITE_SPEC,
+  SIGNAL_READ_SPEC,
 ]);
 
 export const BLOCK_SPEC_IDS: readonly string[] = Object.freeze(

@@ -67,7 +67,9 @@ describe('pack-subsystem：打包为子模块', () => {
     expect(def).toBeDefined();
     const labels = def!.blocks.filter((b) => b.type === 'Inport' || b.type === 'Outport');
     expect(labels.map((b) => `${b.type}:${String(b.params.name)}`)).toEqual(['Inport:in1', 'Outport:out1']);
-    expect(labels.every((b) => b.params.order === 1)).toBe(true);
+    expect(labels.every((b) => !('order' in b.params))).toBe(true);
+    expect(labels.find((b) => b.type === 'Inport')!.params.dtype).toBe('defaultFloat');
+    expect('dtype' in labels.find((b) => b.type === 'Outport')!.params).toBe(false);
     const z1 = def!.blocks.find((b) => b.id === 'z1')!;
     expect(z1.type).toBe('ZOH');
     const inLabel = labels.find((b) => b.type === 'Inport')!;

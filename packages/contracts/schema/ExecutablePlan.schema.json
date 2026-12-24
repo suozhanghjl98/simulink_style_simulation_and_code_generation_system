@@ -36,6 +36,39 @@
     },
     "boundaries": {
       "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/Boundaries"
+    },
+    "globalParameters": {
+      "type": "object",
+      "description": "已解析默认类型后的全局参数表（代码生成 const struct 用）",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["value", "type", "tunable"],
+        "properties": {
+          "value": { "type": "number" },
+          "type": { "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/DataType" },
+          "tunable": { "type": "boolean" },
+          "declaredType": { "type": "string" }
+        }
+      }
+    },
+    "signalStores": {
+      "type": "array",
+      "description": "信号变量存储表（Signal Write 定义、Signal Read 读取）；先读后写语义由执行顺序保证",
+      "items": {
+        "type": "object",
+        "required": ["name", "writeBlockId", "readBlockIds", "stateId", "blockId", "init", "constantInit"],
+        "properties": {
+          "name": { "type": "string" },
+          "writeBlockId": { "type": "string" },
+          "readBlockIds": { "type": "array", "items": { "type": "string" } },
+          "stateId": { "type": "string" },
+          "blockId": { "type": "string" },
+          "init": { "type": "number" },
+          "dtype": { "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/DataType" },
+          "constantInit": { "type": "boolean" },
+          "initParamRef": { "type": "string" }
+        }
+      }
     }
   },
   "definitions": {

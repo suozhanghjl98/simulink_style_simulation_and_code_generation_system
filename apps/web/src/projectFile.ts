@@ -82,6 +82,17 @@ export function parseProject(text: string): ParseProjectResult {
       }
     }
   }
+  // 可选全局参数表：最小结构校验（参数名与数值/类型的语义诊断由编译器权威给出）
+  if (semantic.parameters !== undefined) {
+    if (!isRecord(semantic.parameters)) {
+      return { ok: false, error: '工程文档的 semantic.parameters 必须是对象' };
+    }
+    for (const [name, entry] of Object.entries(semantic.parameters)) {
+      if (!isRecord(entry)) {
+        return { ok: false, error: `全局参数 semantic.parameters[${name}] 必须是对象` };
+      }
+    }
+  }
   // 可选子模块内部视图：view.subsystems[defId] 必须为对象，nodes/edges 若存在必须为数组
   if (value.view !== undefined) {
     if (!isRecord(value.view)) {

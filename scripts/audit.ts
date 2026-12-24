@@ -614,7 +614,7 @@ function ruleInvariantSupport(): RuleResult {
   const parser = read('packages/compiler/src/body/parser.ts');
   const runtimeTs = read('packages/contracts/src/runtime.ts');
   const blocks = read('packages/blockspecs/src/blocks.ts');
-  const expectedTypes = ['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Goto', 'From', 'Observer', 'Subsystem', 'Inport', 'Outport'];
+  const expectedTypes = ['Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Goto', 'From', 'Observer', 'SignalWrite', 'SignalRead', 'Subsystem', 'Inport', 'Outport', 'TypeSpec', 'Convert'];
   if (constants !== null) {
     if (quotedArray(constants, 'BLOCK_TYPES').sort().join(',') !== expectedTypes.slice().sort().join(',')) {
       failures.push('I2 BLOCK_TYPES 不是封闭块类型集合');

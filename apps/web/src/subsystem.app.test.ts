@@ -548,3 +548,71 @@ describe('复制子模块与保存加载', () => {
     }
   });
 });
+
+describe('模块设置精简（检查器）', () => {
+  it('Inport 可设置 dtype（仅浮点/整型 default），Outport 无 dtype，Subsystem 定义只读展示', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      // Subsystem 实例：definition 只读展示，不再作为可编辑表单项
+      await select(app, ['Subsystem-1']);
+      expect(q('[data-testid="subsystem-definition"]')?.textContent).toContain('sub-1');
+      expect(q('#root_definition')).toBeNull();
+
+      await fireClick(q('[data-testid="enter-subsystem-button"]'));
+      const def = app.store.getDocument().semantic.subsystems!['sub-1'];
+      const inLabel = def.blocks.find((b) => b.type === 'Inport')!;
+      const outLabel = def.blocks.find((b) => b.type === 'Outport')!;
+
+      await select(app, [inLabel.id]);
+      expect(q('#root_name')).toBeNull();
+      const dtypeSelect = q<HTMLSelectElement>('#root_dtype');
+      expect(dtypeSelect).not.toBeNull();
+      const dtypeLabels = Array.from(dtypeSelect!.options).map((option) => option.textContent ?? '');
+      for (const label of [
+        'bool', 'int8', 'int16', 'int32', 'uint8', 'uint16', 'uint32', 'float32', 'float64',
+        '浮点 default', '整型 default',
+      ]) {
+        expect(dtypeLabels).toContain(label);
+      }
+      const floatDefaultOption = Array.from(dtypeSelect!.options).find(
+        (option) => option.textContent === '浮点 default',
+      );
+      const intDefaultOption = Array.from(dtypeSelect!.options).find(
+        (option) => option.textContent === '整型 default',
+      );
+      expect(floatDefaultOption).toBeDefined();
+      expect(intDefaultOption).toBeDefined();
+      expect(dtypeSelect!.value).toBe(floatDefaultOption!.value);
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      await act(async () => {
+        setter?.call(dtypeSelect, intDefaultOption!.value);
+        dtypeSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(
+        app.store.getDocument().semantic.subsystems!['sub-1'].blocks.find((b) => b.id === inLabel.id)?.params.dtype,
+      ).toBe('defaultInt');
+
+      await select(app, [outLabel.id]);
+      expect(q('#root_dtype')).toBeNull();
+      expect(q('[data-testid="port-label-input"]')).not.toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('Observer 参数面板只保留观测名称/分组，不再重复显示通用「显示名称」', async () => {
+    const base = baseDoc();
+    base.semantic.blocks.push({ id: 'obs', type: 'Observer', params: { name: 'out', group: '状态' } });
+    base.semantic.lines.push({ id: 'l9', from: { block: 'z1', port: 'y' }, to: { block: 'obs', port: 'u' } });
+    const { app, q, dispose } = await mountApp(createAppStore(base));
+    try {
+      await select(app, ['obs']);
+      expect(q('#root_name')).not.toBeNull();
+      expect(q('#root_group')).not.toBeNull();
+      expect(q('[data-testid="block-label-input"]')).toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+});

@@ -28,12 +28,15 @@ import type {
   BlockStatementMapping,
   CodegenReport,
   ComputePlan,
+  DataType,
   ExecutablePlan,
   FunctionRegistry,
   FunctionSpec,
   Operand,
   PlanNode,
   RateGroup,
+  ResolvedParameter,
+  SignalStoreMeta,
   Sink,
   Source,
   StateLayoutEntry,
@@ -42,6 +45,7 @@ import {
   applyCodegenTemplate,
   functionRegistry as defaultFunctionRegistry,
 } from '../../packages/blockspecs/src/index';
+import { parameterCIdentifier } from '../../packages/compiler/src/parameters';
 import {
   buildCodegenReport,
   collectCodegenWarnings,
@@ -110,6 +114,69 @@ function formatReal(value: number): string {
   }
   const text = Object.is(value, -0) ? '-0.0' : String(value);
   return /[.eE]/.test(text) ? text : `${text}.0`;
+}
+
+/** 全局参数 DataType → C99 类型（bool 依赖 <stdbool.h>，定宽整数依赖 <stdint.h>） */
+const C_TYPE_BY_DATATYPE: Readonly<Record<DataType, string>> = {
+  bool: 'bool',
+  int8: 'int8_t',
+  int16: 'int16_t',
+  int32: 'int32_t',
+  uint8: 'uint8_t',
+  uint16: 'uint16_t',
+  uint32: 'uint32_t',
+  float32: 'float',
+  float64: 'double',
+};
+
+const UNSIGNED_INT_TYPES = new Set<DataType>(['uint8', 'uint16', 'uint32']);
+
+/** 带类型的参数 C 字面量：float32 带 f 后缀、bool 为 true/false、整数显式强转到定宽类型 */
+function formatTypedParameterLiteral(value: number, type: DataType): string {
+  if (type === 'bool') return value !== 0 ? 'true' : 'false';
+  if (type === 'float32') {
+    if (!Number.isFinite(value)) {
+      throw new C99CodegenError(`非常数浮点参数 ${String(value)} 无法内联为 C99 常量`);
+    }
+    return `${formatReal(value)}f`;
+  }
+  if (type === 'float64') return formatReal(value);
+  if (!Number.isInteger(value)) {
+    throw new C99CodegenError(`整数参数 ${String(value)} 不是整数（${type}）`);
+  }
+  const suffix = UNSIGNED_INT_TYPES.has(type) ? 'u' : '';
+  return `((${C_TYPE_BY_DATATYPE[type]})${String(value)}${suffix})`;
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function uniqueCFieldName(base: string, used: Set<string>): string {
+  let candidate = base;
+  let suffix = 2;
+  while (used.has(candidate)) candidate = `${base}_${suffix++}`;
+  used.add(candidate);
+  return candidate;
+}
+
+interface ParamEntry {
+  name: string;
+  field: string;
+  value: number;
+  type: DataType;
+}
+
+interface SignalStoreInfo {
+  meta: SignalStoreMeta;
+  field: string;
+}
+
+function isStoreStateEntry(entry: StateLayoutEntry, store: SignalStoreMeta): boolean {
+  if (entry.id === store.stateId || entry.id === store.blockId || entry.id === `${store.blockId}:y`) {
+    return true;
+  }
+  return store.blockId.length > 0 && entry.blockId !== undefined && entry.blockId === store.blockId;
 }
 
 /** 逻辑名 → C 字段/函数标识符，冲突时追加序号，保证确定性 */
@@ -327,6 +394,16 @@ interface CodegenContext {
   sourceExpr: Map<number, string>;
   sourceById: Map<string, string>;
   loopLimit: number;
+  /** 全局参数 name → ModelParams 字段名（空表示无全局参数） */
+  paramFields: Map<string, string>;
+  /** 全局参数表（按名称排序，确定性发射） */
+  paramEntries: ParamEntry[];
+  /** 信号变量存储（按 ExecutablePlan.signalStores 顺序） */
+  stores: SignalStoreInfo[];
+  /** 存储隐藏状态 id / 块 id → 存储信息 */
+  storeByState: Map<string, SignalStoreInfo>;
+  /** 存储隐藏块 id → 存储信息（sink 写回目标） */
+  storeByBlock: Map<string, SignalStoreInfo>;
 }
 
 /** 操作数表达式：整数=槽位；字符串=编译器常量/lit:/输入源/固定源 */
@@ -346,6 +423,8 @@ function operandExpr(ctx: CodegenContext, operand: Operand): string {
     }
     return formatReal(value);
   }
+  const explicitConstant =
+    text.startsWith('const.') || text.startsWith('const:') || text.startsWith('constants.');
   const constantKey = text.startsWith('const.')
     ? text.slice(6)
     : text.startsWith('const:')
@@ -354,11 +433,17 @@ function operandExpr(ctx: CodegenContext, operand: Operand): string {
         ? text.slice(10)
         : text;
   const constants = ctx.plan.constants ?? {};
-  if (Object.prototype.hasOwnProperty.call(constants, constantKey)) {
-    return formatReal(constants[constantKey]);
+  if (explicitConstant || Object.prototype.hasOwnProperty.call(constants, constantKey)) {
+    const paramField = ctx.paramFields.get(constantKey);
+    if (paramField !== undefined) return `model_params.${paramField}`;
+    if (Object.prototype.hasOwnProperty.call(constants, constantKey)) {
+      return formatReal(constants[constantKey]);
+    }
   }
   const bySource = ctx.sourceById.get(text);
   if (bySource) return bySource;
+  const bareParamField = ctx.paramFields.get(constantKey);
+  if (bareParamField !== undefined) return `model_params.${bareParamField}`;
   const known = ctx.fields.get(text);
   return `in->${known ?? ctx.fields.take(text)}`;
 }
@@ -439,8 +524,11 @@ function nodeStatement(ctx: CodegenContext, node: PlanNode, sequence: number): s
 
 function sourceExpression(ctx: CodegenContext, source: Source): string {
   switch (source.kind) {
-    case 'unitdelay-state':
+    case 'unitdelay-state': {
+      const store = ctx.storeByState.get(source.id);
+      if (store !== undefined) return `g_signal_store.${store.field}`;
       return `s->x_d[${ctx.discrete.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
+    }
     case 'zoh-latch':
       return `s->zoh[${ctx.zoh.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
     case 'input':
@@ -449,6 +537,10 @@ function sourceExpression(ctx: CodegenContext, source: Source): string {
       return `in->${ctx.fields.take(logical)}`;
     }
     case 'constant': {
+      const byName = source.name !== undefined ? ctx.paramFields.get(source.name) : undefined;
+      if (byName !== undefined) return `model_params.${byName}`;
+      const byId = ctx.paramFields.get(source.id);
+      if (byId !== undefined) return `model_params.${byId}`;
       const constants = ctx.plan.constants ?? {};
       if (Object.prototype.hasOwnProperty.call(constants, source.id)) {
         return formatReal(constants[source.id]);
@@ -512,6 +604,34 @@ function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, ve
   builder.line(`#endif /* ${guard} */`);
 }
 
+/** 文件作用域声明：只读全局参数结构体与信号变量存储结构体（仅非空时发射） */
+function emitSourceDeclarations(ctx: CodegenContext, builder: CodeBuilder): void {
+  if (ctx.paramEntries.length > 0) {
+    builder.line('/* 全局参数：编译期常量，只读 const 结构体（不进入 ModelIn） */');
+    builder.line('typedef struct {');
+    for (const param of ctx.paramEntries) {
+      builder.line(`  ${C_TYPE_BY_DATATYPE[param.type] ?? 'double'} ${param.field};`);
+    }
+    builder.line('} ModelParams;');
+    builder.line('static const ModelParams model_params = {');
+    for (const param of ctx.paramEntries) {
+      builder.line(`  .${param.field} = ${formatTypedParameterLiteral(param.value, param.type)},`);
+    }
+    builder.line('};');
+    builder.line('');
+  }
+  if (ctx.stores.length > 0) {
+    builder.line('/* 信号变量存储：先读后写（源在节点前捕获旧值，sinks 在节点后写回） */');
+    builder.line('typedef struct {');
+    for (const store of ctx.stores) {
+      builder.line(`  real_t ${store.field};`);
+    }
+    builder.line('} SignalStore;');
+    builder.line('static SignalStore g_signal_store;');
+    builder.line('');
+  }
+}
+
 function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
   const { plan, executable, groups } = ctx;
   const slots = Math.max(1, plan.slots);
@@ -563,12 +683,19 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     if (sink.kind !== 'unitdelay') {
       throw new C99CodegenError(`sinks 仅允许 unitdelay，收到 ${String(sink.kind)}`);
     }
-    const index = ctx.discrete.lookup({ id: sink.name, blockId: sink.blockId }) ??
-      ctx.discrete.fallback();
+    const store = sink.blockId !== undefined ? ctx.storeByBlock.get(sink.blockId) : undefined;
+    let target: string;
+    if (store !== undefined) {
+      target = `g_signal_store.${store.field}`;
+    } else {
+      const index = ctx.discrete.lookup({ id: sink.name, blockId: sink.blockId }) ??
+        ctx.discrete.fallback();
+      target = `s->x_d[${index}]`;
+    }
     const mask = groups[groupIndex(groups, { period: sink.period, id: sink.name, blockId: sink.blockId })].mask;
     builder.statement(
       [
-        `  ${guard(mask, `s->x_d[${index}] = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`,
+        `  ${guard(mask, `${target} = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`,
       ],
       sink.blockId ?? sink.name,
     );
@@ -589,6 +716,8 @@ function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
   const { executable } = ctx;
   builder.line('void model_init(ModelState *s, const ModelIn *in) {');
   builder.line('  (void)in;');
+  if (ctx.paramEntries.length > 0) builder.line('  (void)model_params;');
+  if (ctx.stores.length > 0) builder.line('  (void)g_signal_store;');
   for (let i = 0; i < Math.max(1, ctx.discrete.size); i += 1) {
     builder.line(`  s->x_d[${i}] = 0.0;`);
   }
@@ -609,6 +738,16 @@ function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
       used.add(`zoh:${zoh}`);
       builder.line(`  s->zoh[${zoh}] = ${formatReal(value)}; /* initialValue: ${safeComment(key)} */`);
     }
+  }
+  for (const store of ctx.stores) {
+    const paramRef = store.meta.initParamRef;
+    const paramField = paramRef !== undefined ? ctx.paramFields.get(paramRef) : undefined;
+    const expr = paramField !== undefined
+      ? `(real_t)model_params.${paramField}`
+      : formatReal(store.meta.init);
+    builder.line(
+      `  g_signal_store.${store.field} = ${expr}; /* signal store: ${safeComment(store.meta.name)} | init */`,
+    );
   }
   builder.line('  s->n = 0u;');
   builder.line('}');
@@ -701,11 +840,54 @@ export function generateC99(
   }
   // 分频任务入口名使用独立命名空间，避免混入 ModelIn 字段
   const groups = normalizeGroups(plan, exec, new IdentifierTable());
+  // 全局参数 / 信号变量存储元数据（无则保持旧版内联常量与 1/z 状态生成）
+  const globalParams: Record<string, ResolvedParameter> = exec.globalParameters ?? {};
+  const paramFields = new Map<string, string>();
+  const paramEntries: ParamEntry[] = [];
+  {
+    const used = new Set<string>();
+    for (const name of Object.keys(globalParams).sort(compareText)) {
+      const param = globalParams[name]!;
+      const field = uniqueCFieldName(parameterCIdentifier(name), used);
+      paramFields.set(name, field);
+      paramEntries.push({ name, field, value: param.value, type: param.type });
+    }
+  }
+  const stores: SignalStoreInfo[] = [];
+  const storeByState = new Map<string, SignalStoreInfo>();
+  const storeByBlock = new Map<string, SignalStoreInfo>();
+  {
+    const used = new Set<string>();
+    for (const meta of exec.signalStores ?? []) {
+      const field = uniqueCFieldName(parameterCIdentifier(meta.name), used);
+      const info: SignalStoreInfo = { meta, field };
+      stores.push(info);
+      for (const key of [meta.stateId, meta.blockId, `${meta.blockId}:y`]) {
+        if (key && !storeByState.has(key)) storeByState.set(key, info);
+      }
+      if (!storeByBlock.has(meta.blockId)) storeByBlock.set(meta.blockId, info);
+    }
+  }
+  // 存储的隐藏 1/z 状态不计入 s->x_d：仅当布局中确有存储条目时过滤并紧凑重编号，
+  // 其余（含无存储 / 纯普通 1/z 状态）保持原始布局下标不变（旧模型输出不变）。
+  const rawDiscrete = exec.stateLayout?.discrete;
+  const hasStoreEntries = rawDiscrete !== undefined &&
+    rawDiscrete.some((entry) => stores.some((store) => isStoreStateEntry(entry, store.meta)));
+  const keptDiscrete = rawDiscrete && rawDiscrete.length > 0
+    ? hasStoreEntries
+      ? rawDiscrete
+          .filter((entry) => !stores.some((store) => isStoreStateEntry(entry, store.meta)))
+          .map((entry, index) => ({ ...entry, index }))
+      : rawDiscrete
+    : undefined;
+  const fallbackStateIds = (plan.sinks ?? [])
+    .filter((sink) => sink.blockId === undefined || !storeByBlock.has(sink.blockId))
+    .map((sink) => sink.name);
   const discrete = new StateAllocator(
     stateRefs(
-      exec.stateLayout?.discrete,
+      keptDiscrete && keptDiscrete.length > 0 ? keptDiscrete : undefined,
       'x_d',
-      (plan.sinks ?? []).map((sink) => sink.name),
+      fallbackStateIds,
     ),
     '1/z 离散状态',
   );
@@ -728,6 +910,11 @@ export function generateC99(
     sourceExpr: new Map(),
     sourceById: new Map(),
     loopLimit,
+    paramFields,
+    paramEntries,
+    stores,
+    storeByState,
+    storeByBlock,
   };
 
   // 预解析所有固定源表达式（分配状态索引），并登记字符串操作数用到的 ModelIn 字段
@@ -747,7 +934,12 @@ export function generateC99(
   const header = headerBuilder.text();
   const builder = new CodeBuilder();
   builder.line(`#include "${modelName}.h"`);
+  if (paramEntries.length > 0) {
+    builder.line('#include <stdbool.h>');
+    builder.line('#include <stdint.h>');
+  }
   builder.line('');
+  emitSourceDeclarations(ctx, builder);
   emitCompute(ctx, builder);
   emitInit(ctx, builder);
   emitTaskEntries(ctx, builder);

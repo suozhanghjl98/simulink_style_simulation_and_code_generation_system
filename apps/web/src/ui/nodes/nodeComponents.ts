@@ -28,6 +28,8 @@ export const ObserverNode = makeBlockNodeComponent('observer');
 export const ConstantNode = makeBlockNodeComponent('constant');
 export const GotoNode = makeBlockNodeComponent('alias-goto');
 export const FromNode = makeBlockNodeComponent('alias-from');
+export const SignalWriteNode = makeBlockNodeComponent('signal-store-write');
+export const SignalReadNode = makeBlockNodeComponent('signal-store-read');
 
 export const BLOCK_NODE_COMPONENTS: NodeComponentMap = Object.freeze({
   Integrator: IntegratorNode,
@@ -38,6 +40,8 @@ export const BLOCK_NODE_COMPONENTS: NodeComponentMap = Object.freeze({
   Observer: ObserverNode,
   Goto: GotoNode,
   From: FromNode,
+  SignalWrite: SignalWriteNode,
+  SignalRead: SignalReadNode,
 });
 
 /**

@@ -8,8 +8,11 @@ import type {
   Boundaries,
   Line,
   OutputDecl,
+  ParameterDecl,
+  ResolvedParameter,
   SemanticBlock,
   SemanticConfig,
+  SignalStoreMeta,
   SubsystemDef,
 } from './model';
 import type { ComputePlan, Operand, Period, RateGroup } from './plans';
@@ -22,11 +25,15 @@ export interface NormalizedSemantic {
   config: SemanticConfig;
   constants: Record<string, number>;
   outputs: OutputDecl[];
+  /** 全局参数表（仅当存在非空时出现；按名称排序，参与语义哈希） */
+  parameters?: Record<string, ParameterDecl>;
   /** 规范化节点生成顺序（CSE 依赖） */
   blockOrder: string[];
   lineOrder: string[];
   /** 规范化后的子模块定义（仅当存在时出现，不改变无子模块文档的规范化结果） */
   subsystems?: Record<string, SubsystemDef>;
+  /** 编译器内部：已解析默认类型后的全局参数表（不参与语义哈希） */
+  resolvedParameters?: Record<string, ResolvedParameter>;
 }
 
 export interface GraphEndpoint {
@@ -75,6 +82,10 @@ export interface FlattenedModel {
   boundaries: Boundaries;
   config: SemanticConfig;
   constants: Record<string, number>;
+  /** 已解析的全局参数表（仅当存在非空时出现；值已并入 constants） */
+  parameters?: Record<string, ResolvedParameter>;
+  /** 信号变量存储元数据（仅当存在 Signal Write 时出现） */
+  signalStores?: SignalStoreMeta[];
   outputs: OutputDecl[];
   /** tag → Goto 输入源端点 ID（编译期消除，不进入执行计划） */
   gotoTags: Record<string, string>;

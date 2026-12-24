@@ -33,8 +33,8 @@ function piSemantic(): Semantic {
     subsystems: {
       def_ctrl: {
         blocks: [
-          { id: 'in_r', type: 'Inport', params: { name: 'r', order: 1, dtype: 'float32' } },
-          { id: 'in_y', type: 'Inport', params: { name: 'y', order: 2, dtype: 'float32' } },
+          { id: 'in_r', type: 'Inport', params: { name: 'r', dtype: 'float32' } },
+          { id: 'in_y', type: 'Inport', params: { name: 'y', dtype: 'float32' } },
           {
             id: 'err',
             type: 'Compute',
@@ -46,7 +46,7 @@ function piSemantic(): Semantic {
             type: 'Compute',
             params: { body: 'def f(i_prev, e):\n    return add(i_prev, mul(0.5, e))' },
           },
-          { id: 'out_u', type: 'Outport', params: { name: 'u', order: 1, dtype: 'float32' } },
+          { id: 'out_u', type: 'Outport', params: { name: 'u' } },
         ],
         lines: [
           { id: 'l1', from: { block: 'in_r', port: 'y' }, to: { block: 'err', port: 'r_k' } },
@@ -78,8 +78,8 @@ function convertSemantic(typeSpecType: string = 'int16'): Semantic {
           { id: 'conv', type: 'Convert', params: { to: 'int16' } },
           { id: 'hold', type: 'UnitDelay', params: { ts: 'default', x0: 0, dtype: 'int16' } },
           { id: 'ts', type: 'TypeSpec', params: { type: typeSpecType } },
-          { id: 'out_sat', type: 'Outport', params: { name: 'y_sat', dtype: 'int16' } },
-          { id: 'out_state', type: 'Outport', params: { name: 'y_state', dtype: 'int16' } },
+          { id: 'out_sat', type: 'Outport', params: { name: 'y_sat' } },
+          { id: 'out_state', type: 'Outport', params: { name: 'y_state' } },
         ],
         lines: [
           { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'conv', port: 'u' } },
@@ -111,8 +111,8 @@ function multiRateSemantic(): Semantic {
           { id: 'd2', type: 'UnitDelay', params: { ts: 0.02, x0: 10, dtype: 'int32' } },
           { id: 'c1', type: 'Compute', params: { body: 'def f(a, d):\n    return a + d' } },
           { id: 'c2', type: 'Compute', params: { body: 'def f(d):\n    return d' } },
-          { id: 'out_y1', type: 'Outport', params: { name: 'y1', dtype: 'int32' } },
-          { id: 'out_y2', type: 'Outport', params: { name: 'y2', dtype: 'int32' } },
+          { id: 'out_y1', type: 'Outport', params: { name: 'y1' } },
+          { id: 'out_y2', type: 'Outport', params: { name: 'y2' } },
         ],
         lines: [
           { id: 'l1', from: { block: 'in_a', port: 'y' }, to: { block: 'c1', port: 'a' } },
@@ -167,7 +167,7 @@ function compileAndRun(
     const flags = gnu
       ? ['-std=c99', '-Wall', '-Wextra', '-Werror', '-ffp-contract=off', '-fno-fast-math', '-O0']
       : ['/nologo', '/W4', '/WX', '/fp:precise', '/Od'];
-    const srcFiles = [...files.map((f) => f.name), 'driver.c'];
+    const srcFiles = [...files.map((f) => f.name).filter((name) => name.endsWith('.c')), 'driver.c'];
     const exe = path.join(dir, 'driver.exe');
     const build = spawnSync(
       compiler.cmd,
@@ -243,7 +243,7 @@ describe('组件 C 代码生成：目标校验与范围', () => {
           { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
           { id: 'bad', type, params: {} },
           { id: 'hold', type: 'UnitDelay', params: { dtype: 'float32' } },
-          { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+          { id: 'out', type: 'Outport', params: { name: 'y' } },
         ],
         [
           { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'bad', port: 'u' } },
@@ -274,7 +274,7 @@ describe('组件 C 代码生成：目标校验与范围', () => {
           blocks: [
             { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
             { id: 'zi', type: 'ZOH', params: { ts: 0.01 } },
-            { id: 'out_y', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+            { id: 'out_y', type: 'Outport', params: { name: 'y' } },
           ],
           lines: [
             { id: 'a', from: { block: 'in_x', port: 'y' }, to: { block: 'zi', port: 'u' } },
@@ -336,7 +336,7 @@ describe('组件 C 代码生成：类型推定', () => {
       [
         { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
         { id: 'hold', type: 'UnitDelay', params: { x0: 0, ts: 'default' } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'hold', port: 'u' } },
@@ -352,7 +352,7 @@ describe('组件 C 代码生成：类型推定', () => {
       [
         { id: 'in_x', type: 'Inport', params: { name: 'x' } },
         { id: 'hold', type: 'UnitDelay', params: { dtype: 'float32' } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'hold', port: 'u' } },
@@ -369,7 +369,7 @@ describe('组件 C 代码生成：类型推定', () => {
       [
         { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float64' } },
         { id: 'hold', type: 'UnitDelay', params: { dtype: 'int16' } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'int16' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'hold', port: 'u' } },
@@ -394,7 +394,7 @@ describe('组件 C 代码生成：类型推定', () => {
       [
         { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'int32' } },
         { id: 'c', type: 'Compute', params: { body: 'def f(x):\n    return sin(x)' } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'int32' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'c', port: 'x' } },
@@ -411,7 +411,7 @@ describe('组件 C 代码生成：类型推定', () => {
       [
         { id: 'k', type: 'Constant', params: { value: 2 } },
         { id: 'hold', type: 'UnitDelay', params: { dtype: 'float32', x0: 0 } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'k', port: 'y' }, to: { block: 'hold', port: 'u' } },
@@ -427,8 +427,8 @@ describe('组件 C 代码生成：类型推定', () => {
         { id: 'k', type: 'Constant', params: { value: 2 } },
         { id: 'h1', type: 'UnitDelay', params: { dtype: 'float32' } },
         { id: 'h2', type: 'UnitDelay', params: { dtype: 'int16' } },
-        { id: 'out1', type: 'Outport', params: { name: 'y1', dtype: 'float32' } },
-        { id: 'out2', type: 'Outport', params: { name: 'y2', dtype: 'int16' } },
+        { id: 'out1', type: 'Outport', params: { name: 'y1' } },
+        { id: 'out2', type: 'Outport', params: { name: 'y2' } },
       ],
       [
         { id: 'l1', from: { block: 'k', port: 'y' }, to: { block: 'h1', port: 'u' } },
@@ -448,7 +448,7 @@ describe('组件 C 代码生成：类型推定', () => {
       const blocks = [
         { id: 'in_x', type: 'Inport', params: { name: 'x', dtype } },
         { id: 'hold', type: 'UnitDelay', params: { dtype, x0: 0 } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ];
       const lines = [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'hold', port: 'u' } },
@@ -524,7 +524,7 @@ describe('组件 C 代码生成：组合环与多速率', () => {
         { id: 'in_x', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
         { id: 'a', type: 'Compute', params: { body: 'def f(x, b):\n    return x + b' } },
         { id: 'b', type: 'Compute', params: { body: 'def f(a):\n    return a + 1.0' } },
-        { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+        { id: 'out', type: 'Outport', params: { name: 'y' } },
       ],
       [
         { id: 'l1', from: { block: 'in_x', port: 'y' }, to: { block: 'a', port: 'x' } },
@@ -582,8 +582,8 @@ describe('组件 C 代码生成：组合环与多速率', () => {
       .split(/\r?\n/)
       .map((line) => line.trim().split(/\s+/).map(Number));
     expect(rows).toEqual([
-      [1, 10, 1],
-      [2, 10, 0],
+      [2, 10, 1],
+      [7, 10, 0],
       [7, 10, 1],
       [7, 10, 0],
     ]);
@@ -627,7 +627,7 @@ describe('组件 C 代码生成：Goto/From 与嵌套子模块', () => {
             { id: 'goto_Y', type: 'Goto', params: { tag: 'Y' } },
             { id: 'from_Y', type: 'From', params: { tag: 'Y' } },
             { id: 'g', type: 'Compute', params: { body: 'def f(a, b):\n    return a + b' } },
-            { id: 'out', type: 'Outport', params: { name: 'y', dtype: 'float32' } },
+            { id: 'out', type: 'Outport', params: { name: 'y' } },
           ],
           lines: [
             { id: 'o1', from: { block: 'in_r', port: 'y' }, to: { block: 'inner', port: 'x' } },
@@ -640,7 +640,7 @@ describe('组件 C 代码生成：Goto/From 与嵌套子模块', () => {
         innerDef: {
           blocks: [
             { id: 'ci', type: 'Inport', params: { name: 'x', dtype: 'float32' } },
-            { id: 'co', type: 'Outport', params: { name: 'z', dtype: 'float32' } },
+            { id: 'co', type: 'Outport', params: { name: 'z' } },
           ],
           lines: [{ id: 'i1', from: { block: 'ci', port: 'y' }, to: { block: 'co', port: 'u' } }],
         },

@@ -341,16 +341,14 @@
             "id": "ctrl_in_r",
             "type": "Inport",
             "params": {
-              "name": "r",
-              "order": 1
+              "name": "r"
             }
           },
           {
             "id": "ctrl_in_y",
             "type": "Inport",
             "params": {
-              "name": "y",
-              "order": 2
+              "name": "y"
             }
           },
           {
@@ -406,8 +404,7 @@
             "id": "ctrl_out_u",
             "type": "Outport",
             "params": {
-              "name": "u",
-              "order": 1
+              "name": "u"
             }
           }
         ],
@@ -533,8 +530,7 @@
             "id": "plant_in_u",
             "type": "Inport",
             "params": {
-              "name": "u",
-              "order": 1
+              "name": "u"
             }
           },
           {
@@ -590,8 +586,7 @@
             "id": "plant_out_y",
             "type": "Outport",
             "params": {
-              "name": "y",
-              "order": 1
+              "name": "y"
             }
           }
         ],

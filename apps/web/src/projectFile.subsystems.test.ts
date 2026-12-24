@@ -24,9 +24,9 @@ function projectWithSubsystem(): ModelDocument {
         d1: {
           name: '内环',
           blocks: [
-            { id: 'i1', type: 'Inport', params: { name: 'in1', order: 1 } },
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
             { id: 'g1', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
-            { id: 'o1', type: 'Outport', params: { name: 'out1', order: 1 } },
+            { id: 'o1', type: 'Outport', params: { name: 'out1' } },
           ],
           lines: [
             { id: 'm1', from: { block: 'i1', port: 'y' }, to: { block: 'g1', port: 'u' } },

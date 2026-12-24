@@ -19,6 +19,7 @@ const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object
   'port-label': '⇥',
   typespec: 'T',
   convert: '⇄',
+  'signal-store': '▤',
 });
 
 /**
@@ -31,6 +32,8 @@ const ICON_BY_BLOCK_SEMANTICS: Readonly<Record<string, string>> = Object.freeze(
   Constant: 'C',
   Goto: '→',
   From: '←',
+  SignalWrite: '↓',
+  SignalRead: '↑',
 });
 
 const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze({
@@ -43,6 +46,7 @@ const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze
   'port-label': '子模块接口',
   typespec: '类型系统',
   convert: '类型系统',
+  'signal-store': '变量存储',
 });
 
 export function defaultIconFor(spec: BlockSpec): string {

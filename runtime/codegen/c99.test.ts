@@ -449,6 +449,208 @@ describe('T13 离散分区边界与不变式', () => {
   });
 });
 
+/**
+ * 参数 + 信号变量存储夹具：
+ *  - 两个存储（动态 acc 有 sink；常值 cst 无 sink，初值来自全局参数 kp）；
+ *  - 存储隐藏状态从 stateLayout.discrete 过滤后，仅 d1:y 留在 s->x_d[0]（紧凑重编号，x_d[1]）；
+ *  - 全局参数 kp 同时经常量源（source.name=kp）与 const.kp 操作数映射到 model_params.kp。
+ */
+const paramStoreRateGroups = [
+  { period: 'T_min', k: 1, m: 1, tasks: ['n_add', 'd1'] },
+  { period: '2T_min', k: 2, m: 2, tasks: ['n_hold', 'st'] },
+];
+
+const paramStorePlan: ComputePlan = {
+  partition: 'discrete',
+  period: 'T_min',
+  rateGroups: paramStoreRateGroups,
+  flow: { unrolled: true, warnings: [] },
+  sources: [
+    { slot: 0, kind: 'unitdelay-state', id: 'st:y', name: 'y', period: '2T_min' },
+    { slot: 1, kind: 'constant', id: '2.5', name: 'kp', period: 'continuous' },
+    { slot: 2, kind: 'input', id: 'ref', name: 'ref' },
+    { slot: 3, kind: 'unitdelay-state', id: 'd1:y', name: 'y', period: 'T_min' },
+  ],
+  nodes: [
+    { id: 'n_add', op: 'add', in: [0, 'const.kp'], out: 4, blockId: 'C1', period: 'T_min' },
+    { id: 'n_hold', op: 'add', in: [4, 'const.legacy'], out: 5, blockId: 'C2', period: '2T_min' },
+  ],
+  slots: 6,
+  outputs: [{ name: 'y', slot: 0 }, { name: 'y2', slot: 5 }],
+  sinks: [
+    { name: 'st.next', slot: 5, kind: 'unitdelay', blockId: 'st', period: '2T_min' },
+    { name: 'd1.next', slot: 4, kind: 'unitdelay', blockId: 'd1', period: 'T_min' },
+  ],
+  constants: { kp: 2.5, legacy: 3 },
+};
+
+const paramStoreExecutable: ExecutablePlan = {
+  stateLayout: {
+    continuous: [],
+    discrete: [
+      { id: 'st:y', index: 0, blockId: 'st', slot: 0 },
+      { id: 'd1:y', index: 1, blockId: 'd1', slot: 3 },
+      { id: 'kt:y', index: 2, blockId: 'kt', slot: 9 },
+    ],
+    zoh: [],
+  },
+  initialValues: { 'st:y': -99, 'd1:y': 1.5, 'kt:y': -77 },
+  tick: { h: 0.01, T_min: 0.01, k_min: 1, rateGroups: paramStoreRateGroups },
+  discretePlan: paramStorePlan,
+  continuousPlan: {
+    ...paramStorePlan,
+    partition: 'continuous',
+    period: 'continuous',
+    rateGroups: [],
+  },
+  inputSources: {
+    ref: { name: 'ref', tunable: true, defaultValue: 0.5 },
+  },
+  probes: [],
+  solverConfig: { type: 'fixed-step-euler', h: 0.01 },
+  globalParameters: {
+    kp: { value: 2.5, type: 'float64', tunable: false, declaredType: 'float64' },
+    x0p: { value: 0.5, type: 'float64', tunable: false, declaredType: 'float64' },
+    n: { value: 4, type: 'int32', tunable: false, declaredType: 'int32' },
+    flag: { value: 1, type: 'bool', tunable: false, declaredType: 'bool' },
+    single: { value: 1.5, type: 'float32', tunable: false, declaredType: 'float32' },
+    small: { value: 1, type: 'uint8', tunable: false, declaredType: 'uint8' },
+  },
+  signalStores: [
+    {
+      name: 'acc', writeBlockId: 'w1', readBlockIds: ['r1'],
+      stateId: 'st:y', blockId: 'st', init: 0, dtype: 'float64', constantInit: false,
+    },
+    {
+      name: 'cst', writeBlockId: 'w2', readBlockIds: ['r2'],
+      stateId: 'kt:y', blockId: 'kt', init: 2.5, dtype: 'float64',
+      constantInit: true, initParamRef: 'kp',
+    },
+  ],
+};
+
+describe('T13 全局参数与信号变量存储', () => {
+  it('全局参数只在 .c 生成文件作用域只读 ModelParams 结构体，按 DataType 映射类型与字面量', () => {
+    const result = generateC99(paramStorePlan, paramStoreExecutable);
+    expect(result.header).not.toContain('ModelParams');
+    expect(result.header).not.toContain('SignalStore');
+    expect(result.source).toContain('#include <stdbool.h>');
+    expect(result.source).toContain('#include <stdint.h>');
+    expect(result.source).toContain(
+      'typedef struct {\n  bool flag;\n  double kp;\n  int32_t n;\n  float single;\n  uint8_t small;\n  double x0p;\n} ModelParams;',
+    );
+    expect(result.source).toContain('static const ModelParams model_params = {');
+    expect(result.source).toContain('.flag = true,');
+    expect(result.source).toContain('.kp = 2.5,');
+    expect(result.source).toContain('.n = ((int32_t)4),');
+    expect(result.source).toContain('.single = 1.5f,');
+    expect(result.source).toContain('.small = ((uint8_t)1u),');
+    expect(result.source).toContain('(void)model_params;');
+    // 参数操作数 const.kp 与常量源（source.name=kp）均经参数结构体访问；旧常量仍内联数值
+    expect(result.source).toContain('v[1] = model_params.kp;');
+    expect(result.source).toContain('v[4] = ((v[0]) + (model_params.kp));');
+    expect(result.source).toContain('v[5] = ((v[4]) + (3.0));');
+    expect(result.source).not.toContain('const.kp');
+  });
+
+  it('信号变量存储映射为文件作用域 SignalStore 结构体，不占用 s->x_d 槽位', () => {
+    const result = generateC99(paramStorePlan, paramStoreExecutable);
+    expect(result.source).toContain(
+      'typedef struct {\n  real_t acc;\n  real_t cst;\n} SignalStore;',
+    );
+    expect(result.source).toContain('static SignalStore g_signal_store;');
+    expect(result.source).toContain('(void)g_signal_store;');
+    // 存储隐藏状态 st:y / kt:y 被 filter 出 x_d，仅剩 d1:y 紧凑重编号为 x_d[0]
+    expect(result.header).toContain('real_t x_d[1];');
+    expect(result.source).not.toContain('s->x_d[1]');
+    expect(result.source).not.toContain('s->x_d[2]');
+    expect(result.source).toContain('s->x_d[0] = 1.5; /* initialValue: d1:y */');
+    expect(result.source).not.toContain('-99');
+    expect(result.source).not.toContain('-77');
+    // 读端取旧值（g_signal_store），写端在 sinks 统一提交
+    expect(result.source).toContain('v[0] = g_signal_store.acc;');
+    expect(result.source).toContain(
+      'if ((due & (1u << 1)) != 0u) { g_signal_store.acc = v[5]; /* block: st | sink: st.next */ }',
+    );
+    expect(result.source).toContain(
+      'if ((due & (1u << 0)) != 0u) { s->x_d[0] = v[4]; /* block: d1 | sink: d1.next */ }',
+    );
+    // 初值：动态存储用 init；常值存储引用全局参数并强转 real_t；常值存储无 sink 仅 init 写入
+    expect(result.source).toContain('g_signal_store.acc = 0.0; /* signal store: acc | init */');
+    expect(result.source).toContain('g_signal_store.cst = (real_t)model_params.kp;');
+    const compute = result.source.slice(
+      result.source.indexOf('static void model_compute'),
+      result.source.indexOf('void model_init(ModelState'),
+    );
+    expect(compute).not.toContain('g_signal_store.cst');
+    expect(compute).not.toContain('s->x_d[1]');
+    // 顺序：所有 v[...] 赋值 → 写回（含 g_signal_store）→ 输出
+    const ordered = classifyStatements(compute);
+    expect(ordered.writeback.length).toBe(2);
+    expect(Math.max(...ordered.slotAssign)).toBeLessThan(Math.min(...ordered.writeback));
+    expect(Math.max(...ordered.writeback)).toBeLessThan(Math.min(...ordered.output));
+    expect(checkCodegenOrder(result.code)).toEqual([]);
+    expect(checkC99Invariants(result.code)).toEqual([]);
+    expect(result.invariantIssues).toEqual([]);
+    expect(result.source).toContain('out->y = v[0];');
+    expect(result.source).toContain('out->y2 = v[5];');
+    expect(result.report.invariants.some((item) =>
+      item.includes('model_params') && item.includes('g_signal_store'))).toBe(true);
+  });
+
+  it('静态不变式白名单只允许 model_params / g_signal_store，其他文件作用域 static 仍拒绝', () => {
+    const result = generateC99(paramStorePlan, paramStoreExecutable);
+    // 白名单声明本身通过
+    expect(checkC99Invariants(result.code)).toEqual([]);
+    const injected = result.code.replace(
+      'void model_init(ModelState *s, const ModelIn *in) {',
+      'static real_t hidden_state = 0.0;\nvoid model_init(ModelState *s, const ModelIn *in) {',
+    );
+    expect(checkC99Invariants(injected).some((issue) => issue.code === 'E_GLOBAL_STATE')).toBe(true);
+    const forged = result.code.replace(
+      'static SignalStore g_signal_store;',
+      'static SignalStore g_signal_store;\nstatic double leak = 1.0;',
+    );
+    expect(checkC99Invariants(forged).some((issue) => issue.code === 'E_GLOBAL_STATE')).toBe(true);
+    const wrongName = result.code.replace(
+      'static const ModelParams model_params = {',
+      'static const ModelParams other_params = {\n',
+    );
+    expect(checkC99Invariants(wrongName).some((issue) => issue.code === 'E_GLOBAL_STATE')).toBe(true);
+    // 无元数据的旧模型不发射任何 static 对象（仅 static void model_compute 函数）
+    expect(code).not.toContain('static const');
+    expect(code).not.toContain('g_signal_store');
+  });
+
+  it('仅信号存储（无参数）时不发射 ModelParams 与 stdbool/stdint include；仅参数时不发射 SignalStore', () => {
+    const storesOnly = generateC99(paramStorePlan, {
+      ...paramStoreExecutable,
+      globalParameters: undefined,
+    });
+    // 无全局参数：常量源/操作数退回旧版数值内联
+    expect(storesOnly.source).not.toContain('ModelParams');
+    expect(storesOnly.source).not.toContain('<stdbool.h>');
+    expect(storesOnly.source).not.toContain('<stdint.h>');
+    expect(storesOnly.source).toContain('v[1] = 2.5;');
+    expect(storesOnly.source).toContain('v[4] = ((v[0]) + (2.5));');
+    // 常值存储的 initParamRef 无参数表时退回 init 数值
+    expect(storesOnly.source).toContain('g_signal_store.cst = 2.5;');
+    expect(storesOnly.source).toContain('static SignalStore g_signal_store;');
+    expect(storesOnly.invariantIssues).toEqual([]);
+
+    const paramsOnly = generateC99(paramStorePlan, {
+      ...paramStoreExecutable,
+      signalStores: undefined,
+    });
+    expect(paramsOnly.source).toContain('static const ModelParams model_params = {');
+    expect(paramsOnly.source).not.toContain('SignalStore');
+    expect(paramsOnly.source).not.toContain('g_signal_store');
+    // 无存储元数据时隐藏状态仍按普通 1/z 状态生成（旧行为）
+    expect(paramsOnly.source).toContain('v[0] = s->x_d[0];');
+    expect(paramsOnly.invariantIssues).toEqual([]);
+  });
+});
+
 describe('T13 主机编译', () => {
   if (!compiler) {
     it.skip('生成 C99 通过 -std=c99 -Wall -Werror 编译（SKIP：本机未探测到 clang/gcc/cc/cl；已由静态断言覆盖语法结构）', () => {

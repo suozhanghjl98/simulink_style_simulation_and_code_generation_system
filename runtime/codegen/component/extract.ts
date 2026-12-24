@@ -13,6 +13,7 @@ import type {
   IRStatement,
   Line,
   PortRef,
+  ResolvedParameter,
   Semantic,
   SemanticBlock,
   SubsystemDef,
@@ -24,6 +25,16 @@ import {
 } from '../../../packages/contracts/src/index';
 import { functionRegistry as defaultFunctionRegistry } from '../../../packages/blockspecs/src/index';
 import { parseBody, type ParsedBody } from '../../../packages/compiler/src/body/index';
+import {
+  isSampleRateParamKey,
+  lookupParamValue,
+  validateAndResolveParameters,
+} from '../../../packages/compiler/src/parameters';
+import {
+  resolveDefaultTypes,
+  resolveDtypeChoice,
+  type DefaultTypes,
+} from '../../../packages/compiler/src/typeRules';
 import { isDataType } from './types';
 
 export const SUBSYSTEM_MAX_DEPTH = 16;
@@ -32,16 +43,13 @@ export interface TargetInput {
   name: string;
   dtype?: DataType;
   rawDtype?: unknown;
-  order?: number;
   blockId: string;
   path: string;
 }
 
+/** 输出端口：类型由上游驱动信号推断，不声明 dtype */
 export interface TargetOutput {
   name: string;
-  dtype?: DataType;
-  rawDtype?: unknown;
-  order?: number;
   blockId: string;
   path: string;
   source: string;
@@ -49,17 +57,19 @@ export interface TargetOutput {
 
 export interface ComponentBlock {
   id: string;
-  type: 'UnitDelay' | 'Compute' | 'Constant' | 'Convert' | 'TypeSpec';
+  type: 'UnitDelay' | 'Compute' | 'Constant' | 'Convert' | 'TypeSpec' | 'SignalWrite' | 'SignalRead';
   params: Record<string, unknown>;
   path: string;
   defId: string;
   inputPorts: string[];
   outputPorts: string[];
-  /** 输入端口 → 源信号 ID（`in:<name>` 或 `<blockId>:<port>`） */
+  /** 输入端口 → 源信号 ID（`in:<name>`、`<blockId>:<port>` 或 `store:<name>`） */
   inputs: Record<string, string>;
   /** Compute 函数体解析结果 */
   parsed?: ParsedBody;
   statements?: IRStatement[];
+  /** 模块参数中引用全局参数的键 → 参数名（如 value / x0 / ts） */
+  paramRefs?: Record<string, string>;
 }
 
 export interface LabelConstraint {
@@ -79,6 +89,8 @@ export interface ComponentGraph {
   outputs: TargetOutput[];
   blocks: ComponentBlock[];
   constants: Record<string, number>;
+  /** 已解析具体类型的全局参数表（name → ResolvedParameter） */
+  parameters: Record<string, ResolvedParameter>;
   /** 嵌套子模块接口标签的类型断言（signal 必须为 dtype） */
   labelConstraints: LabelConstraint[];
   warnings: Diagnostic[];
@@ -97,13 +109,13 @@ interface RawBlock {
   path: string;
   defId: string;
   index: number;
+  paramRefs?: Record<string, string>;
 }
 
 interface LabelInfo {
   id: string;
   kind: 'Inport' | 'Outport';
   name: string;
-  order?: number;
   dtype?: DataType;
   rawDtype?: unknown;
   path: string;
@@ -132,17 +144,10 @@ function escapePointer(token: string): string {
 }
 
 function compareLabels(
-  a: { order?: number; blockId: string },
-  b: { order?: number; blockId: string },
+  a: { blockId: string },
+  b: { blockId: string },
 ): number {
-  const ao = a.order ?? Number.POSITIVE_INFINITY;
-  const bo = b.order ?? Number.POSITIVE_INFINITY;
-  if (ao !== bo) return ao < bo ? -1 : 1;
   return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
-}
-
-function parseOrder(raw: unknown): number | undefined {
-  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
 
 function parseLabelName(block: SemanticBlock): string {
@@ -256,6 +261,28 @@ export interface ExtractOptions {
   def: SubsystemDef;
   constants?: Record<string, number>;
   registry?: FunctionRegistry;
+  defaults?: DefaultTypes;
+}
+
+/** Signal Write / Signal Read 变量名：去除首尾空白（校验在提取阶段完成） */
+function readSignalName(params: Record<string, unknown>): string {
+  const raw = params.name;
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+/** Signal Write 的输入若直接来自 Constant 块，返回该 Constant 块（常值充当初值） */
+export function constantSourceOf(
+  block: ComponentBlock,
+  blocks: readonly ComponentBlock[],
+): ComponentBlock | undefined {
+  if (block.type !== 'SignalWrite') return undefined;
+  const signal = block.inputs.u;
+  if (!signal) return undefined;
+  const sep = signal.lastIndexOf(':');
+  if (sep <= 0) return undefined;
+  if (signal.slice(sep + 1) !== 'y') return undefined;
+  const source = blocks.find((b) => b.id === signal.slice(0, sep));
+  return source?.type === 'Constant' ? source : undefined;
 }
 
 /** 提取目标子模块定义 → 组件图；所有结构/端口问题产出可定位诊断 */
@@ -266,10 +293,21 @@ export function extractComponentGraph(
   const diagnostics: Diagnostic[] = [];
   const warnings: Diagnostic[] = [];
   const registry = options.registry ?? defaultFunctionRegistry;
-  const constants: Record<string, number> = { ...(semantic.boundaries?.constants ?? {}) };
+  const defaults = options.defaults ?? resolveDefaultTypes(semantic.config?.codegen);
+  const legacyConstants: Record<string, number> = { ...(semantic.boundaries?.constants ?? {}) };
   for (const [key, value] of Object.entries(semantic.constants ?? {})) {
-    if (typeof value === 'number' && Number.isFinite(value)) constants[key] = value;
+    if (typeof value === 'number' && Number.isFinite(value)) legacyConstants[key] = value;
   }
+  const paramTable = validateAndResolveParameters(semantic.parameters, {
+    defaults,
+    legacyConstants,
+  });
+  if (!paramTable.ok) {
+    diagnostics.push(...paramTable.diagnostics);
+    return { ok: false, diagnostics };
+  }
+  const parameters: Record<string, ResolvedParameter> = paramTable.parameters;
+  const constants: Record<string, number> = { ...legacyConstants, ...paramTable.constants };
   for (const [key, value] of Object.entries(options.constants ?? {})) {
     if (typeof value === 'number' && Number.isFinite(value)) constants[key] = value;
   }
@@ -358,7 +396,6 @@ export function extractComponentGraph(
           id: newId,
           kind: type,
           name: parseLabelName(block),
-          order: parseOrder(params.order),
           dtype: isDataType(rawDtype) ? rawDtype : undefined,
           rawDtype,
           path,
@@ -390,7 +427,9 @@ export function extractComponentGraph(
         type !== 'Compute' &&
         type !== 'Constant' &&
         type !== 'Convert' &&
-        type !== 'TypeSpec'
+        type !== 'TypeSpec' &&
+        type !== 'SignalWrite' &&
+        type !== 'SignalRead'
       ) {
         diag(
           EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_UNSUPPORTED,
@@ -467,6 +506,102 @@ export function extractComponentGraph(
   };
 
   inlineDef(options.def, options.defId, '');
+
+  // ---- 全局参数引用解析：Constant.value / UnitDelay.x0,ts / SignalWrite.x0 ----
+  const PARAM_KEYS_BY_TYPE: Readonly<Record<string, readonly string[]>> = {
+    Constant: ['value'],
+    UnitDelay: ['x0', 'ts'],
+    SignalWrite: ['x0'],
+  };
+  const applyConstantParamType = (raw: RawBlock, param: ResolvedParameter, name: string): void => {
+    const explicit = raw.params.dtype;
+    if (explicit === undefined) {
+      raw.params.dtype = param.type;
+      return;
+    }
+    const resolved = resolveDtypeChoice(explicit, defaults);
+    if (resolved !== undefined && resolved !== param.type) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_TYPE_CONFLICT,
+        `Constant 块 ${raw.id} 的 dtype=${String(explicit)} 与全局参数 "${name}" 类型 ${param.type} 不一致（跨类型需插入 Convert 块）`,
+        `${raw.path}/params/dtype`,
+        raw.id,
+      );
+    }
+  };
+  for (const raw of rawBlocks.values()) {
+    const keys = PARAM_KEYS_BY_TYPE[raw.type];
+    if (!keys) continue;
+    const params = raw.params;
+    const existingRefs = isRecord(params.__paramRefs) ? params.__paramRefs : {};
+    const refs: Record<string, string> = {};
+    for (const [k, v] of Object.entries(existingRefs)) {
+      if (typeof v === 'string') refs[k] = v;
+    }
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(params, key)) continue;
+      const rawValue = params[key];
+      const path = `${raw.path}/params/${key}`;
+      const presetRef = typeof existingRefs[key] === 'string' ? (existingRefs[key] as string) : undefined;
+      if (presetRef !== undefined) {
+        const param = parameters[presetRef];
+        if (!param) {
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+            `块 ${raw.id} 的 ${key} 引用了未定义的全局参数 "${presetRef}"`,
+            path,
+            raw.id,
+          );
+          continue;
+        }
+        if (isSampleRateParamKey(key) && param.tunable) {
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+            `块 ${raw.id} 的 ${key} 采样周期引用的全局参数 "${presetRef}" 必须不可调（tunable=false）`,
+            path,
+            raw.id,
+          );
+        }
+        params[key] = param.value;
+        refs[key] = presetRef;
+        if (raw.type === 'Constant' && key === 'value') applyConstantParamType(raw, param, presetRef);
+        continue;
+      }
+      if (key === 'ts' && rawValue === 'default') continue;
+      const lookup = lookupParamValue(rawValue, parameters);
+      if (lookup === undefined) continue;
+      if (lookup.kind === 'literal') {
+        params[key] = lookup.value;
+        continue;
+      }
+      if (lookup.kind === 'non-identifier') continue; // 交由类型/速率阶段给出既有诊断
+      if (lookup.kind === 'unknown-ref') {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `块 ${raw.id} 的 ${key} 引用了未定义的全局参数 "${lookup.name}"`,
+          path,
+          raw.id,
+        );
+        continue;
+      }
+      if (isSampleRateParamKey(key) && lookup.param.tunable) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `块 ${raw.id} 的 ${key} 采样周期引用的全局参数 "${lookup.name}" 必须不可调（tunable=false）`,
+          path,
+          raw.id,
+        );
+      }
+      params[key] = lookup.param.value;
+      refs[key] = lookup.name;
+      if (raw.type === 'Constant' && key === 'value') applyConstantParamType(raw, lookup.param, lookup.name);
+    }
+    if (Object.keys(refs).length > 0) {
+      params.__paramRefs = refs;
+      raw.paramRefs = refs;
+    }
+  }
+
   if (failed) return { ok: false, diagnostics, };
 
   const incoming = new Map<string, Line[]>();
@@ -520,6 +655,12 @@ export function extractComponentGraph(
     if (raw.type === 'UnitDelay' || raw.type === 'Convert' || raw.type === 'TypeSpec') {
       inputPorts = ['u'];
       outputPorts = ['y'];
+    } else if (raw.type === 'SignalWrite') {
+      inputPorts = ['u'];
+      outputPorts = [];
+    } else if (raw.type === 'SignalRead') {
+      inputPorts = [];
+      outputPorts = ['y'];
     } else if (raw.type === 'Constant') {
       inputPorts = [];
       outputPorts = ['y'];
@@ -568,6 +709,61 @@ export function extractComponentGraph(
     });
   }
   if (failed) return { ok: false, diagnostics };
+
+  // ---- Signal Write / Signal Read：变量名合法性、唯一写者、无写者读告警 ----
+  const signalNameValid = (raw: RawBlock): boolean => {
+    const rawName = raw.params.name;
+    if (typeof rawName !== 'string' || rawName.trim() === '' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawName)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SIGNAL_NAME,
+        `${raw.type} 块 ${raw.id} 缺少合法的变量名 name：${JSON.stringify(rawName ?? null)}（需为标识符）`,
+        `${raw.path}/params/name`,
+        raw.id,
+      );
+      return false;
+    }
+    return true;
+  };
+  const writersByName = new Map<string, RawBlock[]>();
+  const readerBlocks: RawBlock[] = [];
+  for (const raw of sortedRaw) {
+    if (raw.type === 'SignalWrite') {
+      if (!signalNameValid(raw)) continue;
+      const name = readSignalName(raw.params);
+      const list = writersByName.get(name) ?? [];
+      list.push(raw);
+      writersByName.set(name, list);
+    } else if (raw.type === 'SignalRead') {
+      if (!signalNameValid(raw)) continue;
+      readerBlocks.push(raw);
+    }
+  }
+  for (const [name, list] of [...writersByName.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    if (list.length > 1) {
+      const ids = list.map((raw) => raw.id).sort();
+      for (const raw of list) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_SIGNAL_WRITERS,
+          `信号变量 "${name}" 存在多个 Signal Write 写者：${ids.join('、')}（同一变量只允许一个写者）`,
+          `${raw.path}/params/name`,
+          raw.id,
+        );
+      }
+    }
+  }
+  if (failed) return { ok: false, diagnostics };
+  for (const raw of readerBlocks) {
+    const name = readSignalName(raw.params);
+    if (writersByName.has(name)) continue;
+    warnings.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.W_SIGNAL_READ_NO_WRITE,
+        `Signal Read 块 ${raw.id} 引用的变量 "${name}" 没有对应的 Signal Write，输出恒为 0（类型由上下文确定）`,
+        `${raw.path}/params/name`,
+        { origin: { blockId: raw.id } },
+      ),
+    );
+  }
 
   const resolveSource = (ref: PortRef, visited: Set<string>): string | undefined => {
     const key = endpointKey(ref.block, ref.port);
@@ -648,6 +844,20 @@ export function extractComponentGraph(
       }
       return resolveSource(inc[0]!.from, visited);
     }
+    if (raw.type === 'SignalRead') {
+      if (ref.port !== 'y') {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `Signal Read 块 ${raw.id} 没有输出端口 ${ref.port}（仅支持 y）`,
+          raw.path,
+          raw.id,
+        );
+        return undefined;
+      }
+      const name = readSignalName(raw.params);
+      if (!name) return undefined;
+      return `store:${name}`;
+    }
     if (raw.type === 'Goto') {
       diag(
         EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
@@ -670,11 +880,16 @@ export function extractComponentGraph(
     return `${raw.id}:${ref.port}`;
   };
 
-  const sourceOfInput = (blockId: string, port: string, path: string): string | undefined => {
+  const sourceOfInput = (
+    blockId: string,
+    port: string,
+    path: string,
+    unconnectedCode: string = EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+  ): string | undefined => {
     const inc = incoming.get(endpointKey(blockId, port)) ?? [];
     if (inc.length === 0) {
       diag(
-        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        unconnectedCode,
         `块 ${blockId} 的输入端口 ${port} 未连接`,
         path,
         blockId,
@@ -683,7 +898,7 @@ export function extractComponentGraph(
     }
     if (inc.length > 1) {
       diag(
-        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        unconnectedCode,
         `块 ${blockId} 的输入端口 ${port} 被多条连线驱动（${inc.length} 条）`,
         path,
         blockId,
@@ -704,7 +919,10 @@ export function extractComponentGraph(
     const statements = ports.statements;
     const inputs: Record<string, string> = {};
     for (const port of inputPorts) {
-      const source = sourceOfInput(raw.id, port, raw.path);
+      const source =
+        raw.type === 'SignalWrite'
+          ? sourceOfInput(raw.id, port, raw.path, EXTENDED_DIAGNOSTIC_CODES.E_SIGNAL_UNCONNECTED)
+          : sourceOfInput(raw.id, port, raw.path);
       if (source !== undefined) inputs[port] = source;
     }
     blocks.push({
@@ -716,6 +934,7 @@ export function extractComponentGraph(
       inputPorts,
       outputPorts,
       inputs,
+      ...(raw.paramRefs ? { paramRefs: raw.paramRefs } : {}),
       ...(parsed ? { parsed } : {}),
       ...(statements ? { statements } : {}),
     });
@@ -744,7 +963,6 @@ export function extractComponentGraph(
         name: label.name,
         dtype: label.dtype,
         rawDtype: label.rawDtype,
-        order: label.order,
         blockId: label.id,
         path: label.path,
       });
@@ -772,9 +990,6 @@ export function extractComponentGraph(
       if (source === undefined) continue;
       outputs.push({
         name: label.name,
-        dtype: label.dtype,
-        rawDtype: label.rawDtype,
-        order: label.order,
         blockId: label.id,
         path: label.path,
         source,
@@ -838,6 +1053,7 @@ export function extractComponentGraph(
       outputs,
       blocks,
       constants,
+      parameters,
       labelConstraints,
       warnings,
     },

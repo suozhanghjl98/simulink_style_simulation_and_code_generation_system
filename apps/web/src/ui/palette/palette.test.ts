@@ -99,7 +99,12 @@ describe('块库由 BlockSpec 生成', () => {
       '常量与源',
       '观测',
       '连接别名',
+      '变量存储',
     ]);
+    // 信号变量存储块归入「变量存储」分组，图标为写入/读取方向箭头
+    const storageGroup = groupPaletteItems(items).find((g) => g.group === '变量存储');
+    expect(storageGroup?.items.map((item) => item.id)).toEqual(['SignalWrite', 'SignalRead']);
+    expect(storageGroup?.items.map((item) => item.icon)).toEqual(['↓', '↑']);
     // Simulink 风格图标：常量 'C'，Goto/From 语义箭头，普通 Compute 保持 'ƒ'
     const iconOf = (id: string): string | undefined =>
       items.find((item) => item.id === id)?.icon;
@@ -107,6 +112,8 @@ describe('块库由 BlockSpec 生成', () => {
     expect(iconOf('Goto')).toBe('→');
     expect(iconOf('From')).toBe('←');
     expect(iconOf('Compute')).toBe('ƒ');
+    expect(iconOf('SignalWrite')).toBe('↓');
+    expect(iconOf('SignalRead')).toBe('↑');
   });
 
   it('Palette 渲染出每个类型名与端口名，且快照稳定', () => {

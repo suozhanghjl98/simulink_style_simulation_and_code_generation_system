@@ -18,17 +18,20 @@
 import type {
   ComputePlan,
   ComputePlanEval,
+  DataType,
   EvalInputs,
   FunctionRegistry,
   Operand,
   PlanNode,
   PlanNodeKind,
+  PlanTypes,
   Sink,
   SlotVector,
   Source,
   StateSnapshot,
 } from '@ode/contracts';
 import { functionRegistry as defaultFunctionRegistry } from '../../packages/blockspecs/src/index';
+import { intRange, isFloatType, isIntType, isSignedInt } from '../../packages/compiler/src/typeRules';
 
 /* ------------------------------- 常量与口径 ------------------------------- */
 
@@ -105,6 +108,9 @@ interface Instruction {
   /** op 自身编码的字面量/输入/常量（T04 的 statement 叶节点） */
   selfRef?: Ref;
   loop?: LoopMeta;
+  /** 类型化执行（plan.types 存在时）：结果类型与操作数类型；缺省走原 double 路径 */
+  outType?: DataType;
+  inTypes?: DataType[];
 }
 
 interface SinkWriteMeta {
@@ -164,6 +170,166 @@ interface Compiled {
   sinks: SinkWriteMeta[];
   outputs: ReadonlyArray<{ name: string; slot: number }>;
   maxIterations: number;
+  /** 类型化执行：源/汇/输出的类型表；无 plan.types 时全部缺省 */
+  sourceTypes?: DataType[];
+  sinkTypes?: DataType[];
+  outputTypes?: DataType[];
+}
+
+/* ---------------------------- 类型化执行语义 ------------------------------ */
+/*
+ * 与组件代码生成（runtime/codegen/component/emit.ts）保持一致：
+ *  - 整型结果按目标位宽回绕（int32/uint32 乘法用 Math.imul 取低 32 位）；
+ *  - 整型除法向零截断（C 语义；除零确定性返回 0）；
+ *  - float32 每步结果舍入到单精度（Math.fround）；
+ *  - bool 以 0/1 存储，比较/逻辑输出 0/1；
+ *  - Convert（identity 且输入输出类型不同）按 emit 的 conv_* 语义饱和转换：
+ *    转 bool 按真值；浮点→整数 NaN→0、向零截断并饱和；整数→整数饱和；
+ *    整/布尔→浮点按 C 规则；float64→float32 就近偶数舍入；
+ *  - TypeSpec（identity 且类型相同）仅透传。
+ */
+
+/** 按目标类型强制取值（C 强转语义：整型回绕、float32 舍入、bool 归一到 0/1） */
+function coerceValue(type: DataType, value: number): number {
+  switch (type) {
+    case 'bool':
+      return value !== 0 ? 1 : 0;
+    case 'float32':
+      return Math.fround(value);
+    case 'float64':
+      return value;
+    default: {
+      const v = Math.trunc(value);
+      if (!Number.isFinite(v)) return 0;
+      switch (type) {
+        case 'int8':
+          return ((v + 128) & 255) - 128;
+        case 'int16':
+          return ((v + 32768) & 65535) - 32768;
+        case 'int32':
+          return v | 0;
+        case 'uint8':
+          return v & 255;
+        case 'uint16':
+          return v & 65535;
+        default:
+          return v >>> 0; // uint32
+      }
+    }
+  }
+}
+
+/** 浮点 → 整数：NaN→0，向零截断并饱和（与 conv_* 的边界比较逐分支一致） */
+function convertFloatToInt(from: DataType, to: DataType, x: number): number {
+  const range = intRange(to)!;
+  const min = range[0];
+  const max = range[1];
+  if (x !== x) return 0;
+  const lo = from === 'float32' ? Math.fround(min) : min;
+  const hi = from === 'float32' ? Math.fround(max) : max;
+  if (x <= lo) return min;
+  if (x >= hi) return max;
+  return Math.trunc(x);
+}
+
+/** 整数 → 整数：按目标范围饱和 */
+function convertIntToInt(to: DataType, x: number): number {
+  const range = intRange(to)!;
+  if (x < range[0]) return range[0];
+  if (x > range[1]) return range[1];
+  return x;
+}
+
+/** Convert 块的值转换（饱和/截断），语义对齐 emit.ts 的 emitConvertHelper */
+function convertTyped(from: DataType, to: DataType, x: number): number {
+  if (from === to) return coerceValue(to, x);
+  if (to === 'bool') return x !== 0 ? 1 : 0;
+  if (from === 'bool') return coerceValue(to, x !== 0 ? 1 : 0);
+  if (isFloatType(to)) return to === 'float32' ? Math.fround(x) : x;
+  if (isFloatType(from)) return convertFloatToInt(from, to, x);
+  return convertIntToInt(to, x);
+}
+
+/** 类型化算子求值：整型/bool 结果复刻 C 运算与回绕，浮点结果复用算子 eval 后舍入 */
+function evalTyped(
+  ins: Instruction,
+  args: readonly number[],
+  outType: DataType,
+): number {
+  const op = ins.op;
+  const a0 = args[0] ?? 0;
+  const a1 = args[1] ?? 0;
+  const a2 = args[2] ?? 0;
+  if (op === 'identity') {
+    const from = ins.inTypes?.[0];
+    if (from !== undefined && from !== outType) return convertTyped(from, outType, a0);
+    return coerceValue(outType, a0);
+  }
+  if (isFloatType(outType)) {
+    if (ins.evalFn !== undefined) return coerceValue(outType, ins.evalFn(...args));
+    return coerceValue(outType, a0);
+  }
+  switch (op) {
+    case 'add':
+      return coerceValue(outType, a0 + a1);
+    case 'sub':
+      return coerceValue(outType, a0 - a1);
+    case 'mul':
+    case 'gain':
+      if (outType === 'int32') return Math.imul(a0, a1);
+      if (outType === 'uint32') return Math.imul(a0, a1) >>> 0;
+      return coerceValue(outType, a0 * a1);
+    case 'div':
+      if (isIntType(outType)) return a1 === 0 ? 0 : coerceValue(outType, Math.trunc(a0 / a1));
+      return coerceValue(outType, a0 / a1);
+    case 'neg':
+      return coerceValue(outType, -a0);
+    case 'abs':
+      if (isSignedInt(outType)) return coerceValue(outType, a0 < 0 ? -a0 : a0);
+      return coerceValue(outType, a0);
+    case 'sign':
+      return coerceValue(outType, a0 < 0 ? -1 : a0 > 0 ? 1 : 0);
+    case 'min':
+      return coerceValue(outType, a0 < a1 ? a0 : a1);
+    case 'max':
+      return coerceValue(outType, a0 > a1 ? a0 : a1);
+    case 'sat':
+    case 'clamp':
+      return coerceValue(outType, a0 < a1 ? a1 : a0 > a2 ? a2 : a0);
+    case 'and':
+      return coerceValue(outType, a0 !== 0 ? a1 : a0);
+    case 'or':
+      return coerceValue(outType, a0 !== 0 ? a0 : a1);
+    case 'not':
+      return a0 !== 0 ? 0 : 1;
+    case 'mux':
+      return coerceValue(outType, a0 !== 0 ? a1 : a2);
+    case 'demux':
+      return coerceValue(outType, a1 !== 0 ? a0 : 0);
+    case 'lt':
+      return a0 < a1 ? 1 : 0;
+    case 'le':
+      return a0 <= a1 ? 1 : 0;
+    case 'gt':
+      return a0 > a1 ? 1 : 0;
+    case 'ge':
+      return a0 >= a1 ? 1 : 0;
+    case 'eq':
+      return a0 === a1 ? 1 : 0;
+    case 'ne':
+      return a0 !== a1 ? 1 : 0;
+    default:
+      if (ins.evalFn !== undefined) return coerceValue(outType, ins.evalFn(...args));
+      return coerceValue(outType, a0);
+  }
+}
+
+function hasPlanTypes(types: PlanTypes | undefined): types is PlanTypes {
+  return types !== undefined &&
+    Array.isArray(types.nodes) &&
+    Array.isArray(types.sources) &&
+    Array.isArray(types.sinks) &&
+    Array.isArray(types.outputs);
 }
 
 /* ------------------------------ 引用解析 ---------------------------------- */
@@ -334,8 +500,12 @@ function sinkStateIndex(sink: Sink, delays: readonly Source[], ordinal: number):
   for (let i = 0; i < delays.length; i += 1) {
     const src = delays[i];
     const hit = candidates.some((c) =>
-      c === src.id || c === src.name || src.id === `${c}.y` || src.id === `${c}.next` ||
-      src.id.startsWith(`${c}.`) || (src.name !== undefined && src.name !== '' && src.id.endsWith(`.${c}`)));
+      c === src.id || c === src.name ||
+      src.id === `${c}.y` || src.id === `${c}:y` ||
+      src.id === `${c}.next` || src.id === `${c}:next` ||
+      src.id.startsWith(`${c}.`) || src.id.startsWith(`${c}:`) ||
+      (src.name !== undefined && src.name !== '' &&
+        (src.id.endsWith(`.${c}`) || src.id.endsWith(`:${c}`))));
     if (hit) return i;
   }
   // 无显式对应时按槽位顺序对齐（plan.ts 的 stateLayout 即按此顺序）
@@ -348,12 +518,14 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
   const size = Math.max(0, Math.trunc(plan.slots ?? 0), maxReferencedSlot(plan));
   const bindings = sourceBindings(plan, size);
   const rawNodes: readonly InterpPlanNode[] = (plan.nodes ?? []) as readonly InterpPlanNode[];
+  const types = hasPlanTypes(plan.types) ? plan.types : undefined;
 
-  const instructions: Instruction[] = rawNodes.map((node) => {
+  const instructions: Instruction[] = rawNodes.map((node, index) => {
     const spec = registry.get(node.op);
     const refs = (node.in ?? []).map((o) => compileOperand(o, plan));
     // 注册算子用 signature.arity；statement 语句节点按 in 操作数个数直通
     const arity = spec !== undefined ? spec.signature.arity : refs.length;
+    const nodeTypes = types !== undefined ? types.nodes[index] : undefined;
     return {
       id: node.id,
       op: node.op,
@@ -363,6 +535,12 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
       ...(spec !== undefined ? { evalFn: spec.eval } : {}),
       args: new Array<number>(arity).fill(0),
       ...(spec === undefined ? { selfRef: compileSelfRef(node.op, plan) } : {}),
+      ...(types !== undefined
+        ? {
+            outType: nodeTypes?.out ?? 'float64',
+            ...(nodeTypes?.in !== undefined ? { inTypes: nodeTypes.in } : {}),
+          }
+        : {}),
     };
   });
   const byId = new Map<string, number>();
@@ -417,7 +595,22 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
   const outputs = (plan.outputs ?? []).map((o) => ({ name: o.name, slot: Math.trunc(o.slot) }));
 
   // 编译器常量已在 compileOperand / sourceBindings 编译期内联，运行期不再查表
-  return { size, bindings, instructions, skip, sinks, outputs, maxIterations };
+  return {
+    size,
+    bindings,
+    instructions,
+    skip,
+    sinks,
+    outputs,
+    maxIterations,
+    ...(types !== undefined
+      ? {
+          sourceTypes: types.sources,
+          sinkTypes: types.sinks,
+          outputTypes: types.outputs,
+        }
+      : {}),
+  };
 }
 
 /* ------------------------------ 指令执行 --------------------------------- */
@@ -452,15 +645,20 @@ interface RunContext {
 
 function argsOf(ins: Instruction, ctx: RunContext): number[] {
   const args = ins.args;
+  const inTypes = ins.inTypes;
   for (let i = 0; i < args.length; i += 1) {
     const ref = ins.refs[i];
-    args[i] = ref === undefined ? 0 : readRef(ref, ctx.slots, ctx.state, ctx.time, ctx.inputs);
+    let value = ref === undefined ? 0 : readRef(ref, ctx.slots, ctx.state, ctx.time, ctx.inputs);
+    const type = inTypes?.[i];
+    if (type !== undefined) value = coerceValue(type, value);
+    args[i] = value;
   }
   return args;
 }
 
 function runInstruction(ins: Instruction, ctx: RunContext, depth: number): void {
   const args = argsOf(ins, ctx);
+  const outType = ins.outType;
   if (ins.loop !== undefined && depth < MAX_LOOP_NESTING) {
     const bound = readRef(ins.loop.bound, ctx.slots, ctx.state, ctx.time, ctx.inputs);
     const requested = ins.loop.general ? 1 : (Number.isFinite(bound) ? Math.max(0, Math.floor(bound)) : 0);
@@ -469,14 +667,18 @@ function runInstruction(ins: Instruction, ctx: RunContext, depth: number): void 
       for (const j of ins.loop.body) runInstruction(ctx.instructions[j], ctx, depth + 1);
     }
     const last = ins.loop.body.length > 0 ? ctx.instructions[ins.loop.body[ins.loop.body.length - 1]] : undefined;
-    ctx.slots[ins.out] = last !== undefined ? (ctx.slots[last.out] ?? 0) : (args[0] ?? 0);
+    const value = last !== undefined ? (ctx.slots[last.out] ?? 0) : (args[0] ?? 0);
+    ctx.slots[ins.out] = outType !== undefined ? coerceValue(outType, value) : value;
     return;
   }
   if (ins.evalFn !== undefined) {
-    ctx.slots[ins.out] = ins.evalFn(...args);
+    ctx.slots[ins.out] = outType !== undefined
+      ? evalTyped(ins, args, outType)
+      : ins.evalFn(...args);
     return;
   }
-  ctx.slots[ins.out] = statementValue(ins, args, ctx.state, ctx.time, ctx.inputs, ctx.slots);
+  const value = statementValue(ins, args, ctx.state, ctx.time, ctx.inputs, ctx.slots);
+  ctx.slots[ins.out] = outType !== undefined ? coerceValue(outType, value) : value;
 }
 
 /* -------------------------------- 对外入口 ------------------------------- */
@@ -494,9 +696,13 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
   const boundaryLatch = (
     state: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array,
   ): void => {
+    const sourceTypes = c.sourceTypes;
     for (let s = 0; s < c.size; s += 1) {
       const binding = c.bindings[s];
-      slots[s] = binding === undefined ? 0 : readRef(binding, slots, state, time, inputs);
+      let value = binding === undefined ? 0 : readRef(binding, slots, state, time, inputs);
+      const type = sourceTypes !== undefined && s < sourceTypes.length ? sourceTypes[s] : undefined;
+      if (type !== undefined) value = coerceValue(type, value);
+      slots[s] = value;
     }
   };
 
@@ -519,14 +725,19 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     return slots;
   };
 
-  const sinkWrites = (slots: SlotVector): readonly SinkWrite[] => c.sinks.map((s) => ({
-    name: s.name,
-    slot: s.slot,
-    kind: s.kind,
-    ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
-    value: slots[s.slot] ?? 0,
-    stateIndex: s.stateIndex,
-  }));
+  const sinkWrites = (slots: SlotVector): readonly SinkWrite[] => c.sinks.map((s, index) => {
+    let value = slots[s.slot] ?? 0;
+    const type = c.sinkTypes?.[index];
+    if (type !== undefined) value = coerceValue(type, value);
+    return {
+      name: s.name,
+      slot: s.slot,
+      kind: s.kind,
+      ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
+      value,
+      stateIndex: s.stateIndex,
+    };
+  });
 
   const writeBack = (
     state: StateSnapshot, writes: readonly SinkWrite[], time?: number,
@@ -547,7 +758,13 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
 
   const outputs = (slots: SlotVector): Readonly<Record<string, number>> => {
     const result: Record<string, number> = {};
-    for (const o of c.outputs) result[o.name] = slots[o.slot] ?? 0;
+    for (let i = 0; i < c.outputs.length; i += 1) {
+      const o = c.outputs[i];
+      let value = slots[o.slot] ?? 0;
+      const type = c.outputTypes?.[i];
+      if (type !== undefined) value = coerceValue(type, value);
+      result[o.name] = value;
+    }
     return result;
   };
 

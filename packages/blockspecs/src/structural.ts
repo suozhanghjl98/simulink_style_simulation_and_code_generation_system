@@ -10,26 +10,37 @@
 import type { BlockSpec, JsonSchema } from '@ode/contracts';
 import { CODEGEN_TYPE_SPEC_LIST, DTYPE_PROPERTY } from './blocks';
 
-const LABEL_PARAMS: JsonSchema = {
+const LABEL_NAME_PROPERTY: JsonSchema = {
+  title: '端口名称',
+  description: '外部端口名（去首尾空白后非空且在同一子模块内唯一）',
+  type: 'string',
+  minLength: 1,
+};
+
+/** Inport 参数：端口名称 + 可设置的接口数据类型（组件代码生成目标内必填） */
+const INPORT_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
-  title: '端口标签参数',
+  title: '输入标签参数',
   type: 'object',
   properties: {
-    name: {
-      title: '端口名称',
-      description: '外部端口名（去首尾空白后非空且在同一子模块内唯一）',
-      type: 'string',
-      minLength: 1,
-    },
-    order: {
-      title: '排序序号',
-      description: '可选；父级端口按 order 再按块 ID 稳定排序',
-      type: 'number',
-    },
+    name: LABEL_NAME_PROPERTY,
     dtype: {
       ...DTYPE_PROPERTY,
       description: '接口端口数据类型；组件代码生成目标内必填',
+      default: 'defaultFloat',
     },
+  },
+  required: ['name'],
+  additionalProperties: false,
+};
+
+/** Outport 参数：仅端口名称（输出类型由上游驱动信号推断，不需要 dtype） */
+const OUTPORT_PARAMS: JsonSchema = {
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  title: '输出标签参数',
+  type: 'object',
+  properties: {
+    name: LABEL_NAME_PROPERTY,
   },
   required: ['name'],
   additionalProperties: false,
@@ -76,7 +87,7 @@ export const INPORT_SPEC: BlockSpec = {
   displayName: '输入标签',
   kind: 'port-label',
   ports: [{ name: 'y', direction: 'out', type: 'real' }],
-  params: LABEL_PARAMS,
+  params: INPORT_PARAMS,
   isStateElement: false,
   stateCount: 0,
   samplePeriod: {
@@ -97,7 +108,7 @@ export const OUTPORT_SPEC: BlockSpec = {
   displayName: '输出标签',
   kind: 'port-label',
   ports: [{ name: 'u', direction: 'in', type: 'real' }],
-  params: LABEL_PARAMS,
+  params: OUTPORT_PARAMS,
   isStateElement: false,
   stateCount: 0,
   samplePeriod: {

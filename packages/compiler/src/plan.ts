@@ -39,6 +39,8 @@ import type {
   ProbeBinding,
   RateGroup,
   RateInfo,
+  ResolvedParameter,
+  SignalStoreMeta,
   Sink,
   SolverConfig,
   Source,
@@ -70,6 +72,12 @@ export interface PlanGraphExtras {
   flowWarnings?: readonly string[];
   /** 采样边界 / 状态初值别名 */
   stateInitialValues?: Record<string, number>;
+  /** 已解析的全局参数表（代码生成 const struct 元数据） */
+  parameters?: Record<string, ResolvedParameter>;
+  /** 信号变量存储元数据 */
+  signalStores?: SignalStoreMeta[];
+  /** Constant 块值来自全局参数的块 ID → 参数名（Source.name 透传） */
+  constantParamRefs?: Record<string, string>;
 }
 
 export type PlanGraph = Elaborated & PlanGraphExtras;
@@ -226,6 +234,12 @@ interface GraphContext {
   edges: readonly Edge[];
   states: readonly StateNode[];
   partitions: readonly Partition[];
+  /** 常值初值型变量对应的隐藏状态块 ID（无输入/无写回，不生成 sink） */
+  constantStoreBlockIds: ReadonlySet<string>;
+  /** Constant 块 ID → 全局参数名 */
+  constantParamRefs: Record<string, string>;
+  /** 是否存在 Signal Write 变量存储（新特性模型需保留全部离散状态源槽位） */
+  hasSignalStores: boolean;
 }
 
 function readExtras(graph: Elaborated): PlanGraphExtras {
@@ -317,19 +331,32 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
       // Constant 块：固定值源，占一个 kind:'constant' 固定槽位（不占状态、无节点开销）；
       // 下游操作数、模型输出与探针都按槽位/字面量内联，值来自 F 节点 out 的数值字面量。
       const value = numericValue(String(f.out), constants) ?? numericValue(f.id, constants) ?? 0;
-      const src = pushSource(String(value), 'constant', f.blockId, 'continuous');
+      const paramRef = g.constantParamRefs?.[f.blockId];
+      const src = pushSource(
+        String(value),
+        'constant',
+        f.blockId,
+        'continuous',
+        paramRef,
+      );
       const ref: Ref = { kind: 'source', slot: src.slot };
       addKey(lookup, f.id, ref);
       constantSourceValues.set(src.slot, value);
     } else if (isPseudoNode(f)) {
       // literal / constant 伪节点不占槽位、不发射 op 节点，只登记常量 / 字面量引用。
       const text = String(f.out);
-      const literal = numericValue(text, constants) ??
-        numericValue(f.id, constants) ??
-        (f.in.length === 1 ? numericValue(f.in[0], constants) : undefined);
+      const candidateName = stripPseudoPrefix(text) || stripPseudoPrefix(f.id);
+      // 全局参数保持符号引用（const.<name>），供类型化仿真与代码生成按声明类型/参数结构体处理
+      const isGlobalParam = g.parameters !== undefined &&
+        Object.prototype.hasOwnProperty.call(g.parameters, candidateName);
+      const literal = isGlobalParam
+        ? undefined
+        : (numericValue(text, constants) ??
+          numericValue(f.id, constants) ??
+          (f.in.length === 1 ? numericValue(f.in[0], constants) : undefined));
       const ref: Ref = literal !== undefined
         ? { kind: 'literal', value: literal }
-        : { kind: 'constant', name: stripPseudoPrefix(text) || stripPseudoPrefix(f.id) };
+        : { kind: 'constant', name: candidateName };
       addKey(lookup, f.id, ref);
       addKey(lookup, text, ref);
       if (ref.kind === 'literal') {
@@ -504,10 +531,16 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
     partitions.reduce((max, p) => Math.max(max, maxLoopBodyFromDiagnostics(p)), 0);
   const loopBodySlots = dynamic ? Math.max(0, Math.trunc(declaredLoop)) : 0;
 
+  const constantStoreBlockIds = new Set<string>(
+    (g.signalStores ?? []).filter((store) => store.constantInit).map((store) => store.blockId),
+  );
   return {
     lookup, all, sources, sourceById, constants,
     fixedSlots: sources.length + loopBodySlots,
     loopBodySlots, consumers, edgeRefs, edgeProducers, constantSourceValues, literalSlots, blockHasOps, edges, states, partitions,
+    constantStoreBlockIds,
+    constantParamRefs: { ...(g.constantParamRefs ?? {}) },
+    hasSignalStores: (g.signalStores ?? []).length > 0,
   };
 }
 
@@ -756,6 +789,9 @@ function partitionSources(ctx: GraphContext, pc: PartitionContext): Source[] {
   return ctx.sources.filter((s) => {
     if (pc.kind === 'continuous' && s.kind === 'unitdelay-state') return false;
     if (pc.kind === 'discrete' && s.kind === 'integrator-state') return false;
+    // 离散分区始终保留全部 1/z 状态源槽位：即使某状态只被探针/观测器读取（未进入闭包），
+    // 其固定槽位也不能缺失，否则解释器按槽位序对齐 stateLayout 离散数组会整体错位。
+    if (pc.kind === 'discrete' && s.kind === 'unitdelay-state' && ctx.hasSignalStores) return true;
     if (s.kind === 'input' || s.kind === 'constant' || s.kind === 'zoh-latch') return true;
     return !hasLegal || legal.has(s.id);
   }).map((s) => ({ ...s }));
@@ -794,6 +830,7 @@ function findSinkTokens(ctx: GraphContext, pc: PartitionContext): Array<{ name: 
   const legal = new Set(pc.legalSources);
   const delays = ctx.states.filter((s) => {
     if (s.kind !== 'unitdelay') return false;
+    if (s.blockId !== undefined && ctx.constantStoreBlockIds.has(s.blockId)) return false;
     if (legal.size > 0) return legal.has(s.id) || legal.has(s.blockId);
     return pc.edges.some((e) => e.to.id === s.blockId || e.to.id === s.id) ||
       pc.roots.some((r) => r.id === s.blockId || r.id === s.id) ||
@@ -1419,6 +1456,12 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
       constants: { ...(g.boundaries.constants ?? {}) },
       ...(g.boundaries.outputs ? { outputs: [...g.boundaries.outputs] } : {}),
     } } : {}),
+    ...(g.parameters && Object.keys(g.parameters).length > 0
+      ? { globalParameters: { ...g.parameters } }
+      : {}),
+    ...(g.signalStores && g.signalStores.length > 0
+      ? { signalStores: g.signalStores.map((store) => ({ ...store, readBlockIds: [...store.readBlockIds] })) }
+      : {}),
   };
 
   return {

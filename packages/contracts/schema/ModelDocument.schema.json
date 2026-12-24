@@ -74,6 +74,13 @@
             "$ref": "#/definitions/OutputDecl"
           }
         },
+        "parameters": {
+          "type": "object",
+          "description": "全局参数表：name → { value, type, tunable }；编译期常量（tunable 缺省 false），供模块参数与 Compute 直接引用",
+          "additionalProperties": {
+            "$ref": "#/definitions/ParameterDecl"
+          }
+        },
         "subsystems": {
           "type": "object",
           "description": "子模块定义表：defId → 定义（P0 每个定义只属于一个实例）；旧工程缺省即可",
@@ -106,6 +113,8 @@
             "Goto",
             "From",
             "Observer",
+            "SignalWrite",
+            "SignalRead",
             "Subsystem",
             "Inport",
             "Outport",
@@ -223,7 +232,7 @@
           ]
         },
         "dtype": {
-          "$ref": "#/definitions/DataType"
+          "$ref": "#/definitions/DtypeChoice"
         },
         "dimension": {
           "type": "integer",
@@ -256,7 +265,7 @@
           ]
         },
         "dtype": {
-          "$ref": "#/definitions/DataType"
+          "$ref": "#/definitions/DtypeChoice"
         },
         "dimension": {
           "type": "integer",
@@ -281,6 +290,33 @@
         "float32",
         "float64"
       ]
+    },
+    "DtypeChoice": {
+      "type": "string",
+      "enum": [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "uint8",
+        "uint16",
+        "uint32",
+        "float32",
+        "float64",
+        "defaultFloat",
+        "defaultInt"
+      ]
+    },
+    "ParameterDecl": {
+      "type": "object",
+      "description": "全局参数声明：数值 + 数据类型（支持 defaultInt/defaultFloat 别名）+ 可调性（当前恒为编译期常量）",
+      "required": ["value", "type"],
+      "properties": {
+        "value": { "type": "number" },
+        "type": { "$ref": "#/definitions/DtypeChoice" },
+        "tunable": { "type": "boolean", "default": false }
+      },
+      "additionalProperties": false
     },
     "SemanticConfig": {
       "type": "object",

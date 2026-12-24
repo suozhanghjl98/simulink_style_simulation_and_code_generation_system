@@ -2,7 +2,7 @@
  * ModelDocument 契约类型（与 schema/ModelDocument.schema.json 字段一一对应）。
  * 语义 / 视图分离是 I1 的落点：编译器只读 Semantic，绝不读 View。
  */
-import type { BlockType, DataType, FloatDataType, IntDataType, SolverType, ValueType } from './constants';
+import type { BlockType, DataType, DtypeChoice, FloatDataType, IntDataType, SolverType, ValueType } from './constants';
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -49,11 +49,46 @@ export interface ModelDocument {
   view?: View;
 }
 
+/** 全局参数声明：编译期常量，支持 defaultInt/defaultFloat 缺省类型别名 */
+export interface ParameterDecl {
+  value: number;
+  type: DtypeChoice;
+  /** v1 恒为编译期常量（false）；被采样周期引用的参数必须为 false */
+  tunable?: boolean;
+}
+
+/** 已解析具体数据类型的全局参数（编译/代码生成内部元数据） */
+export interface ResolvedParameter {
+  value: number;
+  type: DataType;
+  tunable: boolean;
+  declaredType: DtypeChoice;
+}
+
+/** 信号变量存储元数据：由 Signal Write 定义、Signal Read 读取（先读后写） */
+export interface SignalStoreMeta {
+  name: string;
+  writeBlockId: string;
+  readBlockIds: string[];
+  /** 离散状态槽位 id（隐藏 1/z 状态，`<blockId>:y`） */
+  stateId: string;
+  /** 内部隐藏状态块 id */
+  blockId: string;
+  init: number;
+  dtype?: DataType;
+  /** 常值输入：仅在 init 写入一次，运行时不更新 */
+  constantInit: boolean;
+  /** 初值来自全局参数（C 代码优先读参数结构体字段） */
+  initParamRef?: string;
+}
+
 export interface Semantic {
   blocks: SemanticBlock[];
   lines: Line[];
   boundaries: Boundaries;
   config: SemanticConfig;
+  /** 全局参数表：name → 声明；编译期常量，可被模块参数与 Compute 直接引用 */
+  parameters?: Record<string, ParameterDecl>;
   /** 编译器常量表；规范来源是 boundaries.constants，此处为兼容别名 */
   constants?: Record<string, number>;
   /** 对外输出端口；C3 反向闭包的根之一 */
@@ -115,7 +150,7 @@ export interface InputDecl {
   default?: number;
   tunable?: boolean;
   /** 组件代码生成时的标量数据类型（整模型仿真可缺省） */
-  dtype?: DataType;
+  dtype?: DtypeChoice;
 }
 
 export interface OutputDecl {
@@ -123,8 +158,8 @@ export interface OutputDecl {
   type?: ValueType;
   dimension?: number;
   slot?: number;
-  /** 组件代码生成时的标量数据类型（整模型仿真可缺省） */
-  dtype?: DataType;
+  /** 组件代码生成时的标量数据类型（整模型仿真可缺省；可为 defaultFloat/defaultInt） */
+  dtype?: DtypeChoice;
 }
 
 export interface SemanticConfig {

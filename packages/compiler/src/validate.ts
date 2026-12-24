@@ -45,7 +45,6 @@ import { createValidator, type SchemaViolation } from '../../contracts/src/schem
 import { hasErrors, makeDiagnostic } from '../../contracts/src/diagnostics';
 import {
   isStructuralBlockType,
-  portLabelOrder,
   resolveBlockPorts,
 } from '../../blockspecs/src/blockPorts';
 
@@ -347,16 +346,6 @@ function structuralBlockDiagnostics(
         EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
         `${append(base, 'params')}/name ${type} 接口标签名称不能为空`,
         `${append(base, 'params')}/name`,
-        origin,
-      ),
-    );
-  }
-  if (params.order !== undefined && portLabelOrder(block) === undefined) {
-    out.push(
-      diag(
-        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
-        `${append(base, 'params')}/order 排序序号必须为有限数值`,
-        `${append(base, 'params')}/order`,
         origin,
       ),
     );
@@ -748,7 +737,7 @@ function cleanLine(value: unknown): Line {
 function cleanInput(value: unknown): UnknownRecord {
   const raw = isRecord(value) ? value : {};
   const input: UnknownRecord = { name: String(raw.name ?? ''), type: String(raw.type ?? '') };
-  for (const key of ['dimension', 'default', 'tunable']) {
+  for (const key of ['dimension', 'default', 'tunable', 'dtype']) {
     if (raw[key] !== undefined) input[key] = raw[key];
   }
   return input;
@@ -760,6 +749,7 @@ function cleanOutput(value: unknown): OutputDecl {
   if (typeof raw.type === 'string') output.type = raw.type as ValueType;
   if (typeof raw.dimension === 'number') output.dimension = raw.dimension;
   if (typeof raw.slot === 'number') output.slot = raw.slot;
+  if (typeof raw.dtype === 'string') output.dtype = raw.dtype as OutputDecl['dtype'];
   return output;
 }
 
@@ -881,6 +871,22 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
   } as unknown as SemanticConfig;
 
   const subsystems = normalizeSubsystems(raw.subsystems);
+  let parameters: Record<string, import('@ode/contracts').ParameterDecl> | undefined;
+  if (isRecord(raw.parameters)) {
+    const keys = Object.keys(raw.parameters).sort(compareText);
+    if (keys.length > 0) {
+      parameters = {};
+      for (const key of keys) {
+        const entry = raw.parameters[key];
+        if (!isRecord(entry)) continue;
+        parameters[key] = {
+          value: Number(entry.value),
+          type: String(entry.type) as import('@ode/contracts').ParameterDecl['type'],
+          ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
+        };
+      }
+    }
+  }
 
   return {
     blocks,
@@ -891,6 +897,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     outputs,
     blockOrder: blocks.map((block) => String(block?.id ?? '')),
     lineOrder: lines.map((line) => String(line?.id ?? '')),
+    ...(parameters ? { parameters } : {}),
     ...(subsystems ? { subsystems } : {}),
   };
 }

@@ -2,8 +2,8 @@
  * ComputePlan / ExecutablePlan / Frame 契约类型。
  * 与 schema/*.schema.json 一一对应；`eval` 是唯一不可序列化的运行时注入项。
  */
-import type { Boundaries, SolverConfig } from './model';
-import type { FrameState, PartitionKind, SinkKind, SourceKind } from './constants';
+import type { Boundaries, ResolvedParameter, SignalStoreMeta, SolverConfig } from './model';
+import type { DataType, FrameState, PartitionKind, SinkKind, SourceKind } from './constants';
 
 /** 槽位下标或编译器常量引用（如 "const.kp"） */
 export type Operand = number | string;
@@ -88,6 +88,28 @@ export type ComputePlanEval = (
 ) => SlotVector;
 
 /** 03 号 2.6 字段级契约。固定顺序：采样边界锁存 → nodes → sinks → outputs */
+/** 单个计划节点的类型标注：结果槽位类型与按 in 顺序对齐的操作数类型 */
+export interface PlanNodeTypes {
+  out: DataType;
+  /** 与 PlanNode.in 一一对应（字面量记录其上下文采用类型） */
+  in: DataType[];
+}
+
+/**
+ * 计划级类型表（整模型类型化仿真）：编译期由类型推定得到，解释器据此按类型
+ * 执行运算与取值。缺省（未标注 dtype 的旧模型）不生成，解释器保持 double 行为。
+ */
+export interface PlanTypes {
+  /** 与 nodes 按下标对齐；缺省项按 float64 处理 */
+  nodes: Array<PlanNodeTypes | undefined>;
+  /** 按固定槽位下标索引的源类型（input/constant/state/latch） */
+  sources: DataType[];
+  /** 与 sinks 按下标对齐 */
+  sinks: DataType[];
+  /** 与 outputs 按下标对齐 */
+  outputs: DataType[];
+}
+
 export interface ComputePlan {
   partition: PartitionKind;
   period: Period;
@@ -102,6 +124,8 @@ export interface ComputePlan {
   sinks: Sink[];
   /** 编译器常量表，编译期内联；可调量只在 inputSources / ModelIn */
   constants: Record<string, number>;
+  /** 类型化仿真：计划级类型标注；未标注 dtype 的模型缺省 */
+  types?: PlanTypes;
   /** 运行时注入，不参与 JSON 序列化（JSON Schema 不含此字段） */
   eval?: ComputePlanEval;
 }
@@ -172,6 +196,10 @@ export interface ExecutablePlan {
   probes: ProbeBinding[];
   solverConfig: SolverConfig;
   boundaries?: Boundaries;
+  /** 已解析的全局参数表（C 代码生成 const struct；缺省表示无全局参数） */
+  globalParameters?: Record<string, ResolvedParameter>;
+  /** 信号变量存储元数据（C 代码生成静态 struct 与初始化；缺省表示无变量） */
+  signalStores?: SignalStoreMeta[];
 }
 
 /** 等间隔抽样用 t[]+v[]；min/max 包络用 t[]+min[]+max[]（Schema 强制二选一） */

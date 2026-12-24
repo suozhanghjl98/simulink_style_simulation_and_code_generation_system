@@ -5,6 +5,8 @@ import type { Command } from '@ode/contracts';
 import {
   COMPUTE_SPEC,
   INTEGRATOR_SPEC,
+  SIGNAL_READ_SPEC,
+  SIGNAL_WRITE_SPEC,
   UNIT_DELAY_SPEC,
   ZOH_SPEC,
 } from '../../../../../packages/blockspecs/src/index';
@@ -128,7 +130,7 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     dispose();
   });
 
-  it('ZOH 的 ts oneOf 选项有明确标题，切换到指定周期后可输入正数', () => {
+  it('ZOH 的 ts oneOf 选项有明确标题，选 default 时无冗余下拉，切到指定周期后可输入正数', () => {
     const { commands, panel, dispose } = setup(ZOH_SPEC, { ts: 'default' });
     const selector = panel.element.querySelector(
       '#root_ts__oneof_select',
@@ -137,7 +139,12 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     expect(Array.from(selector!.options).map((option) => option.textContent)).toEqual([
       '指定周期',
       '使用 default',
+      '参数引用',
     ]);
+    // 选「使用 default」时下面不再出现可见的下拉菜单（只有 oneOf 分支选择器一个 select）
+    expect(panel.element.querySelectorAll('select')).toHaveLength(1);
+    const defaultControl = panel.element.querySelector('#root_ts') as HTMLInputElement | null;
+    expect(defaultControl === null || defaultControl.type === 'hidden').toBe(true);
     const tsSchema = ZOH_SPEC.params.properties?.ts;
     expect(tsSchema?.oneOf?.[0]).toMatchObject({ title: '指定周期', type: 'number', exclusiveMinimum: 0 });
     expect(tsSchema?.oneOf?.[1]).toMatchObject({ title: '使用 default', enum: ['default'] });
@@ -151,6 +158,45 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
       kind: 'set-param',
       target: 'semantic',
       payload: { blockId: 'b1', params: { ts: 0.25 } },
+    });
+    // 切回 default 后数值输入框消失
+    setSelectValue(selector!, '1');
+    expect(panel.element.querySelectorAll('select')).toHaveLength(1);
+    const backToDefault = panel.element.querySelector('#root_ts') as HTMLInputElement | null;
+    expect(backToDefault === null || backToDefault.type === 'hidden').toBe(true);
+    dispose();
+  });
+
+  it('数据类型下拉包含 9 种类型与浮点/整型 default，选择 default 提交占位值', () => {
+    const { commands, panel, dispose } = setup(UNIT_DELAY_SPEC, { ts: 'default', x0: 0, dtype: 'float64' });
+    const select = panel.element.querySelector('#root_dtype') as HTMLSelectElement | null;
+    expect(select).not.toBeNull();
+    const labels = Array.from(select!.options).map((option) => option.textContent);
+    expect(labels).toEqual([
+      '',
+      'bool',
+      'int8',
+      'int16',
+      'int32',
+      'uint8',
+      'uint16',
+      'uint32',
+      'float32',
+      'float64',
+      '浮点 default',
+      '整型 default',
+    ]);
+    commands.length = 0;
+    const floatDefault = Array.from(select!.options).find(
+      (option) => option.textContent === '浮点 default',
+    );
+    expect(floatDefault).toBeDefined();
+    setSelectValue(select!, floatDefault!.value);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'b1', params: { dtype: 'defaultFloat' } },
     });
     dispose();
   });
@@ -214,6 +260,86 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     expect(input.type).toBe('number');
     expect(input.value).toBe('2');
     expect(commands).toEqual([]);
+    dispose();
+  });
+
+  it('Signal Write 参数表单：变量名/数据类型/初值（数值或参数引用）由 Schema 自动渲染', () => {
+    const { commands, panel, dispose } = setup(SIGNAL_WRITE_SPEC, {
+      name: 'x_prev',
+      dtype: 'float64',
+    });
+    const nameInput = panel.element.querySelector('#root_name') as HTMLInputElement | null;
+    expect(nameInput).not.toBeNull();
+    expect(nameInput!.value).toBe('x_prev');
+
+    const dtypeSelect = panel.element.querySelector('#root_dtype') as HTMLSelectElement | null;
+    expect(dtypeSelect).not.toBeNull();
+    const dtypeLabels = Array.from(dtypeSelect!.options).map((option) => option.textContent);
+    for (const label of [
+      'bool',
+      'int8',
+      'int16',
+      'int32',
+      'uint8',
+      'uint16',
+      'uint32',
+      'float32',
+      'float64',
+      '浮点 default',
+      '整型 default',
+    ]) {
+      expect(dtypeLabels).toContain(label);
+    }
+
+    // 初值 oneOf：数值字面量 / 参数引用（标识符）两条分支
+    const x0Selector = panel.element.querySelector(
+      '#root_x0__oneof_select',
+    ) as HTMLSelectElement | null;
+    expect(x0Selector).not.toBeNull();
+    expect(Array.from(x0Selector!.options).map((option) => option.textContent)).toEqual([
+      '数值',
+      '参数引用',
+    ]);
+
+    commands.length = 0;
+    setSelectValue(x0Selector!, '1');
+    const x0RefInput = panel.element.querySelector('#root_x0') as HTMLInputElement | null;
+    expect(x0RefInput).not.toBeNull();
+    expect(x0RefInput!.type).toBe('text');
+    setInputValue(x0RefInput!, 'kp');
+    const refCommand = commands[commands.length - 1];
+    expect(refCommand).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'b1', params: { name: 'x_prev', dtype: 'float64', x0: 'kp' } },
+    });
+
+    commands.length = 0;
+    setSelectValue(x0Selector!, '0');
+    const x0NumInput = panel.element.querySelector('#root_x0') as HTMLInputElement | null;
+    expect(x0NumInput).not.toBeNull();
+    expect(x0NumInput!.type).toBe('number');
+    setInputValue(x0NumInput!, '1.5');
+    expect(commands[commands.length - 1]).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'b1', params: { name: 'x_prev', dtype: 'float64', x0: 1.5 } },
+    });
+    dispose();
+  });
+
+  it('Signal Read 参数表单：仅变量名，编辑即提交 set-param', () => {
+    const { commands, panel, dispose } = setup(SIGNAL_READ_SPEC, { name: 'x_prev' });
+    const nameInput = panel.element.querySelector('#root_name') as HTMLInputElement | null;
+    expect(nameInput).not.toBeNull();
+    expect(nameInput!.value).toBe('x_prev');
+    setInputValue(nameInput!, 'x_latched');
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'b1', params: { name: 'x_latched' } },
+    });
     dispose();
   });
 

@@ -44,7 +44,8 @@ export interface BlockSpec {
     | 'subsystem'
     | 'port-label'
     | 'typespec'
-    | 'convert';
+    | 'convert'
+    | 'signal-store';
   ports: PortSpec[];
   params: JsonSchema;
   isStateElement: boolean;

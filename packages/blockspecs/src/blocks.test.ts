@@ -17,6 +17,7 @@ import {
   findGeometryColorKeys,
   validateBlockParams,
 } from './blocks';
+import { INPORT_SPEC, OUTPORT_SPEC } from './structural';
 
 const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
   Integrator: [
@@ -44,15 +45,22 @@ const EXPECTED_PORTS: Record<string, readonly PortSpec[]> = {
   From: [
     { name: 'y', direction: 'out', type: 'real' },
   ],
+  SignalWrite: [
+    { name: 'u', direction: 'in', type: 'real' },
+  ],
+  SignalRead: [
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
 };
 
 describe('BlockSpec 注册表数据', () => {
-  it('恰好覆盖八类块且 ID 唯一', () => {
-    expect(BLOCK_SPEC_LIST).toHaveLength(8);
+  it('恰好覆盖十类块且 ID 唯一', () => {
+    expect(BLOCK_SPEC_LIST).toHaveLength(10);
     expect(BLOCK_SPEC_IDS).toEqual([
       'Integrator', 'ZOH', 'UnitDelay', 'Compute', 'Constant', 'Observer', 'Goto', 'From',
+      'SignalWrite', 'SignalRead',
     ]);
-    expect(new Set(BLOCK_SPEC_IDS).size).toBe(8);
+    expect(new Set(BLOCK_SPEC_IDS).size).toBe(10);
     expect(Object.keys(BLOCK_SPECS)).toEqual([...BLOCK_SPEC_IDS]);
     for (const id of BLOCK_SPEC_IDS) expect(BLOCK_SPECS[id]).toBe(BLOCK_SPEC_LIST.find((s) => s.id === id));
   });
@@ -68,7 +76,9 @@ describe('BlockSpec 注册表数据', () => {
             ? 'constant'
             : spec.id === 'Goto' || spec.id === 'From'
               ? 'alias'
-              : 'state';
+              : spec.id === 'SignalWrite' || spec.id === 'SignalRead'
+                ? 'signal-store'
+                : 'state';
     expect(spec.kind).toBe(expectedKind);
     expect(spec.isStateElement).toBe(spec.id === 'Integrator' || spec.id === 'ZOH' || spec.id === 'UnitDelay');
     expect(spec.stateCount).toBe(spec.isStateElement ? 1 : 0);
@@ -98,9 +108,9 @@ describe('BlockSpec 注册表数据', () => {
       expect(spec.samplePeriod?.defaultAllowed).toBe(true);
       expect(spec.samplePeriod?.constraint).toContain(SAMPLE_PERIOD_CONSTRAINT);
       expect(spec.params.properties?.ts).toBeDefined();
-      expect(spec.params.properties?.ts?.oneOf).toHaveLength(2);
+      expect(spec.params.properties?.ts?.oneOf).toHaveLength(3);
     }
-    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC, OBSERVER_SPEC, CONSTANT_SPEC, GOTO_SPEC, FROM_SPEC]) {
+    for (const spec of [INTEGRATOR_SPEC, COMPUTE_SPEC, OBSERVER_SPEC, CONSTANT_SPEC, GOTO_SPEC, FROM_SPEC, BLOCK_SPECS.SignalWrite!, BLOCK_SPECS.SignalRead!]) {
       expect(spec.samplePeriod?.defaultAllowed).toBe(false);
       expect(spec.params.properties?.ts).toBeUndefined();
     }
@@ -199,19 +209,33 @@ describe('validateBlockParams：正例、反例与边界值', () => {
   it.each([
     ['Goto', GOTO_SPEC],
     ['From', FROM_SPEC],
-  ] as const)('%s 的 tag 必填非空，type/dimension 可选且拒绝额外属性', (_name, spec) => {
+  ] as const)('%s 仅 tag 参数（type/dimension 已移除）且拒绝额外属性', (_name, spec) => {
     expect(spec.kind).toBe('alias');
     expect(spec.isStateElement).toBe(false);
     expect(spec.stateCount).toBe(0);
     expect(spec.codegen.enabled).toBe(false);
-    expect(Object.keys(spec.params.properties ?? {})).toEqual(['tag', 'type', 'dimension']);
+    expect(Object.keys(spec.params.properties ?? {})).toEqual(['tag']);
     expect(spec.params.required).toEqual(['tag']);
     expect(validateBlockParams(spec, { tag: 'T' }).valid).toBe(true);
-    expect(validateBlockParams(spec, { tag: 'T', type: 'real', dimension: 1 }).valid).toBe(true);
+    expect(validateBlockParams(spec, { tag: 'T', type: 'real' }).valid).toBe(false);
+    expect(validateBlockParams(spec, { tag: 'T', dimension: 1 }).valid).toBe(false);
     expect(validateBlockParams(spec, {}).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: '' }).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: 1 }).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: 'T', color: 'red' }).valid).toBe(false);
+  });
+
+  it('接口标签参数：Inport 仅 name + 可设置 dtype（默认 defaultFloat），Outport 仅 name；均无 order/dtype 冗余', () => {
+    expect(Object.keys(INPORT_SPEC.params.properties ?? {})).toEqual(['name', 'dtype']);
+    expect(INPORT_SPEC.params.properties?.dtype).toMatchObject({ default: 'defaultFloat' });
+    expect(validateBlockParams(INPORT_SPEC, { name: 'x' }).valid).toBe(true);
+    expect(validateBlockParams(INPORT_SPEC, { name: 'x', dtype: 'defaultInt' }).valid).toBe(true);
+    expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 1 }).valid).toBe(false);
+
+    expect(Object.keys(OUTPORT_SPEC.params.properties ?? {})).toEqual(['name']);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y' }).valid).toBe(true);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', dtype: 'defaultFloat' }).valid).toBe(false);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 1 }).valid).toBe(false);
   });
 
   it('默认模块 displayName：func / ∫ / ZOH / 1/z（不改内部 id）', () => {

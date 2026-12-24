@@ -160,6 +160,9 @@ function resolve(ctx: Ctx, ref: string | GraphEndpoint): string {
     if (combined) return combined;
     const base = ctx.aliases.get(split[0]);
     if (base && base !== split[0]) return `${base}:${split[1]}`;
+    // 未连线的块输入端口按端口名回退到同名外部输入（可调量作为函数输入端口）
+    const portAlias = ctx.aliases.get(split[1]);
+    if (portAlias !== undefined && portAlias.startsWith('@input:')) return portAlias;
     return canonical;
   }
   return s;
@@ -537,6 +540,26 @@ function buildOperatorNodes(ctx: Ctx): void {
   for (const [key, body] of Object.entries(ctx.bodies)) {
     if (body.blockId !== key || ctx.blocks.has(key)) continue;
     expandBody(ctx, body.blockId, body);
+  }
+}
+
+/**
+ * 类型块（Convert / TypeSpec）：作为 identity 算子节点接入计算图。
+ *  - Convert：输入类型由上游决定，结果类型 = params.to（解释器按类型表做饱和转换）；
+ *  - TypeSpec：输入与结果同为 params.type（两侧同型断言）。
+ * 两者在图中各占一个普通算子节点，使其参与拓扑排序、分区与仿真执行。
+ */
+function buildTypedBlocks(ctx: Ctx): void {
+  for (const node of ctx.flat.nodes) {
+    if (node.type !== 'Convert' && node.type !== 'TypeSpec') continue;
+    const ports = [...node.inputs, ...node.outputs];
+    const uKey = portKey(node.id, 'u', ports);
+    const yKey = portKey(node.id, 'y', ports);
+    const period = node.period ?? periodFor(ctx, [node.id, uKey, yKey], defaultDiscretePeriod(ctx));
+    const id = `${node.id}:op0`;
+    addF(ctx, { id, op: 'identity', in: [uKey], out: id, blockId: node.id, period, kind: 'operator' });
+    addEdge(ctx, uKey, id, { id: `gen:${node.id}:in`, period });
+    addEdge(ctx, id, yKey, { id: `gen:${node.id}:out`, period });
   }
 }
 
@@ -933,6 +956,7 @@ export const buildGraph: BuildGraphStage = (
   buildConstantBlocks(ctx);
   buildBoundaryNodes(ctx);
   buildOperatorNodes(ctx);
+  buildTypedBlocks(ctx);
 
   const E: Edge[] = ctx.E.map((e) => e.edge);
   const stateKeys = new Set(ctx.S.keys());

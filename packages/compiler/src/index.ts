@@ -42,6 +42,11 @@ import { buildGraph } from './graph';
 import { optimize } from './optimize';
 import { makePlan, type PlanGraphExtras } from './plan';
 import { semanticHash } from './semanticHash';
+import { lowerTypedLabels } from './lowerTypedLabels';
+import { hasTypedAnchors, inferPlanTypes } from './simTypes';
+import { resolveDefaultTypes } from './typeRules';
+import { resolveSemanticParameters } from './resolveParams';
+import { checkSignalStoreDomain, desugarSignalStores } from './desugarSignalStores';
 import {
   cacheCompilation,
   defaultCompilationCache,
@@ -128,6 +133,17 @@ function planGraphExtras(
     signal: observer.signal ?? observer.lineId,
     group: observer.group,
   }));
+  const constantParamRefs: Record<string, string> = {};
+  for (const node of flat.nodes) {
+    const params = (node.params ?? {}) as Record<string, unknown>;
+    const refs = params.__paramRefs;
+    if (typeof refs === 'object' && refs !== null && !Array.isArray(refs)) {
+      const valueRef = (refs as Record<string, unknown>).value;
+      if (node.type === 'Constant' && typeof valueRef === 'string') {
+        constantParamRefs[node.id] = valueRef;
+      }
+    }
+  }
   return {
     constants,
     outputs,
@@ -144,6 +160,13 @@ function planGraphExtras(
     initialValues,
     flowWarnings: warnings,
     ...(maxLoopBodySlots !== undefined && maxLoopBodySlots > 0 ? { maxLoopBodySlots } : {}),
+    ...(flat.parameters && Object.keys(flat.parameters).length > 0
+      ? { parameters: { ...flat.parameters } }
+      : {}),
+    ...(flat.signalStores && flat.signalStores.length > 0
+      ? { signalStores: flat.signalStores.map((store) => ({ ...store, readBlockIds: [...store.readBlockIds] })) }
+      : {}),
+    ...(Object.keys(constantParamRefs).length > 0 ? { constantParamRefs } : {}),
   };
 }
 
@@ -180,8 +203,15 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   appendDiagnostics(diagnostics, v.diagnostics);
   if (!v.ok || hasErrors(v.diagnostics) || v.normalized === undefined) return failed();
 
-  // 1b. 子模块展开（递归实例化 Subsystem / Inport / Outport 接口）
-  const x = expandSubsystems(v.normalized);
+  const defaults = resolveDefaultTypes(semantic.config?.codegen);
+
+  // 1a. 全局参数校验与模块参数引用解析（整值标识符 → 数值；参数值并入常量表）
+  const pr = resolveSemanticParameters(v.normalized, defaults);
+  appendDiagnostics(diagnostics, pr.diagnostics);
+  if (!pr.ok || hasErrors(pr.diagnostics) || pr.semantic === undefined) return failed();
+
+  // 1b. 接口标签 dtype → TypeSpec 断言降级，再递归展开子模块（Subsystem / Inport / Outport）
+  const x = expandSubsystems(lowerTypedLabels(pr.semantic));
   appendDiagnostics(diagnostics, x.diagnostics);
   if (!x.ok || hasErrors(x.diagnostics) || x.expanded === undefined) return failed();
 
@@ -189,7 +219,14 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   const f = flatten(x.expanded);
   appendDiagnostics(diagnostics, f.diagnostics);
   if (!f.ok || hasErrors(f.diagnostics) || f.flattened === undefined) return failed();
-  const flat = f.flattened;
+
+  // 2b. Signal Write / Signal Read → 隐藏离散采样存储状态（先读后写）
+  const des = desugarSignalStores(f.flattened, defaults);
+  appendDiagnostics(diagnostics, des.diagnostics);
+  if (!des.ok || hasErrors(des.diagnostics) || des.flattened === undefined) return failed();
+  const flat = des.flattened;
+  // 类型化仿真：存在 dtype / Convert / TypeSpec / 全局参数锚点时按类型推定并保留精确语义
+  const typed = hasTypedAnchors(flat);
 
   // 3a. 展开 Compute 受限函数体 + 流程静态展开分析（W_DYNAMIC_FLOW 不阻断）
   const b = elaborateBody(flat, registry.functions);
@@ -202,6 +239,10 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   if (!r.ok || hasErrors(r.diagnostics) || r.rateInfo === undefined) return failed();
   const rateInfo: RateInfo = r.rateInfo;
 
+  // 4b. 信号变量领域校验：只允许离散域（禁止连续输入 / 读端进入连续侧）
+  appendDiagnostics(diagnostics, checkSignalStoreDomain(flat, rateInfo));
+  if (hasErrors(diagnostics)) return failed();
+
   // 5. 构造 (S, F, E)，C1/C2/C3 检查与候选分区
   const g = buildGraph(flat, b.bodies, rateInfo);
   appendDiagnostics(diagnostics, g.diagnostics);
@@ -209,13 +250,23 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
 
   // 3b. 常量折叠 / CSE / 死节点消除（在已构造的图上执行，不改变警告与诊断）
   const withExtras: Elaborated = { ...g.graph, ...planGraphExtras(flat, g.graph, b.bodies) };
-  const o = optimize(withExtras);
+  const o = optimize(withExtras, typed ? { skipConstantFold: true, skipCse: true } : {});
   appendDiagnostics(diagnostics, o.diagnostics);
 
   // 6–9. 拓扑排序 / 活跃区间 / slot 复用 → ComputePlan 与 ExecutablePlan
   const p = makePlan(o.graph, rateInfo);
   appendDiagnostics(diagnostics, p.diagnostics);
   if (hasErrors(diagnostics)) return failed();
+
+  // 9b. 类型化仿真：计划级类型推定（与代码生成共享类型规则）；错误阻断编译
+  if (typed) {
+    for (const plan of [p.plans.discrete, p.plans.continuous]) {
+      const inferred = inferPlanTypes(plan, flat, defaults);
+      appendDiagnostics(diagnostics, inferred.diagnostics);
+      if (inferred.types !== undefined && inferred.ok) plan.types = inferred.types;
+    }
+    if (hasErrors(diagnostics)) return failed();
+  }
 
   const result: CompilationResult = {
     ok: true,

@@ -543,6 +543,9 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     boundaries: normalizeBoundaries(normalized),
     config: normalizeConfig(normalized),
     constants: { ...(normalized?.constants ?? {}) },
+    ...(normalized?.resolvedParameters && Object.keys(normalized.resolvedParameters).length > 0
+      ? { parameters: { ...normalized.resolvedParameters } }
+      : {}),
     outputs,
     // 展平后无残留 Goto tag；该元数据不进入执行计划，且保证两种等价输入逐字段相同
     gotoTags: {},

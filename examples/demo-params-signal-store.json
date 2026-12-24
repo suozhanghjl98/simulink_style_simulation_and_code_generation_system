@@ -1,0 +1,356 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_params_signal_store",
+  "name": "全局参数 + Signal Write/Read 演示（先读后写 / 常值初值 / 采样周期参数）",
+  "semantic": {
+    "parameters": {
+      "kp": {
+        "value": 0.5,
+        "type": "defaultFloat"
+      },
+      "ki": {
+        "value": 1,
+        "type": "defaultFloat"
+      },
+      "x0v": {
+        "value": 0.5,
+        "type": "defaultFloat"
+      },
+      "Ts": {
+        "value": 0.02,
+        "type": "defaultFloat",
+        "tunable": false
+      },
+      "k0p": {
+        "value": 7.5,
+        "type": "defaultFloat"
+      }
+    },
+    "blocks": [
+      {
+        "id": "read_v",
+        "type": "SignalRead",
+        "params": {
+          "name": "v"
+        }
+      },
+      {
+        "id": "next_v",
+        "type": "Compute",
+        "params": {
+          "body": "def f(v):\n    return add(mul(v, kp), ki)"
+        }
+      },
+      {
+        "id": "write_v",
+        "type": "SignalWrite",
+        "params": {
+          "name": "v",
+          "dtype": "defaultFloat",
+          "x0": "x0v"
+        }
+      },
+      {
+        "id": "obs_read",
+        "type": "Observer",
+        "params": {
+          "name": "v 读取值（旧值）",
+          "group": "先读后写"
+        }
+      },
+      {
+        "id": "obs_next",
+        "type": "Observer",
+        "params": {
+          "name": "next_v 写入值（本拍计算）",
+          "group": "先读后写"
+        }
+      },
+      {
+        "id": "k_c",
+        "type": "Constant",
+        "params": {
+          "value": "k0p"
+        }
+      },
+      {
+        "id": "write_c",
+        "type": "SignalWrite",
+        "params": {
+          "name": "c",
+          "dtype": "defaultFloat"
+        }
+      },
+      {
+        "id": "read_c",
+        "type": "SignalRead",
+        "params": {
+          "name": "c"
+        }
+      },
+      {
+        "id": "obs_c",
+        "type": "Observer",
+        "params": {
+          "name": "常值变量 c",
+          "group": "常值变量"
+        }
+      },
+      {
+        "id": "phase",
+        "type": "UnitDelay",
+        "params": {
+          "ts": "Ts",
+          "x0": 0,
+          "dtype": "defaultFloat"
+        }
+      },
+      {
+        "id": "phase_inc",
+        "type": "Compute",
+        "params": {
+          "body": "def f(p):\n    return add(p, 1)"
+        }
+      },
+      {
+        "id": "obs_phase",
+        "type": "Observer",
+        "params": {
+          "name": "采样序号 n",
+          "group": "采样"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "L0",
+        "from": {
+          "block": "read_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "next_v",
+          "port": "v"
+        }
+      },
+      {
+        "id": "L1",
+        "from": {
+          "block": "next_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "write_v",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L2",
+        "from": {
+          "block": "read_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_read",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L3",
+        "from": {
+          "block": "next_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_next",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L4",
+        "from": {
+          "block": "k_c",
+          "port": "y"
+        },
+        "to": {
+          "block": "write_c",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L5",
+        "from": {
+          "block": "read_c",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_c",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L6",
+        "from": {
+          "block": "phase",
+          "port": "y"
+        },
+        "to": {
+          "block": "phase_inc",
+          "port": "p"
+        }
+      },
+      {
+        "id": "L7",
+        "from": {
+          "block": "phase_inc",
+          "port": "y"
+        },
+        "to": {
+          "block": "phase",
+          "port": "u"
+        }
+      },
+      {
+        "id": "L8",
+        "from": {
+          "block": "phase",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_phase",
+          "port": "u"
+        }
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {},
+      "outputs": []
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "stop": 0.2
+      }
+    },
+    "outputs": []
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "read_v",
+        "x": 40,
+        "y": 120,
+        "w": 160,
+        "h": 80,
+        "label": "Signal Read v"
+      },
+      {
+        "id": "next_v",
+        "x": 280,
+        "y": 120,
+        "w": 240,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "next_v = kp·v + ki"
+      },
+      {
+        "id": "write_v",
+        "x": 600,
+        "y": 120,
+        "w": 160,
+        "h": 80,
+        "label": "Signal Write v"
+      },
+      {
+        "id": "obs_read",
+        "x": 260,
+        "y": 260,
+        "w": 200,
+        "h": 60,
+        "style": "ode-observer",
+        "label": "读旧值 v"
+      },
+      {
+        "id": "obs_next",
+        "x": 560,
+        "y": 260,
+        "w": 220,
+        "h": 60,
+        "style": "ode-observer",
+        "label": "写入值 next_v"
+      },
+      {
+        "id": "k_c",
+        "x": 40,
+        "y": 360,
+        "w": 140,
+        "h": 60,
+        "label": "k0p = 7.5",
+        "icon": "C"
+      },
+      {
+        "id": "write_c",
+        "x": 260,
+        "y": 360,
+        "w": 160,
+        "h": 80,
+        "label": "Signal Write c"
+      },
+      {
+        "id": "read_c",
+        "x": 500,
+        "y": 360,
+        "w": 160,
+        "h": 80,
+        "label": "Signal Read c"
+      },
+      {
+        "id": "obs_c",
+        "x": 740,
+        "y": 370,
+        "w": 160,
+        "h": 60,
+        "style": "ode-observer",
+        "label": "常值 c"
+      },
+      {
+        "id": "phase",
+        "x": 40,
+        "y": 520,
+        "w": 160,
+        "h": 80,
+        "style": "ode-unitdelay",
+        "label": "phase（ts=Ts）",
+        "icon": "1/z"
+      },
+      {
+        "id": "phase_inc",
+        "x": 280,
+        "y": 520,
+        "w": 200,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "phase + 1"
+      },
+      {
+        "id": "obs_phase",
+        "x": 560,
+        "y": 530,
+        "w": 180,
+        "h": 60,
+        "style": "ode-observer",
+        "label": "采样序号 n"
+      }
+    ],
+    "edges": [],
+    "annotations": [
+      {
+        "id": "a1",
+        "text": "全局参数 kp/ki/x0v/Ts/k0p；Signal Read 读旧值，Signal Write 拍末提交；常值 c 仅 init 写一次；ts 引用参数 Ts 必须不可调",
+        "x": 40,
+        "y": 40
+      }
+    ]
+  }
+}

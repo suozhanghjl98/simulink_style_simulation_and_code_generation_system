@@ -1,4 +1,4 @@
-/** 统一端口派生：Subsystem 动态端口（order 再 id 稳定排序）与 Inport/Outport 固定端口。 */
+/** 统一端口派生：Subsystem 动态端口（按块 ID 稳定排序）与 Inport/Outport 固定端口。 */
 import { describe, expect, it } from 'vitest';
 import type { Semantic, SemanticBlock, SubsystemDef } from '@ode/contracts';
 import { blockRegistry, createBlockRegistry } from './registry';
@@ -22,14 +22,14 @@ function semanticWith(def: SubsystemDef): Semantic {
 }
 
 describe('resolveBlockPorts', () => {
-  it('Subsystem 端口由定义内标签派生：Inport → 输入端口、Outport → 输出端口，按 order 再 id 排序', () => {
+  it('Subsystem 端口由定义内标签派生：Inport → 输入端口、Outport → 输出端口，按块 ID 排序', () => {
     const def: SubsystemDef = {
       blocks: [
         { id: 'o2', type: 'Outport', params: { name: ' beta ' } },
-        { id: 'i2', type: 'Inport', params: { name: 'gamma', order: 2 } },
-        { id: 'i1', type: 'Inport', params: { name: 'alpha', order: 1 } },
+        { id: 'i2', type: 'Inport', params: { name: 'gamma' } },
+        { id: 'i1', type: 'Inport', params: { name: 'alpha' } },
         { id: 'i3', type: 'Inport', params: { name: 'delta' } },
-        { id: 'o1', type: 'Outport', params: { name: 'omega', order: 1 } },
+        { id: 'o1', type: 'Outport', params: { name: 'omega' } },
         { id: 'g', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
       ],
       lines: [],
@@ -85,7 +85,7 @@ describe('resolveBlockPorts', () => {
 
   it('标签名去首尾空白；空参数标签不产生非法端口名', () => {
     expect(portLabelName({ id: 'i', type: 'Inport', params: { name: '  p1  ' } })).toBe('p1');
-    expect(portLabelName({ id: 'i', type: 'Inport', params: {} })).toBe('');
+    expect(portLabelName({ id: 'i', type: 'Inport', params: {  } })).toBe('');
     const ports = subsystemPorts({
       blocks: [{ id: 'i', type: 'Inport', params: { name: '   ' } }],
       lines: [],

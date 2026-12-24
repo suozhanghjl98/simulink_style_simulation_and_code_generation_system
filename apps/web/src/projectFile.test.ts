@@ -96,6 +96,48 @@ describe('projectFile 工程序列化与解析', () => {
     }
   });
 
+  it('全局参数 semantic.parameters 随工程文件往返保留（含可调与缺省类型占位）', () => {
+    const base = sampleProject();
+    const project: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        parameters: {
+          kp: { value: 2.5, type: 'float64', tunable: true },
+          rate: { value: 0.02, type: 'defaultFloat' },
+          n: { value: 3, type: 'int32' },
+        },
+      },
+    };
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.document.semantic.parameters).toEqual(project.semantic.parameters);
+    expect(parsed.document).toEqual(project);
+  });
+
+  it('semantic.parameters 或条目不是对象时返回明确错误', () => {
+    for (const bad of [[], 'x', 42, null]) {
+      const parsed = parseProject(
+        JSON.stringify({ semantic: { blocks: [], lines: [], parameters: bad } }),
+      );
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.error).toContain('semantic.parameters');
+    }
+    for (const badEntry of [null, 1, '2', []]) {
+      const parsed = parseProject(
+        JSON.stringify({
+          semantic: { blocks: [], lines: [], parameters: { kp: badEntry } },
+        }),
+      );
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.error).toContain('semantic.parameters');
+        expect(parsed.error).toContain('kp');
+      }
+    }
+  });
+
   it('缺少 semantic 或 blocks/lines 不是数组时返回明确错误', () => {
     const missing = parseProject(JSON.stringify({ id: 'x', name: 'no semantic' }));
     expect(missing.ok).toBe(false);

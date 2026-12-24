@@ -20,7 +20,6 @@ import type {
   OpNode,
   Operand,
   OptimizeResult,
-  OptimizeStage,
 } from '@ode/contracts';
 // 运行期值导入走包内相对路径：根 vitest.config.ts 未配置 resolve.alias，Vite 不读 tsconfig.paths。
 // 类型与冻结签名仍统一走 `@ode/contracts` 别名（import type 被 esbuild 擦除）。
@@ -566,23 +565,42 @@ function dcePass(
   };
 }
 
+export interface OptimizeOptions {
+  /**
+   * 跳过常量折叠：类型化仿真模型（存在 dtype 锚点）下，折叠用 double 语义求值，
+   * 与目标类型的回绕/单精度舍入语义可能不同，故保留算子节点由类型化解释器求值。
+   */
+  skipConstantFold?: boolean;
+  /**
+   * 跳过 CSE：类型化仿真模型中 Convert / TypeSpec 以 identity 算子参与计划，
+   * 不同块（不同目标类型/断言）可能具有相同输入，合并会丢失类型约束节点。
+   */
+  skipCse?: boolean;
+}
+
 /**
  * 冻结签名 `OptimizeStage`。返回图只替换 `F` / `E`，其余字段逐字段透传，
  * 因此 `flow.warnings` 与所有诊断保持不变。
  */
-export const optimize: OptimizeStage = (graph: Elaborated): OptimizeResult => {
+export const optimize: (graph: Elaborated, options?: OptimizeOptions) => OptimizeResult = (
+  graph: Elaborated,
+  options: OptimizeOptions = {},
+): OptimizeResult => {
   const table = compilerConstants(graph);
   const removed = new Set<string>();
   let edges = canonicalEdges(graph.E);
   let nodes = canonicalOrder(graph.F, edges);
   const protectedIds = protectedNodeIds(graph.F, edges);
-  nodes = inlineConstants(nodes, table);
+  const skipFold = options.skipConstantFold === true;
+  const skipCse = options.skipCse === true;
+  // 类型化路径保留常量引用（const.<name>），供类型推定与代码生成按声明类型/参数结构体处理
+  if (!skipFold) nodes = inlineConstants(nodes, table);
 
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
     let changed = false;
     for (const run of [
-      () => foldPass(nodes, protectedIds, table),
-      () => csePass(nodes, protectedIds),
+      ...(skipFold ? [] : [() => foldPass(nodes, protectedIds, table)]),
+      ...(skipCse ? [] : [() => csePass(nodes, protectedIds)]),
       () => dcePass(nodes, edges, protectedIds, graph),
     ]) {
       const result = run();

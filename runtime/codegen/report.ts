@@ -80,8 +80,38 @@ export const CODEGEN_INVARIANTS: readonly string[] = Object.freeze([
   'I4: 按 plan.nodes 拓扑序打印直线代码/定界循环/通用循环，无组合环',
   'I5: 离散分区源仅为 1/z 状态、ZOH 锁存值、编译器常量与显式 ModelIn 输入',
   'I6: model_init/model_step/model_task_* 入口稳定，等价性 harness 可独立编译',
-  'I7: 生成代码无 malloc/递归/隐式全局状态/未定界循环，静态数组 real_t v[slots]',
+  'I7: 生成代码无 malloc/递归/隐式全局状态/未定界循环，静态数组 real_t v[slots]；仅允许显式只读参数结构体 model_params 与信号存储结构体 g_signal_store',
 ]);
+
+/**
+ * 唯一允许的文件作用域 static 对象（显式白名单，其余 static 可变对象仍判 E_GLOBAL_STATE）：
+ *  - `static const ModelParams model_params = { ... };`：编译期只读全局参数结构体；
+ *  - `static SignalStore g_signal_store;`：信号变量存储（先读后写，运行期显式状态）。
+ */
+const STATIC_OBJECT_ALLOWLIST: readonly RegExp[] = [
+  /^static\s+const\s+ModelParams\s+model_params\s*=/,
+  /^static\s+SignalStore\s+g_signal_store\s*;/,
+];
+
+/** 查找第一个不在白名单内的文件作用域 static 对象声明（函数定义/原型不算对象） */
+function findDisallowedStaticObject(clean: string): string | undefined {
+  const pattern = /\bstatic\b/g;
+  for (let match = pattern.exec(clean); match; match = pattern.exec(clean)) {
+    const start = match.index;
+    const semi = clean.indexOf(';', start);
+    const paren = clean.indexOf('(', start);
+    const beforeParen = paren >= 0 ? clean.slice(start, paren) : '';
+    // 函数定义/原型（如 static void model_compute(...)）不是对象声明
+    const looksLikeFunction =
+      paren >= 0 && (semi < 0 || paren < semi) && !/[={]/.test(beforeParen);
+    if (looksLikeFunction) continue;
+    if (semi < 0) continue; // 残缺声明交给语法检查
+    const decl = clean.slice(start, semi + 1).replace(/\s+/g, ' ').trim();
+    if (STATIC_OBJECT_ALLOWLIST.some((allowed) => allowed.test(decl))) continue;
+    return decl;
+  }
+  return undefined;
+}
 
 /** 构造冻结契约要求的 CodegenReport */
 export function buildCodegenReport(
@@ -190,8 +220,12 @@ export function checkC99Invariants(code: string): InvariantIssue[] {
   // 这里检查的是去掉注释/字面量后的代码，避免把追溯注释误判为泄漏。
   const continuousLeak = /\bx_c\b|integrator-state|read_probe|PROBE|Scope/.exec(clean);
   if (continuousLeak) push('E_CONTINUOUS_LEAK', `生成代码泄漏连续侧信息: ${continuousLeak[0]}`);
-  if (/\bstatic\s+(?!.*\()[^;]*;/.test(clean)) {
-    push('E_GLOBAL_STATE', '存在文件作用域的 static 可变对象（隐式全局状态）');
+  const disallowedStatic = findDisallowedStaticObject(clean);
+  if (disallowedStatic !== undefined) {
+    push(
+      'E_GLOBAL_STATE',
+      `存在文件作用域的 static 可变对象（隐式全局状态）: ${disallowedStatic.slice(0, 80)}`,
+    );
   }
   if (/\b(?:extern|global)\s+(?:real_t|double|int)\b/.test(clean)) {
     push('E_GLOBAL_STATE', '存在 extern/global 变量声明');
@@ -245,6 +279,8 @@ export function checkC99Invariants(code: string): InvariantIssue[] {
     if (!line || line.startsWith('#') || line === '{' || line === '}' ||
         line.endsWith('{') || line.endsWith('}') || line.endsWith(';') ||
         line.endsWith(':') || line.startsWith('typedef')) continue;
+    // 白名单 model_params 结构体的指定初始化器字段行（`.field = value,`）
+    if (/^\.[A-Za-z_]\w*\s*=/.test(line) && (line.endsWith(',') || line.endsWith(';'))) continue;
     push('E_SYNTAX', `第 ${index + 1} 行语句缺少分号或块括号: ${line.slice(0, 80)}`);
   }
   return issues;
@@ -268,7 +304,9 @@ export function classifyStatements(code: string): OrderedStatements {
       const at = index + 1;
       if (/\bs->zoh\[[^\]]*\]\s*=/.test(line)) result.latch.push(at);
       if (/\bv\[[^\]]*\]\s*=/.test(line)) result.slotAssign.push(at);
-      if (/\bs->x_d\[[^\]]*\]\s*=/.test(line)) result.writeback.push(at);
+      if (/\bs->x_d\[[^\]]*\]\s*=/.test(line) || /\bg_signal_store\.\w+\s*=/.test(line)) {
+        result.writeback.push(at);
+      }
       if (/\bout->\w+\s*=/.test(line)) result.output.push(at);
     });
   return result;

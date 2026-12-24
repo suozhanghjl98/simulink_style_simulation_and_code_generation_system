@@ -84,7 +84,8 @@ export function assertKindTarget(cmd: Command): void {
     cmd.kind === 'move-node' || cmd.kind === 'set-label' || cmd.kind === 'set-port-labels';
   const semanticOnly =
     cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe' ||
-    cmd.kind === 'set-solver-config' || cmd.kind === 'set-port-label';
+    cmd.kind === 'set-solver-config' || cmd.kind === 'set-port-label' ||
+    cmd.kind === 'set-parameters';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
@@ -985,6 +986,21 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         break;
       }
+      case 'set-parameters': {
+        // 全局参数表整表替换（新增/编辑/删除行统一为一条可撤销命令）：
+        // 深拷贝 payload 防止与外部对象共享引用；空表删除字段保持模型干净，undo 由 patches 恢复。
+        if (!sem) break;
+        const next = cloneValue(recordField(payload, 'parameters') ?? {});
+        const semantic = writableRecord(draft.semantic);
+        if (Object.keys(next).length === 0) {
+          if (Object.prototype.hasOwnProperty.call(semantic, 'parameters')) {
+            delete semantic.parameters;
+          }
+        } else {
+          semantic.parameters = next;
+        }
+        break;
+      }
       case 'set-solver-config': {
         if (!sem) break;
         const cfg = recordField(payload, 'config') ?? payload;
@@ -1187,7 +1203,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           defBlocks.push({
             id: labelId,
             type: 'Inport',
-            params: { name, order: index + 1 },
+            params: { name, dtype: 'defaultFloat' },
           });
           // 薄型接口标签：高 30，纵向中心与旧布局一致（60 + index*120 格线）→ y = 45 + index*120
           inLabelNodes.push({ id: labelId, x: 0, y: 45 + index * 120, w: 120, h: 30 });
@@ -1212,7 +1228,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           defBlocks.push({
             id: labelId,
             type: 'Outport',
-            params: { name, order: index + 1 },
+            params: { name },
           });
           outLabelNodes.push({
             id: labelId,

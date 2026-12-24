@@ -45,13 +45,13 @@ function wrappedSemantic(): Semantic {
       fb: {
         name: '反馈增益',
         blocks: [
-          { id: 'in1', type: 'Inport', params: { name: 'in1', order: 1 } },
+          { id: 'in1', type: 'Inport', params: { name: 'in1' } },
           {
             id: 'c1',
             type: 'Compute',
             params: { body: 'def f(u):\n    t = add(u, 2)\n    return mul(t, 2)' },
           },
-          { id: 'out1', type: 'Outport', params: { name: 'out1', order: 1 } },
+          { id: 'out1', type: 'Outport', params: { name: 'out1' } },
         ],
         lines: [
           { id: 'in-l', from: { block: 'in1', port: 'y' }, to: { block: 'c1', port: 'u' } },

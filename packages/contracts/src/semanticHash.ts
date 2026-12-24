@@ -169,6 +169,23 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     .sort((a, b) => String(a?.name ?? '').localeCompare(String(b?.name ?? '')));
 
   const subsystems = normalizeSubsystems(raw.subsystems);
+  let parameters: Record<string, import('./model').ParameterDecl> | undefined;
+  if (isRecord(raw.parameters)) {
+    const keys = Object.keys(raw.parameters).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (keys.length > 0) {
+      parameters = {};
+      for (const key of keys) {
+        const entry = raw.parameters[key];
+        if (isRecord(entry)) {
+          parameters[key] = {
+            value: Number(entry.value),
+            type: String(entry.type) as import('./model').ParameterDecl['type'],
+            ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
+          };
+        }
+      }
+    }
+  }
 
   return {
     blocks,
@@ -179,6 +196,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
     outputs,
     blockOrder: blocks.map((block) => String(block?.id ?? '')),
     lineOrder: lines.map((line) => String(line?.id ?? '')),
+    ...(parameters ? { parameters } : {}),
     ...(subsystems ? { subsystems } : {}),
   };
 }

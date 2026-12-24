@@ -69,6 +69,16 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_TYPE_RANGE: 'E_TYPE_RANGE',
   /** 类型推定：算子不支持该类型组合 */
   E_TYPE_UNSUPPORTED: 'E_TYPE_UNSUPPORTED',
+  /** 信号变量：变量名非法/缺少定义、Signal Write/Read 参数错误 */
+  E_SIGNAL_NAME: 'E_SIGNAL_NAME',
+  /** 信号变量：同一变量存在多个 Signal Write 写者 */
+  E_SIGNAL_WRITERS: 'E_SIGNAL_WRITERS',
+  /** 信号变量：连续动态量接入 Signal Write 或变量读取进入连续侧 */
+  E_SIGNAL_DOMAIN: 'E_SIGNAL_DOMAIN',
+  /** 信号变量：Signal Write 输入未连接 */
+  E_SIGNAL_UNCONNECTED: 'E_SIGNAL_UNCONNECTED',
+  /** 信号变量：Signal Read 缺少对应 Signal Write（warning，输出 0） */
+  W_SIGNAL_READ_NO_WRITE: 'W_SIGNAL_READ_NO_WRITE',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -104,6 +114,11 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_TYPE_UNRESOLVED: 'error',
   E_TYPE_RANGE: 'error',
   E_TYPE_UNSUPPORTED: 'error',
+  E_SIGNAL_NAME: 'error',
+  E_SIGNAL_WRITERS: 'error',
+  E_SIGNAL_DOMAIN: 'error',
+  E_SIGNAL_UNCONNECTED: 'error',
+  W_SIGNAL_READ_NO_WRITE: 'warning',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(
@@ -135,6 +150,8 @@ export const BLOCK_TYPES = [
   'Goto',
   'From',
   'Observer',
+  'SignalWrite',
+  'SignalRead',
   'Subsystem',
   'Inport',
   'Outport',
@@ -231,6 +248,30 @@ export type IntDataType = (typeof INT_DATA_TYPES)[number];
 
 export const FLOAT_DATA_TYPES = ['float32', 'float64'] as const;
 export type FloatDataType = (typeof FLOAT_DATA_TYPES)[number];
+
+/** dtype 下拉的默认类型占位项：编译期解析为 config.codegen.defaultFloat / defaultInt */
+export const DEFAULT_DTYPE_CHOICES = ['defaultFloat', 'defaultInt'] as const;
+export type DefaultDtypeChoice = (typeof DEFAULT_DTYPE_CHOICES)[number];
+
+/** dtype 下拉可选项：9 种具体类型 + 浮点/整型 default 占位 */
+export const DTYPE_CHOICES = [...DATA_TYPES, ...DEFAULT_DTYPE_CHOICES] as const;
+export type DtypeChoice = DataType | DefaultDtypeChoice;
+
+
+/** dtype 下拉选项显示名（仅界面标签，不进入语义） */
+export const DTYPE_CHOICE_LABELS: Readonly<Record<DtypeChoice, string>> = Object.freeze({
+  bool: 'bool',
+  int8: 'int8',
+  int16: 'int16',
+  int32: 'int32',
+  uint8: 'uint8',
+  uint16: 'uint16',
+  uint32: 'uint32',
+  float32: 'float32',
+  float64: 'float64',
+  defaultFloat: '浮点 default',
+  defaultInt: '整型 default',
+});
 
 /** 规范化节点生成顺序（CSE 依赖，保证 Goto/From 与直接连线产物逐字段相同） */
 export const NODE_ID_ORDER_RULE =
