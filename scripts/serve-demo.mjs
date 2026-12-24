@@ -69,6 +69,7 @@ registerHooks({
 /* ------------------------------ 动态装配 ------------------------------ */
 
 const { compile, compilerPipeline } = await import('../packages/compiler/src/index.ts');
+const { generateSubsystemC99 } = await import('../runtime/codegen/component/index.ts');
 const { createApiServer } = await import('../services/api/src/server.ts');
 const { stdioProcessSpec } = await import('../runtime/solver/stdio.ts');
 const { semanticHash } = await import('../packages/contracts/src/index.ts');
@@ -103,6 +104,17 @@ const MIME = {
 
 const server = await createApiServer({
   compileStage: compilerPipeline.compile,
+  codegenStage: (semantic) => {
+    const result = generateSubsystemC99(semantic);
+    return {
+      ok: result.ok,
+      skipped: result.skipped,
+      files: result.files,
+      diagnostics: result.diagnostics,
+      report: result.report,
+      invariantIssues: result.invariantIssues,
+    };
+  },
   processSpec: stdioProcessSpec(ROOT),
   host: HOST,
   port: PORT,

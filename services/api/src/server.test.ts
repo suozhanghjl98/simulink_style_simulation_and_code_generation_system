@@ -357,6 +357,72 @@ describe('T16 WebSocket：编译/运行/暂停/继续/停止全链路与 ack 因
   });
 });
 
+describe('HTTP 代码生成作业', () => {
+  it('仅提交 semanticHash、按哈希缓存作业并回读生成文件与报告', async () => {
+    let stageCalls = 0;
+    server = await createApiServer({
+      compileExecutor: new MockCompileExecutor(),
+      codegenStage: () => {
+        stageCalls += 1;
+        return {
+          ok: true,
+          files: [{ name: 'model.h', content: 'void step(void);\n' }],
+          diagnostics: [],
+          report: { targetId: 'Subsystem-1' },
+        };
+      },
+    });
+    const api = server;
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    const hash = api.modelStore.currentSemanticHash('m1');
+
+    const bad = await http(api, '/models/m1/codegen', {
+      method: 'POST',
+      body: JSON.stringify({ semanticHash: hash, semantic: { blocks: [] } }),
+    });
+    expect(bad.status).toBe(400);
+    expect(api.codegenJobs.count).toBe(0);
+
+    const submitted = await http<{ jobId: string; request: { semanticHash: string } }>(
+      api,
+      '/models/m1/codegen',
+      { method: 'POST', body: JSON.stringify({ semanticHash: hash }) },
+    );
+    expect(submitted.status).toBe(200);
+    expect(submitted.body.request.semanticHash).toBe(hash);
+    const job = await api.codegenJobs.wait(submitted.body.jobId);
+    expect(job.status).toBe('succeeded');
+    expect(job.files).toEqual([{ name: 'model.h', content: 'void step(void);\n' }]);
+    expect(job.report).toEqual({ targetId: 'Subsystem-1' });
+    expect(stageCalls).toBe(1);
+
+    const detail = await http<{ id: string; files: unknown[] }>(
+      api,
+      `/jobs/codegen/${submitted.body.jobId}`,
+    );
+    expect(detail.status).toBe(200);
+    expect(detail.body.files).toHaveLength(1);
+
+    const cached = await http<{ jobId: string }>(api, '/models/m1/codegen', {
+      method: 'POST',
+      body: JSON.stringify({ semanticHash: hash }),
+    });
+    expect(cached.body.jobId).toBe(submitted.body.jobId);
+    expect(api.codegenJobs.count).toBe(1);
+    expect(stageCalls).toBe(1);
+  });
+
+  it('未注入 codegenStage 时返回确定性 E_CODEGEN_UNSUPPORTED 诊断', async () => {
+    server = await createApiServer({ compileExecutor: new MockCompileExecutor() });
+    const api = server;
+    await http(api, '/models/m1', { method: 'PUT', body: JSON.stringify(makeDocument()) });
+    const submitted = await http<{ jobId: string }>(api, '/models/m1/codegen', { method: 'POST', body: '{}' });
+    const job = await api.codegenJobs.wait(submitted.body.jobId);
+    expect(job.status).toBe('failed');
+    expect(job.diagnostics[0]?.code).toBe('E_CODEGEN_UNSUPPORTED');
+  });
+});
+
 describe('T16 生命周期', () => {
   it('close 关闭服务与全部运行作业，不留端口占用', async () => {
     const { server: api, runtime } = await start();

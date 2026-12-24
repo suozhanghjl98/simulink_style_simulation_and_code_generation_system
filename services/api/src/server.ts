@@ -1,5 +1,5 @@
 /**
- * T16 Fastify API/作业层入口：模型版本存取、编译/运行作业、SolverRuntime
+ * T16 Fastify API/作业层入口：模型版本存取、编译/代码生成/运行作业、SolverRuntime
  * 子进程管理、帧转发、SolverConfig 下发。
  *
  * 分层约束：不做数值积分、不做语义计算；编译器与求解器经注入口驱动，
@@ -19,11 +19,20 @@ import {
   type SolverProcessSpec,
   type View,
 } from '@ode/contracts';
-import { CompileJobManager, RunJobManager } from './jobs';
+import { CodegenJobManager, CompileJobManager, RunJobManager } from './jobs';
 import { ModelStore } from './modelStore';
 import { WsSession } from './session';
 import { createSolverProcess, defaultSolverProcessSpec } from './solverProcess';
-import type { CompileExecutor, CompileSubmitBody, SaveResult, SolverRuntimeFactory } from './types';
+import type {
+  CodegenExecutor,
+  CodegenJobOutput,
+  CodegenStage,
+  CodegenSubmitBody,
+  CompileExecutor,
+  CompileSubmitBody,
+  SaveResult,
+  SolverRuntimeFactory,
+} from './types';
 
 /** 默认编译执行器：按哈希取语义段，委托注入的 compile 阶段（API 不推导语义） */
 export function createCompileExecutor(stage: CompileStage | undefined, store: ModelStore): CompileExecutor {
@@ -49,10 +58,38 @@ export function createCompileExecutor(stage: CompileStage | undefined, store: Mo
   };
 }
 
+/** 默认代码生成执行器：按哈希取语义段，委托注入的 codegenStage（API 不生成代码） */
+export function createCodegenExecutor(stage: CodegenStage | undefined, store: ModelStore): CodegenExecutor {
+  return {
+    async submit(request): Promise<CodegenJobOutput> {
+      const base: CodegenJobOutput = { ok: true, files: [], diagnostics: [], invariantIssues: [] };
+      if (!stage) {
+        return {
+          ...base,
+          ok: false,
+          diagnostics: [makeDiagnostic('E_CODEGEN_UNSUPPORTED', 'codegen stage is not configured', '/semantic/config/codegen')],
+        };
+      }
+      const semantic = store.semanticByHash(request.modelId, request.semanticHash);
+      if (!semantic) {
+        return {
+          ...base,
+          ok: false,
+          diagnostics: [makeDiagnostic('E_SCHEMA', 'semantic not found for hash', '/semantic')],
+        };
+      }
+      return await stage(semantic);
+    },
+  };
+}
+
 export interface ApiServerOptions {
   /** 注入编译器总装（T09）；不注入时作业层只做哈希级调度 */
   compileStage?: CompileStage;
   compileExecutor?: CompileExecutor;
+  /** 注入代码生成阶段（子模块 C99）；不注入时作业返回 E_CODEGEN_UNSUPPORTED */
+  codegenStage?: CodegenStage;
+  codegenExecutor?: CodegenExecutor;
   /** 注入 mock 运行时/子进程；默认按 SolverProcessSpec spawn */
   solverFactory?: SolverRuntimeFactory;
   processSpec?: SolverProcessSpec;
@@ -70,7 +107,12 @@ export interface ApiServerOptions {
    */
   beforeListen?: (
     app: FastifyInstance,
-    context: { modelStore: ModelStore; compileJobs: CompileJobManager; runJobs: RunJobManager },
+    context: {
+      modelStore: ModelStore;
+      compileJobs: CompileJobManager;
+      codegenJobs: CodegenJobManager;
+      runJobs: RunJobManager;
+    },
   ) => void | Promise<void>;
 }
 
@@ -80,6 +122,7 @@ export interface ApiServerHandle {
   wsUrl: string;
   modelStore: ModelStore;
   compileJobs: CompileJobManager;
+  codegenJobs: CodegenJobManager;
   runJobs: RunJobManager;
   sessions: Set<WsSession>;
   getConfig(modelId: string): SolverConfig;
@@ -94,6 +137,9 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
   const compileJobs = new CompileJobManager({
     executor: options.compileExecutor ?? createCompileExecutor(options.compileStage, store),
     store,
+  });
+  const codegenJobs = new CodegenJobManager({
+    executor: options.codegenExecutor ?? createCodegenExecutor(options.codegenStage, store),
   });
   const processSpec = options.processSpec ?? defaultSolverProcessSpec();
   const solverFactory: SolverRuntimeFactory =
@@ -211,10 +257,30 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     return { jobId: job.id, request: job.request };
   });
 
+  /** 代码生成请求只提交 semanticHash；任何语义/视图内容一律拒绝 */
+  app.post<{ Params: { id: string }; Body: CodegenSubmitBody }>('/models/:id/codegen', async (request, reply) => {
+    const body = (request.body ?? {}) as CodegenSubmitBody & Record<string, unknown>;
+    const forbidden = ['semantic', 'view', 'document', 'blocks', 'lines', 'boundaries'];
+    if (forbidden.some((key) => key in body)) {
+      return reply.code(400).send({ error: 'codegen request must only submit semanticHash' });
+    }
+    const hash = body.semanticHash ?? store.currentSemanticHash(request.params.id);
+    if (!hash) return reply.code(400).send({ error: 'semanticHash is required' });
+    const version = body.version ?? store.latest(request.params.id)?.version ?? 0;
+    const job = codegenJobs.submit(request.params.id, version, hash);
+    return { jobId: job.id, request: job.request };
+  });
+
   app.get('/jobs/compile', async () => ({ jobs: compileJobs.list() }));
   app.get<{ Params: { id: string } }>('/jobs/compile/:id', async (request, reply) => {
     const job = compileJobs.get(request.params.id);
     if (!job) return reply.code(404).send({ error: 'compile job not found' });
+    return job;
+  });
+  app.get('/jobs/codegen', async () => ({ jobs: codegenJobs.list() }));
+  app.get<{ Params: { id: string } }>('/jobs/codegen/:id', async (request, reply) => {
+    const job = codegenJobs.get(request.params.id);
+    if (!job) return reply.code(404).send({ error: 'codegen job not found' });
     return job;
   });
   app.get('/jobs/run', async () => ({ jobs: runJobs.list() }));
@@ -305,7 +371,7 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     socket.on('close', () => sessions.delete(session));
   });
 
-  if (options.beforeListen) await options.beforeListen(app, { modelStore: store, compileJobs, runJobs });
+  if (options.beforeListen) await options.beforeListen(app, { modelStore: store, compileJobs, codegenJobs, runJobs });
 
   await app.listen({ host: options.host ?? '127.0.0.1', port: options.port ?? 0 });
   const address = app.server.address();
@@ -325,5 +391,5 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     await app.close();
   };
 
-  return { app, url, wsUrl: `ws://${host}:${port}/ws`, modelStore: store, compileJobs, runJobs, sessions, getConfig, close };
+  return { app, url, wsUrl: `ws://${host}:${port}/ws`, modelStore: store, compileJobs, codegenJobs, runJobs, sessions, getConfig, close };
 }

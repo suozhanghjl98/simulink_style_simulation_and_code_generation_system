@@ -10,6 +10,7 @@
  * `set-port-label`。本文件只依赖冻结契约与纯工具函数，不引入全局可变状态。
  */
 import type {
+  CodegenConfig,
   Command,
   CommandTarget,
   Line,
@@ -89,7 +90,8 @@ export function assertKindTarget(cmd: Command): void {
   const semanticOnly =
     cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-signal' ||
     cmd.kind === 'set-probe' ||
-    cmd.kind === 'set-solver-config' || cmd.kind === 'set-port-label' ||
+    cmd.kind === 'set-solver-config' || cmd.kind === 'set-codegen-config' ||
+    cmd.kind === 'set-port-label' ||
     cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
@@ -1110,6 +1112,36 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         if (!Object.prototype.hasOwnProperty.call(patch, 'h')) delete next.h;
         if (!Object.prototype.hasOwnProperty.call(patch, 'step')) delete next.step;
         draft.semantic.config.solver = next;
+        break;
+      }
+      case 'set-codegen-config': {
+        if (!sem) break;
+        const patch = recordField(payload, 'config') ?? payload;
+        const current: CodegenConfig = draft.semantic.config.codegen ?? { targets: [] };
+        const next: CodegenConfig = { ...current };
+        if (Array.isArray(patch.targets)) {
+          next.targets = patch.targets.filter(
+            (item): item is string => typeof item === 'string' && item.length > 0,
+          );
+        }
+        // 枚举合法性由生成器按权威诊断裁决；命令层只做类型保护
+        if (typeof patch.defaultInt === 'string') {
+          next.defaultInt = patch.defaultInt as CodegenConfig['defaultInt'];
+        } else if (
+          patch.defaultInt === undefined &&
+          Object.prototype.hasOwnProperty.call(patch, 'defaultInt')
+        ) {
+          delete next.defaultInt;
+        }
+        if (typeof patch.defaultFloat === 'string') {
+          next.defaultFloat = patch.defaultFloat as CodegenConfig['defaultFloat'];
+        } else if (
+          patch.defaultFloat === undefined &&
+          Object.prototype.hasOwnProperty.call(patch, 'defaultFloat')
+        ) {
+          delete next.defaultFloat;
+        }
+        draft.semantic.config.codegen = next;
         break;
       }
       case 'set-probe': {

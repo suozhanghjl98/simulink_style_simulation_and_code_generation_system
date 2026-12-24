@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "0.2",
+  "id": "demo-codegen",
+  "name": "离散 PI 控制器（C99 代码生成示例）",
+  "semantic": {
+    "blocks": [
+      { "id": "ctrl", "type": "Subsystem", "params": { "definition": "def_ctrl" } }
+    ],
+    "lines": [],
+    "boundaries": { "inputs": [], "constants": {}, "outputs": [] },
+    "config": {
+      "solver": { "type": "fixed-step-euler", "h": 0.01 },
+      "codegen": {
+        "targets": ["ctrl"],
+        "defaultInt": "int32",
+        "defaultFloat": "float64"
+      }
+    },
+    "subsystems": {
+      "def_ctrl": {
+        "name": "离散 PI 控制器",
+        "blocks": [
+          { "id": "in_r", "type": "Inport", "params": { "name": "r", "dtype": "float64" } },
+          { "id": "in_y", "type": "Inport", "params": { "name": "y", "dtype": "float64" } },
+          {
+            "id": "err",
+            "type": "Compute",
+            "params": { "body": "def f(r_k, y_k):\n    return r_k - y_k" }
+          },
+          { "id": "hold_i", "type": "UnitDelay", "params": { "ts": "default", "x0": 0.25, "dtype": "float64" } },
+          {
+            "id": "integ",
+            "type": "Compute",
+            "params": { "body": "def f(i_prev, e):\n    return add(i_prev, mul(0.5, e))" }
+          },
+          { "id": "out_u", "type": "Outport", "params": { "name": "u" } }
+        ],
+        "lines": [
+          { "id": "l1", "from": { "block": "in_r", "port": "y" }, "to": { "block": "err", "port": "r_k" } },
+          { "id": "l2", "from": { "block": "in_y", "port": "y" }, "to": { "block": "err", "port": "y_k" } },
+          { "id": "l3", "from": { "block": "err", "port": "y" }, "to": { "block": "integ", "port": "e" } },
+          { "id": "l4", "from": { "block": "hold_i", "port": "y" }, "to": { "block": "integ", "port": "i_prev" } },
+          { "id": "l5", "from": { "block": "integ", "port": "y" }, "to": { "block": "hold_i", "port": "u" } },
+          { "id": "l6", "from": { "block": "integ", "port": "y" }, "to": { "block": "out_u", "port": "u" } }
+        ]
+      }
+    }
+  },
+  "view": {
+    "nodes": [
+      { "id": "ctrl", "x": 160, "y": 120, "w": 160, "h": 80, "style": "ode-subsystem", "label": "PI 控制器" }
+    ],
+    "edges": [],
+    "annotations": [
+      { "id": "a1", "text": "纯离散 PI 控制子模块：e = r - y，i[k+1] = i[k] + 0.5·e[k]，u = i[k+1]", "x": 40, "y": 40 },
+      { "id": "a2", "text": "代码生成目标：ctrl（def_ctrl）；默认类型 int32 / float64", "x": 40, "y": 70 }
+    ]
+  }
+}

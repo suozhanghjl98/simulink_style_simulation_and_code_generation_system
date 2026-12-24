@@ -1,5 +1,5 @@
 /**
- * 页面路由：结果展示 / 仿真操作 / 建模（含全局参数、局部参数、信号表子页）。
+ * 页面路由：结果展示 / 仿真操作 / 建模（含全局参数、局部参数、信号表子页）/ 代码生成。
  *
  * 纯逻辑 + 可订阅 store；不依赖画布库、不接触 ModelDocument。
  * 用 hash 而非 Path，静态托管与单端口 demo 服务无需额外 rewrite 规则。
@@ -7,7 +7,7 @@
  * 页头主导航只列 ROUTE_LINKS；建模分组的子页列在 MODEL_GROUP_TABS，
  * 两者都是独立可直达的页面路由，互不混用。
  */
-export type PageRoute = 'model' | 'params' | 'local-params' | 'signals' | 'run' | 'results';
+export type PageRoute = 'model' | 'params' | 'local-params' | 'signals' | 'run' | 'results' | 'codegen';
 
 export interface RouteLink {
   id: PageRoute;
@@ -21,6 +21,7 @@ export const ROUTE_LINKS: readonly RouteLink[] = Object.freeze([
   { id: 'model', hash: '#/model', label: '建模', hint: '块库 / 画布 / 检查器' },
   { id: 'run', hash: '#/run', label: '仿真操作', hint: '编译 / 运行 / 参数' },
   { id: 'results', hash: '#/results', label: '结果展示', hint: '示波器 / 波形' },
+  { id: 'codegen', hash: '#/codegen', label: '代码生成', hint: '目标 / 类型 / C99 生成' },
 ]);
 
 /** 建模分组内的子页标签：页头不新增一级入口，但各有独立路由 */
@@ -39,6 +40,7 @@ export function resolveRoute(hash: string): PageRoute {
   if (path.startsWith('signals')) return 'signals';
   if (path.startsWith('run')) return 'run';
   if (path.startsWith('results')) return 'results';
+  if (path.startsWith('codegen')) return 'codegen';
   return 'model';
 }
 

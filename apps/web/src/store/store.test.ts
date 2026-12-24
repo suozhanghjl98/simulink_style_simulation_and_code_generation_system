@@ -359,6 +359,75 @@ describe('全局参数命令 set-parameters', () => {
   });
 });
 
+describe('代码生成配置命令 set-codegen-config', () => {
+  it('写入 targets / 默认类型：仅写语义、重算哈希、可逐条撤销重做', () => {
+    const store = createAppStore(mockDocument());
+    const view0 = store.getView();
+    const hash0 = store.getSemanticHash();
+    store.dispatch({
+      kind: 'set-codegen-config',
+      target: 'semantic',
+      payload: {
+        config: { targets: ['Subsystem-1'], defaultInt: 'int16', defaultFloat: 'float32' },
+      },
+    });
+    expect(store.getSemantic().config.codegen).toEqual({
+      targets: ['Subsystem-1'],
+      defaultInt: 'int16',
+      defaultFloat: 'float32',
+    });
+    expect(store.getView()).toBe(view0);
+    expect(store.getSemanticHash()).not.toBe(hash0);
+    expect(store.needsCompile()).toBe(true);
+    expect(store.getHistory().undo[0]?.patches.every((patch) => patch.path[0] === 'semantic')).toBe(true);
+
+    // 局部 patch 合并：仅改默认浮点类型，保留目标与默认整数类型
+    store.dispatch({
+      kind: 'set-codegen-config',
+      target: 'semantic',
+      payload: { config: { defaultFloat: 'float64' } },
+    });
+    expect(store.getSemantic().config.codegen).toEqual({
+      targets: ['Subsystem-1'],
+      defaultInt: 'int16',
+      defaultFloat: 'float64',
+    });
+
+    store.undo();
+    expect(store.getSemantic().config.codegen?.defaultFloat).toBe('float32');
+    store.redo();
+    expect(store.getSemantic().config.codegen?.defaultFloat).toBe('float64');
+  });
+
+  it('清空目标写入空数组，target=view 被拒绝且不产生历史', () => {
+    const store = createAppStore(mockDocument());
+    store.dispatch({
+      kind: 'set-codegen-config',
+      target: 'semantic',
+      payload: { config: { targets: ['Subsystem-1', ''] } },
+    });
+    expect(store.getSemantic().config.codegen?.targets).toEqual(['Subsystem-1']);
+    store.dispatch({
+      kind: 'set-codegen-config',
+      target: 'semantic',
+      payload: { config: { targets: [] } },
+    });
+    expect(store.getSemantic().config.codegen?.targets).toEqual([]);
+
+    const before = structuredClone(store.getDocument());
+    const undoCount = store.getHistory().undo.length;
+    expect(() =>
+      store.dispatch({
+        kind: 'set-codegen-config',
+        target: 'view',
+        payload: { config: { targets: ['Subsystem-1'] } },
+      }),
+    ).toThrow(/illegally writes "semantic"/);
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getHistory().undo).toHaveLength(undoCount);
+  });
+});
+
 describe('选中态 / 运行态 / 波形独立 store', () => {
   it('select 命令不写 ModelDocument.view、不进 Command 栈', () => {
     const selection = createSelectionStore();

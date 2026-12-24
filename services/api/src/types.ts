@@ -79,6 +79,40 @@ export interface SaveResult extends VersionMeta {
   compileJobId?: string;
 }
 
+/** 代码生成作业请求与编译作业同构：只提交语义哈希，绝不携带语义内容 */
+export type CodegenJobRequest = CompileJobRequest;
+
+/** 注入执行器的返回契约：API 层只透传，不推导语义、不生成代码 */
+export interface CodegenJobOutput {
+  ok: boolean;
+  skipped?: boolean;
+  files?: { name: string; content: string }[];
+  diagnostics?: Diagnostic[];
+  report?: unknown;
+  invariantIssues?: string[];
+}
+
+export type CodegenStage = (semantic: Semantic) => CodegenJobOutput | Promise<CodegenJobOutput>;
+
+export interface CodegenExecutor {
+  submit(request: CodegenJobRequest): CodegenJobOutput | Promise<CodegenJobOutput>;
+}
+
+export type CodegenJobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+export interface CodegenJobRecord {
+  id: string;
+  request: CodegenJobRequest;
+  status: CodegenJobStatus;
+  ok?: boolean;
+  skipped?: boolean;
+  files?: { name: string; content: string }[];
+  diagnostics: Diagnostic[];
+  report?: unknown;
+  invariantIssues?: string[];
+  fromCache?: boolean;
+  error?: string;
+}
+
 export type CompileJobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
 export interface CompileJobRecord {
   id: string;
@@ -123,3 +157,6 @@ export interface CompileSubmitBody {
   cacheKey?: string;
   version?: number;
 }
+
+/** 代码生成提交体与编译提交体同构：仅语义哈希 */
+export type CodegenSubmitBody = CompileSubmitBody;

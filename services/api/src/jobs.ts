@@ -20,6 +20,9 @@ import {
 } from '@ode/contracts';
 import type { ModelStore } from './modelStore';
 import type {
+  CodegenExecutor,
+  CodegenJobRecord,
+  CodegenJobRequest,
   CompileExecutor,
   CompileJobRecord,
   CompileJobRequest,
@@ -107,6 +110,81 @@ export class CompileJobManager {
     const record = this.records.get(id);
     if (record) return record;
     throw new Error(`unknown compile job: ${id}`);
+  }
+}
+
+export interface CodegenJobManagerOptions {
+  executor: CodegenExecutor;
+}
+
+/** 代码生成作业：与编译作业同构（仅提交语义哈希、按 cacheKey 复用），结果由注入执行器提供 */
+export class CodegenJobManager {
+  private readonly executor: CodegenExecutor;
+  private readonly records = new Map<string, CodegenJobRecord>();
+  private readonly completions = new Map<string, Promise<CodegenJobRecord>>();
+  readonly submissions: CodegenJobRequest[] = [];
+  private counter = 0;
+
+  constructor(options: CodegenJobManagerOptions) {
+    this.executor = options.executor;
+  }
+
+  list(): CodegenJobRecord[] {
+    return [...this.records.values()];
+  }
+
+  get(id: string): CodegenJobRecord | undefined {
+    return this.records.get(id);
+  }
+
+  get count(): number {
+    return this.submissions.length;
+  }
+
+  submit(modelId: string, version: number, hash: string): CodegenJobRecord {
+    const cacheKey = compilerCacheKey(hash);
+    const cached = this.list().find((job) => job.request.cacheKey === cacheKey);
+    if (cached) return { ...cached, fromCache: true };
+
+    const request: CodegenJobRequest = { modelId, version, semanticHash: hash, cacheKey };
+    const record: CodegenJobRecord = {
+      id: `codegen-${++this.counter}`,
+      request,
+      status: 'queued',
+      diagnostics: [],
+    };
+    this.records.set(record.id, record);
+    this.submissions.push(request);
+
+    const completion = Promise.resolve()
+      .then(async () => {
+        record.status = 'running';
+        const output = await this.executor.submit(request);
+        record.status = output.ok ? 'succeeded' : 'failed';
+        record.ok = output.ok;
+        record.skipped = output.skipped;
+        record.files = output.files ? [...output.files] : [];
+        record.diagnostics = [...(output.diagnostics ?? [])];
+        record.report = output.report;
+        record.invariantIssues = output.invariantIssues ? [...output.invariantIssues] : [];
+        return record;
+      })
+      .catch((error: unknown) => {
+        record.status = 'failed';
+        record.ok = false;
+        record.error = error instanceof Error ? error.message : String(error);
+        return record;
+      });
+    this.completions.set(record.id, completion);
+    return record;
+  }
+
+  async wait(id: string): Promise<CodegenJobRecord> {
+    const completion = this.completions.get(id);
+    if (completion) return completion;
+    const record = this.records.get(id);
+    if (record) return record;
+    throw new Error(`unknown codegen job: ${id}`);
   }
 }
 

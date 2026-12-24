@@ -145,7 +145,7 @@ describe('T27 装配层接线', () => {
     }
   });
 
-  it('createApp 装配出三个独立页面：建模 / 仿真操作 / 结果展示', async () => {
+  it('createApp 装配出四个独立页面：建模 / 仿真操作 / 结果展示 / 代码生成', async () => {
     document.body.replaceChildren();
     const root = document.createElement('div');
     root.id = 'root';
@@ -163,7 +163,7 @@ describe('T27 装配层接线', () => {
     try {
       expect(q('[data-testid="app-root"]')).not.toBeNull();
       expect(q('[data-testid="app-nav"] a')).not.toBeNull();
-      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(3);
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(4);
 
       // 建模页：块库 / 画布 / 检查器，且不混入另外两页的面板
       expect(q('[data-testid="page-model"]')).not.toBeNull();
@@ -198,6 +198,15 @@ describe('T27 装配层接线', () => {
       expect(q('[data-testid="node-preview"]')).toBeNull();
       expect(q('[data-testid="page-results"]')?.textContent ?? '').not.toContain('节点组件预览');
       expect(q('[data-testid="run-controls"]')).toBeNull();
+
+      // 代码生成页：设置 / 执行与预览 / 报告与诊断
+      await act(async () => { app.route.set('codegen'); });
+      expect(q('[data-testid="page-codegen"]')).not.toBeNull();
+      expect(q('[data-testid="codegen-settings"]')).not.toBeNull();
+      expect(q('[data-testid="codegen-generate-button"]')).not.toBeNull();
+      expect(q('[data-testid="nav-codegen"]')?.getAttribute('aria-current')).toBe('page');
+      expect(q('[data-testid="page-results"]')).toBeNull();
+      expect(q('[data-testid="editor-canvas"]')).toBeNull();
 
       // 切回建模页：画布重新挂载
       await act(async () => { app.route.set('model'); });
@@ -1615,7 +1624,7 @@ describe('工程保存与加载', () => {
       expect(input?.getAttribute('type')).toBe('file');
       expect(input?.getAttribute('accept')).toBe('.json,application/json');
       expect(input?.style.display).toBe('none');
-      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(3);
+      expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(4);
 
       const clickSpy = vi.spyOn(input!, 'click').mockImplementation(() => undefined);
       await fireClick(q('[data-testid="load-project-button"]'));

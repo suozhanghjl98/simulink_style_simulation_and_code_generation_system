@@ -12,8 +12,8 @@ import {
 } from './route';
 
 describe('页面路由', () => {
-  it('页头主导航保持三项，全局参数、局部参数与信号表位于建模分组子页而非页头', () => {
-    expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'run', 'results']);
+  it('页头主导航包含建模、仿真操作、结果展示与代码生成，建模子页不占用一级入口', () => {
+    expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'run', 'results', 'codegen']);
     expect(ROUTE_LINKS.some((link) => link.id === 'params')).toBe(false);
     expect(ROUTE_LINKS.some((link) => link.id === 'local-params')).toBe(false);
     expect(ROUTE_LINKS.some((link) => link.id === 'signals')).toBe(false);
@@ -37,6 +37,9 @@ describe('页面路由', () => {
     expect(resolveRoute('#/model')).toBe('model');
     expect(resolveRoute('#/run')).toBe('run');
     expect(resolveRoute('#/results')).toBe('results');
+    expect(resolveRoute('#/codegen')).toBe('codegen');
+    expect(resolveRoute('#/codegen?target=sub-1')).toBe('codegen');
+    expect(resolveRoute('codegen')).toBe('codegen');
     expect(resolveRoute('')).toBe('model');
     expect(resolveRoute('#/unknown')).toBe('model');
   });
@@ -48,6 +51,7 @@ describe('页面路由', () => {
     expect(routeHash('model')).toBe('#/model');
     expect(routeHash('run')).toBe('#/run');
     expect(routeHash('results')).toBe('#/results');
+    expect(routeHash('codegen')).toBe('#/codegen');
 
     expect(primaryRouteOf('params')).toBe('model');
     expect(primaryRouteOf('local-params')).toBe('model');
@@ -55,6 +59,7 @@ describe('页面路由', () => {
     expect(primaryRouteOf('model')).toBe('model');
     expect(primaryRouteOf('run')).toBe('run');
     expect(primaryRouteOf('results')).toBe('results');
+    expect(primaryRouteOf('codegen')).toBe('codegen');
 
     expect(isModelGroupRoute('model')).toBe(true);
     expect(isModelGroupRoute('params')).toBe(true);
@@ -62,5 +67,6 @@ describe('页面路由', () => {
     expect(isModelGroupRoute('signals')).toBe(true);
     expect(isModelGroupRoute('run')).toBe(false);
     expect(isModelGroupRoute('results')).toBe(false);
+    expect(isModelGroupRoute('codegen')).toBe(false);
   });
 });

@@ -24,6 +24,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type {
   BlockRegistry,
   BlockSpec,
+  CodegenConfig,
   Command,
   Diagnostic,
   JsonSchema,
@@ -32,6 +33,7 @@ import type {
   Semantic,
   SemanticBlock,
   SolverConfig,
+  SubsystemDef,
   View,
 } from '@ode/contracts';
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
@@ -67,6 +69,7 @@ import {
   type RouteStore,
 } from './route';
 import {
+  createAppStore,
   createScopeStore,
   getAppStore,
   selectionStore,
@@ -110,6 +113,13 @@ import {
 import { ParamsPage } from './pages/ParamsPage';
 import { LocalParamsPage } from './pages/LocalParamsPage';
 import { SignalsPage } from './pages/SignalsPage';
+import { CodegenPage } from './pages/CodegenPage';
+import {
+  createCodegenStore,
+  type CodegenFile,
+  type CodegenReport,
+  type CodegenStore,
+} from './ui/codegen';
 
 /** 注入点全部可选，便于替换注册表 / store / 画布适配层 / 通道地址。 */
 export interface AppOptions {
@@ -145,6 +155,8 @@ export interface AppServices {
   readonly modelUi: ModelUiStore;
   /** 子模块作用域导航（临时 UI 状态，不写入 ModelDocument） */
   readonly navigation: ScopeStore;
+  /** 代码生成作业结果（临时 UI 状态，不写入 ModelDocument） */
+  readonly codegen: CodegenStore;
   /** 当前作用域栈（根为空数组） */
   getScopeStack(): readonly ScopeFrame[];
   /** 进入子模块实例（父级当前作用域中的 Subsystem 块） */
@@ -185,6 +197,12 @@ export interface AppServices {
   loadProject(document: ModelDocument): void;
   /** 读取并加载用户选择的工程文件；失败时保留当前文档并提示，返回是否成功 */
   loadProjectFile(file: Blob): Promise<boolean>;
+  /** 写入代码生成设置（语义原子命令，同值 no-op） */
+  updateCodegenConfig(patch: Partial<CodegenConfig>): void;
+  /** 同步模型 → 编译门禁 → 提交后端代码生成作业并回读结果 */
+  generateCode(): Promise<boolean>;
+  /** 下载代码生成产物（省略文件名时下载全部文件） */
+  downloadCodegenFile(name?: string): boolean;
   dispose(): void;
 }
 
@@ -573,6 +591,7 @@ export function createAppServices(
     lastSyncedBody = body;
   }
   const modelUi = createModelUiStore();
+  const codegenUi = createCodegenStore();
   const navigation = createScopeStore();
   /** 诊断列表在仿真页：点击后先切回建模页，待画布挂载再定位（见 applyPendingDiagnosticFocus） */
   let pendingDiagnosticFocus: Diagnostic | undefined;
@@ -798,7 +817,7 @@ export function createAppServices(
   const applyCompileAck = async (
     ack: AckResult,
     compiledHash: string = store.getSemanticHash(),
-  ): Promise<void> => {
+  ): Promise<Diagnostic[]> => {
     modelUi.setState({
       compile: ack.ok ? 'compiled' : 'failed',
       diagnostics: [],
@@ -808,13 +827,14 @@ export function createAppServices(
     // await 期间语义被修改：保持 dirty + 空诊断，丢弃过期结果
     if (store.getSemanticHash() !== compiledHash) {
       modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
-      return;
+      return [];
     }
     modelUi.setState({
       compile: ack.ok ? 'compiled' : 'failed',
       diagnostics,
       activeDiagnostic: undefined,
     });
+    return diagnostics;
   };
 
   /** 求解器配置变更：写入语义并通知后端运行时配置；后端拒绝（如 h 触发 E_RATE）仅提示 */
@@ -885,6 +905,8 @@ export function createAppServices(
       lastSemanticHash = nextHash;
       // 语义变化：回到待编译并清空旧诊断/激活项（纯视图命令不触发）
       modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
+      // 代码生成结果按语义哈希失效，避免展示与当前模型不匹配的代码
+      codegenUi.invalidate(nextHash);
     }),
   ];
   // 作用域导航（面包屑/双击/诊断定位）变化：重绘本作用域并清空选择与检查器
@@ -1197,6 +1219,150 @@ export function createAppServices(
     adapter.focus(origin);
   };
 
+  /* --------------------------- 代码生成设置与执行 --------------------------- */
+
+  /** 写入代码生成设置：局部 patch 合并，同值 no-op，避免无谓触发语义哈希变更 */
+  const updateCodegenConfig = (patch: Partial<CodegenConfig>): void => {
+    const current = store.getDocument().semantic.config.codegen ?? { targets: [] };
+    const next: CodegenConfig = {
+      targets: patch.targets !== undefined ? [...patch.targets] : [...current.targets],
+      ...(patch.defaultInt !== undefined
+        ? { defaultInt: patch.defaultInt }
+        : current.defaultInt !== undefined
+          ? { defaultInt: current.defaultInt }
+          : {}),
+      ...(patch.defaultFloat !== undefined
+        ? { defaultFloat: patch.defaultFloat }
+        : current.defaultFloat !== undefined
+          ? { defaultFloat: current.defaultFloat }
+          : {}),
+    };
+    if (JSON.stringify(current) === JSON.stringify(next)) return;
+    store.dispatch({ kind: 'set-codegen-config', target: 'semantic', payload: { config: next } });
+  };
+
+  /** 下载生成产物：支持单文件与全部文件，沿用工程下载的 Blob/ObjectURL 模式 */
+  const downloadCodegenFile = (name?: string): boolean => {
+    const { files } = codegenUi.getState();
+    const chosen = name === undefined ? files : files.filter((file) => file.name === name);
+    if (chosen.length === 0) {
+      showNotice('没有可下载的代码生成文件');
+      return false;
+    }
+    const BlobCtor = (globalThis as { Blob?: typeof Blob }).Blob;
+    const UrlCtor = (globalThis as { URL?: typeof URL }).URL;
+    if (
+      typeof BlobCtor !== 'function' ||
+      !UrlCtor ||
+      typeof UrlCtor.createObjectURL !== 'function'
+    ) {
+      showNotice('下载失败：当前环境不支持文件下载');
+      return false;
+    }
+    try {
+      for (const file of chosen) {
+        const blob = new BlobCtor([file.content], { type: 'text/plain;charset=utf-8' });
+        const objectUrl = UrlCtor.createObjectURL(blob);
+        try {
+          const anchor = doc.createElement('a');
+          anchor.href = objectUrl;
+          anchor.download = file.name;
+          anchor.style.display = 'none';
+          const parent = doc.body ?? doc.documentElement;
+          if (parent && typeof parent.appendChild === 'function') parent.appendChild(anchor);
+          anchor.click();
+          if (anchor.parentNode) anchor.parentNode.removeChild(anchor);
+        } finally {
+          if (typeof UrlCtor.revokeObjectURL === 'function') UrlCtor.revokeObjectURL(objectUrl);
+        }
+      }
+      clearNotice();
+      showNotice(chosen.length === 1 ? `文件已下载：${chosen[0]?.name ?? ''}` : `已下载 ${String(chosen.length)} 个文件`);
+      return true;
+    } catch (error) {
+      showNotice(`下载失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+
+  /** 同步模型 → 编译门禁 → 提交代码生成作业并回读权威结果 */
+  const generateCode = async (): Promise<boolean> => {
+    if (codegenUi.getState().status === 'generating') return false;
+    const compiledHash = store.getSemanticHash();
+    codegenUi.setGenerating(compiledHash);
+    try {
+      await syncModel();
+      const ack = await controller.compile();
+      const diagnostics = await applyCompileAck(ack, compiledHash);
+      if (!ack.ok || diagnostics.some((item) => item.severity === 'error')) {
+        const message = '编译失败，已阻断代码生成';
+        codegenUi.setError(message, diagnostics);
+        showNotice(message);
+        return false;
+      }
+      const fetcher = (globalThis as { fetch?: typeof fetch }).fetch;
+      if (typeof fetcher !== 'function') throw new Error('当前环境不支持提交代码生成作业');
+      const submitResponse = await fetcher(`/models/${encodeURIComponent(modelId)}/codegen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ semanticHash: compiledHash }),
+      });
+      if (!submitResponse.ok) {
+        let detail = '';
+        try {
+          const payload = (await submitResponse.json()) as { error?: unknown };
+          if (typeof payload?.error === 'string') detail = payload.error;
+        } catch {
+          // 忽略响应体解析失败，仅报状态码
+        }
+        throw new Error(`提交代码生成作业失败(${String(submitResponse.status)})${detail ? `：${detail}` : ''}`);
+      }
+      const submitted = (await submitResponse.json()) as { jobId?: unknown };
+      const jobId = typeof submitted.jobId === 'string' ? submitted.jobId : '';
+      if (!jobId) throw new Error('代码生成作业缺少 jobId');
+      let job: Record<string, unknown> | undefined;
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const response = await fetcher(`/jobs/codegen/${encodeURIComponent(jobId)}`);
+        if (!response.ok) throw new Error(`读取代码生成作业失败(${String(response.status)})`);
+        job = (await response.json()) as Record<string, unknown>;
+        if (job.status === 'succeeded' || job.status === 'failed') break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      }
+      if (!job || (job.status !== 'succeeded' && job.status !== 'failed')) {
+        throw new Error('代码生成作业未在预期时间内完成');
+      }
+      const ok = job.status === 'succeeded' && job.ok !== false;
+      const skipped = job.skipped === true;
+      codegenUi.applyResult({
+        ok,
+        skipped,
+        files: Array.isArray(job.files) ? (job.files as CodegenFile[]) : [],
+        diagnostics: Array.isArray(job.diagnostics) ? (job.diagnostics as Diagnostic[]) : [],
+        report:
+          typeof job.report === 'object' && job.report !== null
+            ? (job.report as CodegenReport)
+            : undefined,
+        invariantIssues: Array.isArray(job.invariantIssues) ? (job.invariantIssues as string[]) : [],
+        error: typeof job.error === 'string' ? job.error : undefined,
+        semanticHash: compiledHash,
+      });
+      if (!ok) {
+        showNotice(typeof job.error === 'string' ? job.error : '代码生成失败，请查看诊断');
+        return false;
+      }
+      clearNotice();
+      showNotice(skipped ? '未配置生成目标，已跳过' : 'C99 代码已生成');
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      codegenUi.setError(`生成失败：${message}`);
+      showNotice(`生成失败：${message}`);
+      return false;
+    }
+  };
+
+  /* ----------------------------- 模型库 API ----------------------------- */
+
   return {
     registry,
     store,
@@ -1210,6 +1376,7 @@ export function createAppServices(
     holder,
     modelUi,
     navigation,
+    codegen: codegenUi,
     getScopeStack() {
       return navigation.getState().stack;
     },
@@ -1298,6 +1465,9 @@ export function createAppServices(
     saveProjectAs,
     loadProject,
     loadProjectFile,
+    updateCodegenConfig,
+    generateCode,
+    downloadCodegenFile,
     route,
     dispose() {
       clearNoticeTimer();
@@ -1317,6 +1487,7 @@ export function createAppServices(
       holder.scopeHost?.replaceChildren();
       route.dispose();
       modelUi.dispose();
+      codegenUi.dispose();
     },
   };
 }
@@ -2831,18 +3002,20 @@ export function AppView(props: { services: AppServices }): ReactElement {
       : null,
     route === 'model'
       ? createElement(ModelPage, { services })
-      : route === 'params'
-        ? createElement(ParamsPage, { store: services.store })
-        : route === 'local-params'
-          ? createElement(LocalParamsPage, {
-              store: services.store,
-              navigation: services.navigation,
-            })
-          : route === 'signals'
-            ? createElement(SignalsPage, { store: services.store })
-          : route === 'run'
-            ? createElement(RunPage, { services, current })
-            : createElement(ResultsPage, { services }),
+        : route === 'params'
+          ? createElement(ParamsPage, { store: services.store })
+          : route === 'local-params'
+            ? createElement(LocalParamsPage, {
+                store: services.store,
+                navigation: services.navigation,
+              })
+            : route === 'signals'
+              ? createElement(SignalsPage, { store: services.store })
+              : route === 'run'
+                ? createElement(RunPage, { services, current })
+                : route === 'codegen'
+                  ? createElement(CodegenPage, { services })
+                  : createElement(ResultsPage, { services }),
     saveAsOpen
       ? createElement(SaveAsDialog, {
           initialFilename: services.getProjectFilename(),

@@ -11,7 +11,8 @@
     "verify": "pnpm -w typecheck && pnpm -w lint && pnpm -w test && pnpm -w test:e2e",
     "audit": "node scripts/audit.ts",
     "demo:build": "vite build --config apps/web/vite.config.ts",
-    "demo": "node --experimental-transform-types scripts/serve-demo.mjs"
+    "demo": "node --experimental-transform-types scripts/serve-demo.mjs",
+    "demo:codegen": "node --experimental-transform-types scripts/demo-codegen.mjs"
   },
   "devDependencies": {
     "@rjsf/core": "^6.11.1",

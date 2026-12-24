@@ -1033,6 +1033,91 @@
           grid-template-areas: "name dtype" "x0 loc" "reads status" "error error";
         }
       }
+      /* 代码生成页：设置 / 执行与预览 / 报告与诊断 */
+      .page-codegen { grid-template-columns: 270px minmax(420px, 1fr) 300px; align-items: stretch; }
+      .codegen-settings, .codegen-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
+      .codegen-side > .panel { flex: 0 0 auto; overflow: visible; }
+      .codegen-main { min-width: 0; min-height: 0; overflow: hidden; }
+      .codegen-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted); }
+      .codegen-label { font-size: 11px; font-weight: 650; color: var(--muted); }
+      .codegen-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+      .codegen-field select {
+        width: 100%; min-width: 0; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px;
+        background: #fff; color: var(--ink); font-size: 12px;
+      }
+      .codegen-field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+      .codegen-target-list { display: flex; flex-direction: column; gap: 4px; }
+      .codegen-target-item {
+        display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px;
+        border: 1px solid var(--line); border-radius: 6px; background: #fbfcff;
+        font-size: 12px; color: var(--ink); cursor: pointer;
+      }
+      .codegen-target-item:hover { border-color: var(--accent); background: var(--accent-soft); }
+      .codegen-target-item:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+      .codegen-target-item input { margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
+      .codegen-target-name { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-weight: 600; }
+      .codegen-target-id { font-size: 10px; font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .codegen-config-summary { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); grid-template-columns: 88px 1fr; }
+      .codegen-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 0 0 auto; margin-bottom: 8px; }
+      .codegen-toolbar .spacer { flex: 1 1 auto; }
+      .codegen-toolbar button {
+        padding: 5px 12px; border: 1px solid var(--line); border-radius: 5px;
+        background: #fff; color: var(--ink); font-size: 11px;
+      }
+      .codegen-toolbar button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+      .codegen-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
+      .codegen-generate-button { border-color: var(--accent) !important; background: var(--accent) !important; color: #fff !important; }
+      .codegen-generate-button:hover:not(:disabled) { background: #245bc0 !important; color: #fff !important; }
+      .codegen-status, .codegen-toolbar .compile-status {
+        font-size: 11px; color: var(--muted); background: var(--bg);
+        border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px;
+      }
+      .codegen-status[data-status="success"] { color: #2b8a3e; border-color: #b2f2bb; }
+      .codegen-status[data-status="failed"] { color: #c92a2a; border-color: #f1b0b7; }
+      .codegen-preview-wrap { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; }
+      .codegen-file-tabs { display: flex; gap: 4px; flex-wrap: wrap; flex: 0 0 auto; }
+      .codegen-file-tab {
+        padding: 4px 10px; border: 1px solid var(--line); border-radius: 5px 5px 0 0;
+        background: var(--bg); color: var(--muted); font-size: 11px; font-family: ui-monospace, Consolas, monospace;
+      }
+      .codegen-file-tab[aria-selected="true"] { background: #fff; border-color: var(--accent); color: var(--accent); font-weight: 650; }
+      .codegen-code {
+        flex: 1 1 auto; min-height: 240px; margin: 0; padding: 8px 0;
+        border: 1px solid var(--line); border-radius: 6px; background: #fbfcff;
+        overflow: auto; font-family: ui-monospace, Consolas, monospace; font-size: 11px; line-height: 1.55;
+      }
+      .codegen-code-line { display: flex; min-width: max-content; }
+      .codegen-code-line:hover { background: var(--accent-soft); }
+      .codegen-line-no {
+        flex: 0 0 44px; padding: 0 8px; text-align: right; color: #9aa5b8;
+        user-select: none; border-right: 1px solid var(--line); margin-right: 10px;
+      }
+      .codegen-code-line code { white-space: pre; color: var(--ink); }
+      .codegen-empty {
+        flex: 1 1 auto; min-height: 240px; display: flex; align-items: center; justify-content: center;
+        padding: 20px; border: 1px dashed var(--line); border-radius: 6px;
+        background: #fbfcff; color: var(--muted); font-size: 12px; text-align: center;
+      }
+      .codegen-hint { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.6; }
+      .codegen-error {
+        margin: 0 0 6px; padding: 5px 8px; border: 1px solid #d9480f; border-radius: 5px;
+        background: #fff4e6; color: #b23c00; font-size: 11px; font-weight: 600; word-break: break-all;
+      }
+      .codegen-diagnostic-list { display: flex; flex-direction: column; gap: 4px; }
+      .codegen-diagnostic-item {
+        display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+        padding: 4px 6px; border: 1px solid var(--line); border-left: 3px solid var(--line);
+        border-radius: 4px; background: #fff; font-size: 11px;
+      }
+      .codegen-diagnostic-item[data-severity="error"] { border-left-color: #c92a2a; }
+      .codegen-diagnostic-item[data-severity="warning"] { border-left-color: #d9480f; }
+      .codegen-diagnostic-item[data-severity="info"] { border-left-color: #1c7ed6; }
+      .codegen-help { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 11px; }
+      @media (max-width: 980px) {
+        .page-codegen { grid-template-columns: minmax(0, 1fr); }
+        .codegen-side { flex-direction: row; flex-wrap: wrap; }
+        .codegen-side > .panel { flex: 1 1 260px; }
+      }
     </style>
   </head>
   <body>
