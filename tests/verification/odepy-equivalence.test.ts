@@ -619,37 +619,43 @@ describe('ODEPy 端到端四路逐位一致性', () => {
 
   for (const item of CASES) {
     it(`${item.id}：evaluateOdePy / DAG 解释 / 整模型 C99 / 组件级 C99 逐位相等`, () => {
-      const compiled = compile(wholeModel(item.body, item.constants, item.inputs[0]!), { cache: false });
-      expect(compiled.ok, JSON.stringify(compiled.diagnostics)).toBe(true);
-      const plan = compiled.computePlan!;
-      expect(compiled.executable).toBeDefined();
-      // 真实编译链路的 plan.nodes 必须全部是注册算子（不含 binary:& / unary:~ 等未映射符号）
-      const planOps = new Set(plan.nodes.map((n) => n.op));
-      expect([...planOps].every((op) => functionRegistry.has(op))).toBe(true);
-      if (item.bitwise) {
-        for (const op of ['band', 'bor', 'bxor', 'bnot', 'shl', 'shr']) {
-          expect(planOps.has(op), `缺失位运算算子 ${op}`).toBe(true);
+      // wholeModel 中 d1 为无输入驱动的 UnitDelay，其 x0 即当前拍输入。
+      // 真实 C 驱动只能从 model_init 读取 x0，故按每个 u 重新编译以与其余三路同初值。
+      const buildWhole = (x0: number) => {
+        const compiled = compile(wholeModel(item.body, item.constants, x0), { cache: false });
+        expect(compiled.ok, JSON.stringify(compiled.diagnostics)).toBe(true);
+        const plan = compiled.computePlan!;
+        expect(compiled.executable).toBeDefined();
+        // 真实编译链路的 plan.nodes 必须全部是注册算子（不含 binary:& / unary:~ 等未映射符号）
+        const planOps = new Set(plan.nodes.map((n) => n.op));
+        expect([...planOps].every((op) => functionRegistry.has(op))).toBe(true);
+        if (item.bitwise) {
+          for (const op of ['band', 'bor', 'bxor', 'bnot', 'shl', 'shr']) {
+            expect(planOps.has(op), `缺失位运算算子 ${op}`).toBe(true);
+          }
+          expect(compiled.executable!.globalParameters ?? {}).toEqual({});
         }
-        expect(compiled.executable!.globalParameters ?? {}).toEqual({});
-      }
 
-      const generatedC99 = generateC99(plan, compiled.executable!);
-      expect(generatedC99.invariantIssues).toEqual([]);
-      if (item.bitwise) {
-        expect(generatedC99.source).toContain('#include <stdint.h>');
-      } else {
-        // 无类型化全局参数且无位运算算子时不得无条件包含 <stdint.h>
-        expect(generatedC99.source).not.toContain('#include <stdint.h>');
-      }
+        const generatedC99 = generateC99(plan, compiled.executable!);
+        expect(generatedC99.invariantIssues).toEqual([]);
+        if (item.bitwise) {
+          expect(generatedC99.source).toContain('#include <stdint.h>');
+        } else {
+          // 无类型化全局参数且无位运算算子时不得无条件包含 <stdint.h>
+          expect(generatedC99.source).not.toContain('#include <stdint.h>');
+        }
 
-      // 可选：真实 C 编译器路径（本机不可用时走生成代码文本求值）
-      let compiledDriver: string | undefined;
-      if (compiler) {
-        const build = compileModelStep(generatedC99.files, { modelName: 'model', compiler });
-        if (build.status === 'ok') compiledDriver = build.driver;
-      }
+        // 可选：真实 C 编译器路径（本机不可用时走生成代码文本求值）
+        let compiledDriver: string | undefined;
+        if (compiler) {
+          const build = compileModelStep(generatedC99.files, { modelName: 'model', compiler });
+          if (build.status === 'ok') compiledDriver = build.driver;
+        }
+        return { plan, generatedC99, compiledDriver };
+      };
 
       for (const u of item.inputs) {
+        const { plan, generatedC99, compiledDriver } = buildWhole(u);
         // 1) 语言级解释器
         const lang = evaluateOdePy(item.body, { u }, item.constants, functionRegistry);
         expect(lang.diagnostics, JSON.stringify(lang.diagnostics)).toEqual([]);
