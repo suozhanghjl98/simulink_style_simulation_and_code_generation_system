@@ -36,6 +36,7 @@ import {
   isValidFlowConnection,
   toFlowEdges,
   toFlowNodes,
+  type CanvasSelection,
   type FlowBridge,
   type FlowEdge,
   type FlowNode,
@@ -721,6 +722,89 @@ describe('T17 改接 / coalesce 透传 / 聚焦标记 / 桥接', () => {
     const off = adapter.subscribeNotice(() => {});
     expect(typeof off).toBe('function');
     off();
+    adapter.destroy();
+  });
+});
+
+describe('匹配项红框高亮：映射与 adapter 透传', () => {
+  it('toFlowNodes 第 4 参命中且非选中时标记 matchHighlight，选中节点保留蓝框，缺省 3 参不标记', () => {
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    const selection = { nodeIds: ['b1'], edgeIds: [] };
+    const plain = toFlowNodes(canvas, selection);
+    expect(plain.every((node) => node.data.matchHighlight === undefined)).toBe(true);
+
+    const marked = toFlowNodes(canvas, selection, undefined, new Set(['b1', 'b2']));
+    expect(marked.find((node) => node.id === 'b1')!.data.matchHighlight).toBeUndefined();
+    expect(marked.find((node) => node.id === 'b2')!.data.matchHighlight).toBe(true);
+    expect(marked.find((node) => node.id === 'b3')!.data.matchHighlight).toBeUndefined();
+    // 组件仅对 matchHighlight === true 输出 data-match-highlight
+    expect(readFileSync(join(process.cwd(), 'apps', 'web', 'src', 'adapter', 'xyflow.ts'), 'utf8'))
+      .toContain("...(matchHighlight ? { 'data-match-highlight': 'true' } : {})");
+  });
+
+  function createRecordingBridge(): {
+    bridge: FlowBridge;
+    updates: Array<{ selection: CanvasSelection; matchIds?: ReadonlySet<string> }>;
+    centered: string[];
+  } {
+    const updates: Array<{ selection: CanvasSelection; matchIds?: ReadonlySet<string> }> = [];
+    const centered: string[] = [];
+    const bridge: FlowBridge = {
+      mount() {},
+      update(_canvas, selection, _focus, matchIds) {
+        updates.push({ selection, matchIds });
+      },
+      toFlowPosition(clientX, clientY) {
+        return { x: clientX, y: clientY };
+      },
+      focusNode(id) {
+        centered.push(id);
+      },
+      destroy() {},
+      isMounted() {
+        return true;
+      },
+    };
+    return { bridge, updates, centered };
+  }
+
+  it('setMatchHighlight 立即透传到 bridge.update 第 4 参，选中与重绘保持集合，centerOn 仅居中', () => {
+    const { bridge, updates, centered } = createRecordingBridge();
+    const store = createMockStore(makeDocument());
+    const adapter = createEditorAdapter({ bridge });
+    adapter.mount({}, store, registry);
+    expect(updates.at(-1)!.matchIds!.size).toBe(0);
+
+    adapter.setMatchHighlight(['b2', 'b3']);
+    expect([...updates.at(-1)!.matchIds!]).toEqual(['b2', 'b3']);
+    adapter.handleEvent({ type: 'select', ids: ['b2'], edgeIds: [] });
+    expect([...updates.at(-1)!.matchIds!]).toEqual(['b2', 'b3']);
+    adapter.render(store.getDocument());
+    expect([...updates.at(-1)!.matchIds!]).toEqual(['b2', 'b3']);
+    adapter.centerOn('b3');
+    expect(centered).toEqual(['b3']);
+    expect(adapter.getFocus().id).toBeUndefined();
+    adapter.setMatchHighlight([]);
+    expect(updates.at(-1)!.matchIds!.size).toBe(0);
+    adapter.destroy();
+  });
+
+  it('setScope 与 teardown/mount 清空匹配集', () => {
+    const { bridge, updates } = createRecordingBridge();
+    const store = createMockStore(makeDocument());
+    const adapter = createEditorAdapter({ bridge });
+    adapter.mount({}, store, registry);
+    adapter.setMatchHighlight(['b2']);
+    expect(updates.at(-1)!.matchIds!.size).toBe(1);
+    // 作用域未变化时同样清空
+    adapter.setScope!();
+    expect(updates.at(-1)!.matchIds!.size).toBe(0);
+    adapter.setMatchHighlight(['b3']);
+    adapter.setScope!('sub-1');
+    expect(updates.at(-1)!.matchIds!.size).toBe(0);
+    adapter.setMatchHighlight(['b1']);
+    adapter.mount({}, store, registry); // teardown 自然清空
+    expect(updates.at(-1)!.matchIds!.size).toBe(0);
     adapter.destroy();
   });
 });

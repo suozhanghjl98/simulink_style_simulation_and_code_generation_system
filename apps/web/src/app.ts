@@ -10,6 +10,7 @@ import {
   createElement,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -75,6 +76,7 @@ import {
 } from './route';
 import {
   collectDefinitionClosure,
+  collectMatchRefs,
   createAppStore,
   createScopeStore,
   findMatchingFroms,
@@ -84,6 +86,8 @@ import {
   selectionStore,
   validatePortLabelName,
   type AppStoreHandle,
+  type MatchBlockType,
+  type MatchRef,
   type ScopeFrame,
   type ScopeState,
   type ScopeStore,
@@ -179,6 +183,8 @@ export interface AppServices {
   readonly modelUi: ModelUiStore;
   /** 子模块作用域导航（临时 UI 状态，不写入 ModelDocument） */
   readonly navigation: ScopeStore;
+  /** 检查器匹配项跳转：必要时先切作用域，再选中目标块并居中（不写历史与语义） */
+  jumpToMatch(ref: MatchRef): void;
   /** 代码生成作业结果（临时 UI 状态，不写入 ModelDocument） */
   readonly codegen: CodegenStore;
   /** 当前作用域栈（根为空数组） */
@@ -326,6 +332,13 @@ function sameScopeStack(a: readonly ScopeFrame[], b: readonly ScopeFrame[]): boo
         frame.definitionId === b[index]?.definitionId && frame.instanceId === b[index]?.instanceId,
     )
   );
+}
+
+/** 支持匹配检查器与红框高亮的块类型；其余块返回 undefined */
+function matchBlockTypeOf(type: string): MatchBlockType | undefined {
+  return type === 'Goto' || type === 'From' || type === 'SignalWrite' || type === 'SignalRead'
+    ? type
+    : undefined;
 }
 
 /** 定位块/连线所属作用域栈：根返回 []，子模块返回从根到该定义的完整栈 */
@@ -1001,6 +1014,15 @@ export function createAppServices(
       // adapter 未挂载/自定义适配器不转发时，仍保证选中态落地
       store.dispatch({ kind: 'select', target: 'view', payload: { ids: [...ids], edgeIds: [...edgeIds] } });
     }
+  };
+
+  /** 检查器匹配项跳转：setStack 会同步清空旧选中，因此必须先切栈、后选中 */
+  const jumpToMatch = (ref: MatchRef): void => {
+    if (!sameScopeStack(ref.stack, navigation.getState().stack)) {
+      navigation.getState().setStack(ref.stack);
+    }
+    syncSelection([ref.blockId]);
+    adapter.centerOn?.(ref.blockId);
   };
 
   const addBlockAt = (spec: BlockSpec, position: { x: number; y: number }): string => {
@@ -2022,6 +2044,7 @@ export function createAppServices(
     modelUi,
     navigation,
     codegen: codegenUi,
+    jumpToMatch,
     getScopeStack() {
       return navigation.getState().stack;
     },
@@ -2602,6 +2625,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     services.modelUi.subscribe,
     () => services.modelUi.getState().activeDiagnostic,
   );
+  const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const portLabelInputRef = useRef<HTMLInputElement | null>(null);
   const gotoTagInputRef = useRef<HTMLInputElement | null>(null);
@@ -2674,6 +2698,56 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     hasBlock: block !== undefined,
     appearance,
   };
+  /** 单选 Goto/From/SignalWrite/SignalRead 时收集匹配项；文档或作用域变化自动刷新 */
+  const matchGroup = useMemo(() => {
+    const matchKind = block ? matchBlockTypeOf(String(block.type)) : undefined;
+    return matchKind && blockId
+      ? collectMatchRefs(current, { kind: matchKind, blockId, stack: scope.stack })
+      : undefined;
+  }, [current, blockId, defId, scope.stack]);
+  const matchPanel =
+    selected.length === 1 && matchGroup
+      ? createElement(
+          'section',
+          { className: 'match-panel', 'data-testid': 'match-panel' },
+          createElement(
+            'h3',
+            { className: 'match-panel-title', 'data-testid': 'match-panel-title' },
+            `${matchGroup.title} (${matchGroup.items.length})`,
+          ),
+          matchGroup.items.length === 0
+            ? createElement(
+                'div',
+                { className: 'match-panel-empty', 'data-testid': 'match-panel-empty' },
+                '无匹配项',
+              )
+            : createElement(
+                'div',
+                { className: 'match-panel-list' },
+                ...matchGroup.items.map((item, index) =>
+                  createElement(
+                    'button',
+                    {
+                      key: `${item.blockId}-${String(index)}`,
+                      type: 'button',
+                      className: 'match-item',
+                      'data-testid': 'match-item',
+                      'data-target-block-id': item.blockId,
+                      onClick: () => services.jumpToMatch(item),
+                    },
+                    createElement('span', { className: 'match-item-id' }, item.blockId),
+                    createElement(
+                      'span',
+                      { className: 'match-item-scope' },
+                      scopeCrumbs(current, item.stack)
+                        .map((crumb) => crumb.label)
+                        .join(' / '),
+                    ),
+                  ),
+                ),
+              ),
+        )
+      : null;
 
   // 仅在 services / blockId / spec 变化时创建或销毁检查器
   useEffect(() => {
@@ -2683,9 +2757,11 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     const snapshot = latest.current;
     if (!snapshot.hasBlock || !spec || !blockId) {
       host.setAttribute('data-empty', 'true');
+      outerRef.current?.setAttribute('data-empty', 'true');
       return;
     }
     host.removeAttribute('data-empty');
+    outerRef.current?.removeAttribute('data-empty');
     const scopeField = defId !== undefined ? { scope: defId } : {};
     // 接口标签：name 走专用原子命令（重命名同步更新父级连线、重名校验提示），
     // 因此表单不重复渲染 name；Inport 仅保留可设置的 dtype，Outport 类型由上游推断故无字段；
@@ -3035,11 +3111,17 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     };
   }, [services, blockId, spec, activeDiagnostic]);
 
-  return createElement('div', {
-    ref: hostRef,
-    className: 'inspector-host',
-    'data-testid': 'inspector-host',
-  });
+  return createElement(
+    'div',
+    {
+      ref: outerRef,
+      className: 'inspector-host',
+      'data-testid': 'inspector-host',
+    },
+    // 原生检查器 DOM 挂在内层容器，外层保留布局与 data-empty 语义，其后追加匹配面板
+    createElement('div', { ref: hostRef, className: 'inspector-native-host' }),
+    matchPanel,
+  );
 }
 
 /** 运行控制面板（原生 DOM 元素）在 ref 提交时挂入 React 布局 */
@@ -3474,7 +3556,9 @@ const MODEL_RIGHT_MAX_WIDTH = 1200;
 /** 建模页：块库 / 受控画布（工具条 + 悬浮提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
+  const current = useCurrentDocument(services.store);
   const scope = useScopeState(services);
+  const selected = useSelectedIds();
   const inSubsystemScope = scope.stack.length > 0;
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
@@ -3516,6 +3600,28 @@ function ModelPage(props: { services: AppServices }): ReactElement {
     view.addEventListener('keydown', onKeyDown);
     return () => view.removeEventListener('keydown', onKeyDown);
   }, [services]);
+
+  /** 单选可匹配块时，在当前作用域可见的匹配项上显示红框；切栈/选中变化后重设 */
+  useEffect(() => {
+    let ids: string[] = [];
+    if (selected.length === 1) {
+      const projection = scopeProjection(current, stackDefinitionId(scope.stack));
+      const block = projection.blocks.find((item) => item.id === selected[0]);
+      const matchKind = block ? matchBlockTypeOf(String(block.type)) : undefined;
+      if (matchKind && block) {
+        const group = collectMatchRefs(current, {
+          kind: matchKind,
+          blockId: block.id,
+          stack: scope.stack,
+        });
+        ids = group.items
+          .filter((item) => sameScopeStack(item.stack, scope.stack))
+          .map((item) => item.blockId);
+      }
+    }
+    services.adapter.setMatchHighlight?.(ids);
+    return () => services.adapter.setMatchHighlight?.([]);
+  }, [current, scope.stack, selected, services]);
 
   return createElement(
     'main',

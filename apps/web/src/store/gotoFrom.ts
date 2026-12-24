@@ -9,16 +9,12 @@
  * 权威语义仍由编译器展平与校验裁决。
  */
 import type { ModelDocument, SemanticBlock } from '@ode/contracts';
+import { collectGotoMatchRefs } from './matchRefs';
 
 /** 匹配到的 From 位置（scopeId 缺省表示根作用域） */
 export interface GotoFromRef {
   readonly scopeId?: string;
   readonly blockId: string;
-}
-
-interface RawScope {
-  readonly defId?: string;
-  readonly blocks: readonly SemanticBlock[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -30,105 +26,27 @@ function readTag(block: SemanticBlock | undefined): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
-function readScope(block: SemanticBlock | undefined): 'global' | 'local' {
-  const raw = isRecord(block?.params) ? block.params.scope : undefined;
-  return raw === 'global' ? 'global' : 'local';
-}
-
-function definitionOf(block: SemanticBlock | undefined): string | undefined {
-  if (block?.type !== 'Subsystem') return undefined;
-  const raw = isRecord(block.params) ? block.params.definition : undefined;
-  return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
-}
-
-function localTagPrefix(instancePrefix: string): string {
-  return instancePrefix === '' ? '__scope_root__/' : instancePrefix;
-}
-
 /**
  * 找出所有会解析到指定 Goto 的 From 块（包含该 Goto 所在实例及其下级子模块中的 From）。
  * `gotoScopeId` 缺省表示根作用域；Goto 不存在时返回空数组。
+ * 遍历与 tag 解析统一委托给 `matchRefs.ts` 的共享逻辑，避免两份口径。
  */
 export function findMatchingFroms(
   document: Pick<ModelDocument, 'semantic'>,
   gotoScopeId: string | undefined,
   gotoBlockId: string,
 ): GotoFromRef[] {
-  const semantic = document.semantic;
-  const defs = semantic.subsystems ?? {};
-  const result: GotoFromRef[] = [];
-  /** 由外到内的局部 tag 帧：rawTag → 声明它的 Goto 唯一标识（实例前缀 + 块 ID） */
-  const tagScopeStack: Array<Map<string, string>> = [];
-  /** 全局 tag → 全局 Goto 唯一标识 */
-  const globalOwners = new Map<string, string>();
-  let targetOwner: string | undefined;
-
-  const collectGlobal = (blocks: readonly SemanticBlock[]): void => {
-    for (const block of blocks) {
-      if (block?.type !== 'Goto' || readScope(block) !== 'global') continue;
-      const tag = readTag(block);
-      if (tag !== '' && !globalOwners.has(tag)) globalOwners.set(tag, `global:${tag}`);
-    }
-  };
-  collectGlobal(semantic.blocks ?? []);
-  for (const def of Object.values(defs)) collectGlobal(def.blocks ?? []);
-
-  const walk = (scope: RawScope, instancePrefix: string, stack: readonly string[]): void => {
-    const localPrefix = localTagPrefix(instancePrefix);
-    const frame = new Map<string, string>();
-    for (const block of scope.blocks) {
-      if (block?.type !== 'Goto') continue;
-      const tag = readTag(block);
-      if (tag === '' || readScope(block) === 'global') continue;
-      const owner = `${localPrefix}${block.id}`;
-      frame.set(tag, owner);
-      if (scope.defId === gotoScopeId && block.id === gotoBlockId) targetOwner = owner;
-    }
-    if (scope.defId === gotoScopeId) {
-      for (const block of scope.blocks) {
-        if (block?.type !== 'Goto' || block.id !== gotoBlockId || readScope(block) !== 'global') {
-          continue;
-        }
-        const tag = readTag(block);
-        if (tag !== '') targetOwner = `global:${tag}`;
-      }
-    }
-    tagScopeStack.push(frame);
-    for (const block of scope.blocks) {
-      if (block?.type === 'From') {
-        const tag = readTag(block);
-        if (tag === '' || targetOwner === undefined) continue;
-        let owner: string | undefined;
-        for (let i = tagScopeStack.length - 1; i >= 0; i -= 1) {
-          const hit = tagScopeStack[i]!.get(tag);
-          if (hit !== undefined) {
-            owner = hit;
-            break;
-          }
-        }
-        owner ??= globalOwners.get(tag);
-        if (owner === targetOwner) {
-          result.push({
-            ...(scope.defId !== undefined ? { scopeId: scope.defId } : {}),
-            blockId: block.id,
-          });
-        }
-      } else if (block?.type === 'Subsystem') {
-        const defId = definitionOf(block);
-        if (!defId || !defs[defId] || stack.includes(defId)) continue;
-        const def = defs[defId];
-        walk(
-          { defId, blocks: def.blocks ?? [] },
-          `${instancePrefix}${block.id}/`,
-          [...stack, defId],
-        );
-      }
-    }
-    tagScopeStack.pop();
-  };
-
-  walk({ blocks: semantic.blocks ?? [] }, '', []);
-  return result;
+  return collectGotoMatchRefs(
+    document,
+    (scope, block) => scope.defId === gotoScopeId && block.id === gotoBlockId,
+  ).map((ref) => {
+    const scopeId =
+      ref.stack.length > 0 ? ref.stack[ref.stack.length - 1]!.definitionId : undefined;
+    return {
+      ...(scopeId !== undefined ? { scopeId } : {}),
+      blockId: ref.blockId,
+    };
+  });
 }
 
 /** 为拆分出的 local Goto/From 生成一个全文档未使用的 tag（sig_1、sig_2…） */

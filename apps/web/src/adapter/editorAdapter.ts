@@ -67,9 +67,14 @@ export interface EditorAdapterHandle extends EditorAdapter {
   setScope?(definitionId?: string): void;
   /** 当前编辑作用域（undefined 表示根作用域） */
   getScope?(): string | undefined;
+  /** 设置匹配项红框高亮的节点 ID 集合并立即重绘（选中节点优先显示蓝框） */
+  setMatchHighlight(ids: readonly string[]): void;
+  /** 居中显示指定节点，不叠加诊断聚焦框 */
+  centerOn(id: string): void;
 }
 
 const EMPTY_SELECTION: CanvasSelection = { nodeIds: [], edgeIds: [] };
+const EMPTY_MATCH_IDS: ReadonlySet<string> = new Set<string>();
 const EMPTY_CANVAS: CanvasModel = { nodes: [], edges: [] };
 const EMPTY_DOCUMENT: ModelDocument = {
   schemaVersion: '0.2',
@@ -103,6 +108,7 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
   let unsubscribe: (() => void) | undefined;
   let mounted = false;
   let scopeDefinitionId: string | undefined;
+  let matchHighlightIds: ReadonlySet<string> = EMPTY_MATCH_IDS;
 
   /** 当前作用域的文档投影：子模块作用域用定义 blocks/lines 与 view.subsystems[defId] */
   function project(next: ModelDocument): {
@@ -163,7 +169,7 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
 
   function pushSelection(next: CanvasSelection): void {
     selection = { nodeIds: [...next.nodeIds], edgeIds: [...next.edgeIds] };
-    if (mounted) bridge?.update(canvas, selection, focusTarget());
+    if (mounted) bridge?.update(canvas, selection, focusTarget(), matchHighlightIds);
   }
 
   const onEvent = (event: AdapterEvent): void => {
@@ -187,7 +193,7 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     document = next;
     const projected = project(next);
     canvas = selector(projected.semantic, projected.view, registry);
-    if (mounted) bridge?.update(canvas, selection, focusTarget());
+    if (mounted) bridge?.update(canvas, selection, focusTarget(), matchHighlightIds);
   }
 
   function teardown(): void {
@@ -202,6 +208,7 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     focusState = {};
     mounted = false;
     scopeDefinitionId = undefined;
+    matchHighlightIds = EMPTY_MATCH_IDS;
   }
 
   const handle: EditorAdapterHandle = {
@@ -254,7 +261,11 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     },
     setScope(definitionId?: string): void {
       const next = typeof definitionId === 'string' && definitionId.length > 0 ? definitionId : undefined;
-      if (next === scopeDefinitionId) return;
+      matchHighlightIds = EMPTY_MATCH_IDS;
+      if (next === scopeDefinitionId) {
+        if (mounted) bridge?.update(canvas, selection, focusTarget(), matchHighlightIds);
+        return;
+      }
       scopeDefinitionId = next;
       selection = EMPTY_SELECTION;
       focusState = {};
@@ -271,6 +282,13 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
     },
     getFocus(): FocusState {
       return focusState;
+    },
+    setMatchHighlight(ids: readonly string[]): void {
+      matchHighlightIds = new Set(ids);
+      if (mounted) bridge?.update(canvas, selection, focusTarget(), matchHighlightIds);
+    },
+    centerOn(id: string): void {
+      bridge?.focusNode(id);
     },
     isMounted(): boolean {
       return mounted;

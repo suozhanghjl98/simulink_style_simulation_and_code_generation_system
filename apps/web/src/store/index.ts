@@ -6,6 +6,7 @@ export * from './contracts';
 export * from './types';
 export * from './commands';
 export * from './gotoFrom';
+export * from './matchRefs';
 export * from './modelStore';
 export * from './ephemeralStore';
 export * from './appStore';

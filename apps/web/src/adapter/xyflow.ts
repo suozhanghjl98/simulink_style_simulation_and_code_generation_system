@@ -79,6 +79,8 @@ export interface FlowNodeData extends Record<string, unknown> {
   style?: string;
   icon?: string;
   collapsed?: boolean;
+  /** 匹配项红框高亮：未选中的对应节点输出 data-match-highlight="true" */
+  matchHighlight?: boolean;
   /** 诊断/定位聚焦：节点根节点输出 data-node-focused="true" */
   focused?: boolean;
   /** 聚焦端口名（与 port.name 匹配）：Handle/label 输出聚焦标记 */
@@ -147,6 +149,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
   const focusedPort = focused ? flow.focusedPort : undefined;
   const dragInvalid = flow.dragInvalid === true;
   const ghost = flow.ghost === true;
+  const matchHighlight = flow.matchHighlight === true;
   // selector 给出的相对锚点为准，缺失时用同一纯函数从端口签名补齐
   const anchors: Record<string, Point> = {
     ...portAnchors(ports, flow.width, flow.height),
@@ -189,6 +192,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       ...(compact ? { 'data-compact': 'true' } : {}),
       ...(thin ? { 'data-thin': 'true' } : {}),
       ...(focused ? { 'data-node-focused': 'true' } : {}),
+      ...(matchHighlight ? { 'data-match-highlight': 'true' } : {}),
       ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
       ...(ghost ? { 'data-ghost': 'true' } : {}),
     },
@@ -365,6 +369,7 @@ export function toFlowNodes(
   canvas: CanvasModel,
   selection: CanvasSelection,
   focus?: FlowFocus,
+  matchIds?: ReadonlySet<string>,
 ): FlowNode[] {
   const selected = new Set(selection.nodeIds);
   const focusedId = focus?.id;
@@ -372,6 +377,8 @@ export function toFlowNodes(
   return canvas.nodes.map((node): FlowNode => {
     const data = (node.data ?? {}) as unknown as Partial<FlowNodeData>;
     const isFocused = focusedId !== undefined && focusedId === node.id;
+    // 匹配红框只给未选中节点：选中节点保留蓝框，不叠加红框
+    const matchHighlight = matchIds?.has(node.id) === true && !selected.has(node.id);
     const blockType = data.blockType ?? data.type ?? '';
     const thin = data.thin === true || isThinBlockType(blockType);
     // 最后一道网格约束：
@@ -413,6 +420,7 @@ export function toFlowNodes(
           typeof data.portLabelsVisible === 'boolean'
             ? data.portLabelsVisible
             : data.blockType === 'Compute' || data.type === 'Compute',
+        ...(matchHighlight ? { matchHighlight: true } : {}),
         ...(isFocused ? { focused: true } : {}),
         ...(isFocused && focusedPort !== undefined && focusedPort.length > 0
           ? { focusedPort }
@@ -566,7 +574,12 @@ export function isValidFlowConnection(
 
 export interface FlowBridge {
   mount(container: unknown): void;
-  update(canvas: CanvasModel, selection: CanvasSelection, focus?: FlowFocus): void;
+  update(
+    canvas: CanvasModel,
+    selection: CanvasSelection,
+    focus?: FlowFocus,
+    matchIds?: ReadonlySet<string>,
+  ): void;
   /** 屏幕坐标 → flow 坐标（块库拖入落点）；实例未就绪/headless 时返回 undefined */
   toFlowPosition(clientX: number, clientY: number): { x: number; y: number } | undefined;
   /** 居中显示节点；实例未就绪/headless 时静默 no-op */
@@ -886,6 +899,7 @@ export function createFlowBridge(
   let latestCanvas: CanvasModel = { nodes: [], edges: [] };
   let latestSelection: CanvasSelection = { nodeIds: [], edgeIds: [] };
   let latestFocus: FlowFocus | undefined;
+  let latestMatchIds: ReadonlySet<string> | undefined;
   let dragSeq = 0;
   let activeDragToken: string | undefined;
   let reconnecting = false;
@@ -1259,7 +1273,7 @@ export function createFlowBridge(
 
   const renderFlow = (): void => {
     if (!root) return;
-    const baseNodes = toFlowNodes(latestCanvas, latestSelection, latestFocus);
+    const baseNodes = toFlowNodes(latestCanvas, latestSelection, latestFocus, latestMatchIds);
     const nodes = applyFlowDragPreview(baseNodes, dragPreviewPatches);
     // 边始终按最新合法 canvas 派生：非法拖动预览期间连接线保持冻结不更新
     const edges = toFlowEdges(latestCanvas, latestSelection);
@@ -1751,10 +1765,16 @@ export function createFlowBridge(
       }
       if (root) attachDomListeners(container as HTMLElement);
     },
-    update(canvas: CanvasModel, selection: CanvasSelection, focus?: FlowFocus): void {
+    update(
+      canvas: CanvasModel,
+      selection: CanvasSelection,
+      focus?: FlowFocus,
+      matchIds?: ReadonlySet<string>,
+    ): void {
       latestCanvas = canvas;
       latestSelection = selection;
       latestFocus = focus;
+      latestMatchIds = matchIds;
       dragPreviewPatches = undefined;
       renderFlow();
     },
@@ -1792,6 +1812,7 @@ export function createFlowBridge(
       latestCanvas = { nodes: [], edges: [] };
       latestSelection = { nodeIds: [], edgeIds: [] };
       latestFocus = undefined;
+      latestMatchIds = undefined;
       activeDragToken = undefined;
       resizing = false;
       reconnecting = false;

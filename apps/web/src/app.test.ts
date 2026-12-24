@@ -586,6 +586,8 @@ function createStubAdapter(flowPosition?: { x: number; y: number }): StubAdapter
     toFlowPosition() {
       return flowPosition;
     },
+    setMatchHighlight() {},
+    centerOn() {},
   };
 }
 

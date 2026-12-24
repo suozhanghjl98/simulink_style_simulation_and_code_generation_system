@@ -386,6 +386,28 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(source).not.toMatch(/\[\s*'[udy]',\s*'[udy]'\s*\]/);
     expect(source).toContain('flow.ports');
   });
+
+  it('CSS：匹配项红框与选中蓝框同形态，检查器匹配面板样式齐备', () => {
+    expect(css).toMatch(
+      /\.react-flow__node\.selected \.ode-block\s*\{\s*outline:\s*2px solid var\(--accent\);\s*outline-offset:\s*2px;\s*\}/,
+    );
+    expect(css).toMatch(
+      /\.react-flow__node \.ode-block\[data-match-highlight="true"\]\s*\{\s*outline:\s*2px solid #d93025;\s*outline-offset:\s*2px;\s*\}/,
+    );
+    expect(css.indexOf('.react-flow__node.selected .ode-block')).toBeLessThan(
+      css.indexOf('[data-match-highlight="true"]'),
+    );
+    for (const selector of [
+      '.match-panel {',
+      '.match-panel-title {',
+      '.match-panel-empty {',
+      '.match-item {',
+      '.match-item:hover {',
+      '.match-item-scope {',
+    ]) {
+      expect(css).toContain(selector);
+    }
+  });
 });
 
 /**
