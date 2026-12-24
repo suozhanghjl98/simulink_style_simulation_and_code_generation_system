@@ -2696,19 +2696,44 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
   );
 }
 
-/** 结果展示页：左侧波形选择树 / 中间多绘图面板 / 右侧面板设置 */
+/** 结果展示页侧栏宽度（px）：与建模页一致支持折叠为窄条 */
+const RESULTS_LEFT_DEFAULT_WIDTH = 220;
+const RESULTS_RIGHT_DEFAULT_WIDTH = 280;
+
+/** 结果展示页：左侧波形选择树 / 中间多绘图面板 / 右侧面板设置（两侧均可折叠） */
 function ResultsPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const plotServices = { scope: services.scope, plotWorkspace: services.plotWorkspace };
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
   return createElement(
     'main',
-    { className: 'page page-results', 'data-testid': 'page-results' },
-    createElement(
-      'section',
-      { className: 'panel scope-sidebar' },
-      createElement('h2', { className: 'panel-title' }, '波形选择'),
-      createElement(ScopeSidebar, { services: plotServices }),
-    ),
+    {
+      className: 'page page-results',
+      'data-testid': 'page-results',
+      style: {
+        gridTemplateColumns: `${String(leftCollapsed ? MODEL_PANEL_RAIL_WIDTH : RESULTS_LEFT_DEFAULT_WIDTH)}px minmax(420px, 1fr) ${String(rightCollapsed ? MODEL_PANEL_RAIL_WIDTH : RESULTS_RIGHT_DEFAULT_WIDTH)}px`,
+      },
+    },
+    leftCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '波形选择',
+          expandLabel: '展开波形选择',
+          testId: 'expand-results-left-panel-button',
+          onExpand: () => setLeftCollapsed(false),
+        })
+      : createElement(
+          'section',
+          { className: 'panel scope-sidebar' },
+          createElement(CollapsiblePanelHead, {
+            title: '波形选择',
+            arrow: '«',
+            collapseLabel: '折叠波形选择',
+            testId: 'collapse-results-left-panel-button',
+            onCollapse: () => setLeftCollapsed(true),
+          }),
+          createElement(ScopeSidebar, { services: plotServices }),
+        ),
     createElement(
       'section',
       { className: 'panel scope-main' },
@@ -2724,12 +2749,25 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
         '每个绘图面板独立选择曲线与样式；工具条支持框选放大、单轴放大、拖动平移与重置缩放。新帧只追加数据，不重置手动缩放视图。',
       ),
     ),
-    createElement(
-      'section',
-      { className: 'panel scope-settings' },
-      createElement('h2', { className: 'panel-title' }, '面板设置'),
-      createElement(PanelSettings, { services: plotServices }),
-    ),
+    rightCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '面板设置',
+          expandLabel: '展开面板设置',
+          testId: 'expand-results-right-panel-button',
+          onExpand: () => setRightCollapsed(false),
+        })
+      : createElement(
+          'section',
+          { className: 'panel scope-settings' },
+          createElement(CollapsiblePanelHead, {
+            title: '面板设置',
+            arrow: '»',
+            collapseLabel: '折叠面板设置',
+            testId: 'collapse-results-right-panel-button',
+            onCollapse: () => setRightCollapsed(true),
+          }),
+          createElement(PanelSettings, { services: plotServices }),
+        ),
   );
 }
 

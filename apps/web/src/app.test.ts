@@ -430,6 +430,43 @@ describe('T27 装配层接线', () => {
       await dispose();
     }
   });
+
+  it('结果展示页两侧可折叠为窄条并重新展开，不影响绘图状态', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    try {
+      await act(async () => { app.route.set('results'); });
+      const page = q<HTMLElement>('[data-testid="page-results"]');
+      expect(q('[data-testid="collapse-results-left-panel-button"]')?.textContent).toBe('«');
+      expect(q('[data-testid="collapse-results-right-panel-button"]')?.textContent).toBe('»');
+      expect(page?.style.gridTemplateColumns).toContain('220px');
+      expect(page?.style.gridTemplateColumns).toContain('280px');
+
+      // 折叠左侧波形选择
+      await fireClick(q('[data-testid="collapse-results-left-panel-button"]'));
+      expect(q('[data-testid="scope-tree"]')).toBeNull();
+      expect(q('[data-testid="expand-results-left-panel-button"]')?.textContent).toBe('波形选择');
+      expect(page?.style.gridTemplateColumns).toContain('28px');
+      expect(q('[data-testid="scope-host"]')).not.toBeNull();
+      expect(app.plotWorkspace.getActivePanel().curves).toHaveLength(3);
+
+      // 折叠右侧面板设置
+      await fireClick(q('[data-testid="collapse-results-right-panel-button"]'));
+      expect(q('[data-testid="panel-settings"]')).toBeNull();
+      expect(q('[data-testid="expand-results-right-panel-button"]')?.textContent).toBe('面板设置');
+
+      // 分别重新展开
+      await fireClick(q('[data-testid="expand-results-left-panel-button"]'));
+      expect(q('[data-testid="scope-tree"]')).not.toBeNull();
+      expect(page?.style.gridTemplateColumns).toContain('220px');
+      await fireClick(q('[data-testid="expand-results-right-panel-button"]'));
+      expect(q('[data-testid="panel-settings"]')).not.toBeNull();
+      expect(page?.style.gridTemplateColumns).toContain('280px');
+      expect(app.plotWorkspace.getActivePanel().curves).toHaveLength(3);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
 });
 
 /* ------------------------- P0 建模页装配行为自测 ------------------------- */
