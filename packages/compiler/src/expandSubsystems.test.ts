@@ -525,6 +525,40 @@ describe('展开与直接建模的编译等价性', () => {
     expect(a.executable?.probes.length).toBe(b.executable?.probes.length);
   });
 
+  it('接口标签 order 仅影响封装显示排序，不改变编译产物；非法 order 报 E_PARAM', () => {
+    const make = (inOrder?: number, outOrder?: number) =>
+      baseSemantic({
+        blocks: [
+          compute('src', 'def f(u):\n    return add(u, 1)'),
+          { id: 'sub', type: 'Subsystem', params: { definition: 'd' } },
+          compute('dst', 'def f(u):\n    return u'),
+        ],
+        lines: [line('r1', 'src', 'y', 'sub', 'in1'), line('r2', 'sub', 'out1', 'dst', 'u')],
+        subsystems: {
+          d: {
+            blocks: [
+              inport('i1', 'in1', inOrder),
+              compute('g', 'def f(u):\n    return mul(u, 2)'),
+              outport('o1', 'out1', outOrder),
+            ],
+            lines: [line('l1', 'i1', 'y', 'g', 'u'), line('l2', 'g', 'y', 'o1', 'u')],
+          },
+        },
+      });
+    const base = make();
+    const reordered = make(2, 3);
+    expect(expandOk(reordered)).toEqual(expandOk(base));
+    const a = compile(base, { cache: false });
+    const b = compile(reordered, { cache: false });
+    expect(a.ok && b.ok).toBe(true);
+    expect(b.computePlan).toEqual(a.computePlan);
+    expect(b.executable).toEqual(a.executable);
+    const invalid = make(0);
+    const v = validate(invalid, compilerRegistry.blocks);
+    expect(v.ok).toBe(false);
+    expect(v.diagnostics.some((d) => d.code === 'E_PARAM' && d.path.includes('/order'))).toBe(true);
+  });
+
   it('编译器语义哈希纳入子模块：修改内部参数改变哈希，视图扰动不改变哈希', () => {
     const wrapped = baseSemantic({
       blocks: [

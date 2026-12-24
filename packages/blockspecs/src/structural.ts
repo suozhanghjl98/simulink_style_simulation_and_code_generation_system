@@ -17,7 +17,15 @@ const LABEL_NAME_PROPERTY: JsonSchema = {
   minLength: 1,
 };
 
-/** Inport 参数：端口名称 + 可设置的接口数据类型（组件代码生成目标内必填） */
+/** 封装端口显示顺序：数值越小越靠前；未设置排在已设置之后，同值按块 ID 稳定裁决 */
+const PORT_ORDER_PROPERTY: JsonSchema = {
+  title: '端口排序',
+  description: '在子模块封装上显示的输入/输出节点顺序（正整数，数值越小越靠前）',
+  type: 'integer',
+  minimum: 1,
+};
+
+/** Inport 参数：端口名称 + 可设置的接口数据类型（组件代码生成目标内必填）+ 封装显示顺序 */
 const INPORT_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
   title: '输入标签参数',
@@ -29,18 +37,20 @@ const INPORT_PARAMS: JsonSchema = {
       description: '接口端口数据类型；组件代码生成目标内必填',
       default: 'defaultFloat',
     },
+    order: PORT_ORDER_PROPERTY,
   },
   required: ['name'],
   additionalProperties: false,
 };
 
-/** Outport 参数：仅端口名称（输出类型由上游驱动信号推断，不需要 dtype） */
+/** Outport 参数：端口名称 + 封装显示顺序（输出类型由上游驱动信号推断，不需要 dtype） */
 const OUTPORT_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
   title: '输出标签参数',
   type: 'object',
   properties: {
     name: LABEL_NAME_PROPERTY,
+    order: PORT_ORDER_PROPERTY,
   },
   required: ['name'],
   additionalProperties: false,

@@ -350,6 +350,19 @@ function structuralBlockDiagnostics(
       ),
     );
   }
+  if (params.order !== undefined) {
+    const order = params.order;
+    if (typeof order !== 'number' || !Number.isInteger(order) || order < 1) {
+      out.push(
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${append(base, 'params')}/order 端口排序必须为正整数`,
+          `${append(base, 'params')}/order`,
+          origin,
+        ),
+      );
+    }
+  }
   return out;
 }
 

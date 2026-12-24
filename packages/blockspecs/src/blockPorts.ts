@@ -4,7 +4,7 @@
  * - 普通块：沿用 portsForBlock（Compute 由函数体派生，其余取 BlockSpec.ports）；
  * - Inport：固定一个输出端口；Outport：固定一个输入端口；
  * - Subsystem：端口由目标定义内 Inport/Outport 标签的 params.name 动态派生，
- *   按块 ID 稳定排序。
+ *   按 params.order（显示序号，未设置排最后）、块 ID 稳定排序。
  *
  * 本模块为纯函数，不引入任何状态或几何字段。
  */
@@ -40,7 +40,17 @@ export function portLabelName(block: SemanticBlock | undefined): string {
   return typeof params.name === 'string' ? params.name.trim() : '';
 }
 
+/** 读取标签在子模块封装上的显示序号；未设置或非法时返回 undefined（排在已设置之后） */
+export function portLabelOrder(block: SemanticBlock | undefined): number | undefined {
+  const params = isRecord(block?.params) ? block.params : {};
+  const raw = params.order;
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : undefined;
+}
+
 function compareLabels(a: SubsystemLabel, b: SubsystemLabel): number {
+  const ao = portLabelOrder(a.block) ?? Number.MAX_SAFE_INTEGER;
+  const bo = portLabelOrder(b.block) ?? Number.MAX_SAFE_INTEGER;
+  if (ao !== bo) return ao < bo ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
@@ -59,12 +69,12 @@ function collectLabels(
   return labels;
 }
 
-/** 定义内输入标签（父级输入端口来源），按块 ID 稳定排序 */
+/** 定义内输入标签（父级输入端口来源），按显示序号、块 ID 稳定排序 */
 export function subsystemInputLabels(def: SubsystemDef | undefined): SubsystemLabel[] {
   return collectLabels(def, 'Inport');
 }
 
-/** 定义内输出标签（父级输出端口来源），按块 ID 稳定排序 */
+/** 定义内输出标签（父级输出端口来源），按显示序号、块 ID 稳定排序 */
 export function subsystemOutputLabels(def: SubsystemDef | undefined): SubsystemLabel[] {
   return collectLabels(def, 'Outport');
 }

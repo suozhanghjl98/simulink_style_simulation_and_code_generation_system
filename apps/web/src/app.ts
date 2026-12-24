@@ -2622,7 +2622,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   );
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const portLabelInputRef = useRef<HTMLInputElement | null>(null);
   const gotoTagInputRef = useRef<HTMLInputElement | null>(null);
   /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
   const formFieldsRef = useRef<readonly string[] | null>(null);
@@ -2633,7 +2632,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     ? projection.blocks.find((item) => item.id === blockId)
     : undefined;
   const spec = block ? services.registry.get(String(block.type)) : undefined;
-  const isPortLabel = block?.type === 'Inport' || block?.type === 'Outport';
   const isSubsystemBlock = block?.type === 'Subsystem';
   const isGotoBlock = block?.type === 'Goto';
   const gotoTag =
@@ -2659,10 +2657,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     ? projection.view?.nodes?.find((node) => node.id === blockId)
     : undefined;
   const label = viewNode?.label ?? '';
-  const portLabelName =
-    block && isPortLabel && typeof (block.params as Record<string, unknown>)?.name === 'string'
-      ? String((block.params as Record<string, unknown>).name)
-      : '';
   const portLabelsVisible = block
     ? typeof viewNode?.portLabelsVisible === 'boolean'
       ? viewNode.portLabelsVisible
@@ -2673,14 +2667,12 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   const latest = useRef<{
     params: Record<string, unknown>;
     label: string;
-    portLabelName: string;
     gotoTag: string;
     hasBlock: boolean;
     appearance: typeof appearance;
   }>({
     params: {},
     label: '',
-    portLabelName: '',
     gotoTag: '',
     hasBlock: false,
     appearance: undefined,
@@ -2688,7 +2680,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   latest.current = {
     params: block?.params ?? {},
     label,
-    portLabelName,
     gotoTag,
     hasBlock: block !== undefined,
     appearance,
@@ -2758,16 +2749,23 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     host.removeAttribute('data-empty');
     outerRef.current?.removeAttribute('data-empty');
     const scopeField = defId !== undefined ? { scope: defId } : {};
-    // 接口标签：name 走专用原子命令（重命名同步更新父级连线、重名校验提示），
-    // 因此表单不重复渲染 name；Inport 仅保留可设置的 dtype，Outport 类型由上游推断故无字段；
+    // 接口标签：name 作为普通表单字段放入「输入/输出标签参数」，但提交仍走专用原子命令
+    // （重命名同步更新父级连线、重名校验提示）；Inport 另保留 dtype（Outport 类型由上游推断故无该字段），
+    // 两者均提供 order 设置项以控制子模块封装上显示端口的排序；
     // Subsystem 的 definition 是内部引用，不暴露为可编辑设置。
     const isLabelBlock = block?.type === 'Inport' || block?.type === 'Outport';
     const isSubsystemBlock = block?.type === 'Subsystem';
     const isGotoBlock = block?.type === 'Goto';
     const labelProperties: Record<string, JsonSchema> =
-      block?.type === 'Inport' && spec?.params.properties?.dtype !== undefined
-        ? { dtype: spec.params.properties.dtype }
+      isLabelBlock && spec?.params.properties?.name !== undefined
+        ? { name: spec.params.properties.name }
         : {};
+    if (block?.type === 'Inport' && spec?.params.properties?.dtype !== undefined) {
+      labelProperties.dtype = spec.params.properties.dtype;
+    }
+    if (spec?.params.properties?.order !== undefined) {
+      labelProperties.order = spec.params.properties.order;
+    }
     const subsystemProperties: Record<string, JsonSchema> =
       isSubsystemBlock && subsystemParamSchema !== undefined
         ? { parameterValues: subsystemParamSchema }
@@ -2832,8 +2830,27 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           const payload = (cmd.payload ?? {}) as Record<string, unknown>;
           const params = (payload.params ?? {}) as Record<string, unknown>;
           const nextName = typeof params.name === 'string' ? params.name : undefined;
-          if (nextName !== undefined) {
-            services.renamePortLabel(blockId, nextName);
+          const currentName = String(latest.current.params.name ?? '');
+          if (nextName !== undefined && nextName !== currentName) {
+            const ok = services.renamePortLabel(blockId, nextName);
+            const rest = { ...params };
+            delete rest.name;
+            if (Object.keys(rest).length > 0) {
+              services.store.dispatch({
+                ...cmd,
+                payload: { blockId, params: rest },
+                ...scopeField,
+              });
+            }
+            // 非法/重名未改 store，或仅去掉首尾空白后与原值相同：回写权威参数，避免表单停留在非法值
+            if (!ok || nextName.trim() === currentName) {
+              const authoritative = pickFormFields(
+                { ...latest.current.params },
+                formFieldsRef.current,
+              );
+              // 直接回写 paramPanel，绕过 Inspector 层的 lastParams 同值去重（store 未变）
+              queueMicrotask(() => services.holder.inspector?.paramPanel.setParams(authoritative));
+            }
             return;
           }
         }
@@ -2909,30 +2926,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       info.textContent = `子模块定义：${typeof definition === 'string' ? definition : ''}`;
       inspector.element.appendChild(info);
     }
-    if (isLabelBlock) {
-      const doc = services.document;
-      const field = doc.createElement('label');
-      field.setAttribute('data-testid', 'port-label-field');
-      field.textContent = '端口名称';
-      const input = doc.createElement('input');
-      input.type = 'text';
-      input.setAttribute('data-testid', 'port-label-input');
-      input.setAttribute('name', 'portName');
-      input.placeholder = 'in1';
-      input.value = snapshot.portLabelName;
-      input.addEventListener('input', () => {
-        const trimmed = input.value.trim();
-        const ok = services.renamePortLabel(blockId, input.value);
-        if (!ok) {
-          input.value = latest.current.portLabelName;
-        } else if (trimmed !== input.value) {
-          input.value = trimmed;
-        }
-      });
-      field.appendChild(input);
-      inspector.element.appendChild(field);
-      portLabelInputRef.current = input;
-    }
     if (isGotoBlock) {
       const doc = services.document;
       const field = doc.createElement('label');
@@ -2992,7 +2985,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     host.appendChild(inspector.element);
     services.holder.inspector = inspector;
     return () => {
-      portLabelInputRef.current = null;
       gotoTagInputRef.current = null;
       const pendingRequest = gotoRenameStore.getState().request;
       if (pendingRequest?.blockId === blockId) {
@@ -3034,15 +3026,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (!inspector || !blockId) return;
     inspector.setAppearance(appearance);
   }, [services, blockId, appearance]);
-
-  // 外部回写接口标签名称（撤销/重做/原子重命名后同步输入框；聚焦时不打断输入）
-  useEffect(() => {
-    const input = portLabelInputRef.current;
-    if (!input || !isPortLabel) return;
-    if (input.value !== portLabelName && services.document.activeElement !== input) {
-      input.value = portLabelName;
-    }
-  }, [services, isPortLabel, portLabelName]);
 
   // 外部回写 Goto 标签名称（撤销/重做/同步改名后同步输入框；聚焦时不打断输入）
   useEffect(() => {

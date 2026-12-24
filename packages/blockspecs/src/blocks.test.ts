@@ -291,17 +291,21 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(FROM_SPEC, { tag: 'T', scope: 'global' }).valid).toBe(false);
   });
 
-  it('接口标签参数：Inport 仅 name + 可设置 dtype（默认 defaultFloat），Outport 仅 name；均无 order/dtype 冗余', () => {
-    expect(Object.keys(INPORT_SPEC.params.properties ?? {})).toEqual(['name', 'dtype']);
+  it('接口标签参数：两者均支持封装显示顺序 order，Inport 另有 dtype（默认 defaultFloat），Outport 无 dtype', () => {
+    expect(Object.keys(INPORT_SPEC.params.properties ?? {})).toEqual(['name', 'dtype', 'order']);
     expect(INPORT_SPEC.params.properties?.dtype).toMatchObject({ default: 'defaultFloat' });
+    expect(INPORT_SPEC.params.properties?.order).toMatchObject({ type: 'integer', minimum: 1 });
     expect(validateBlockParams(INPORT_SPEC, { name: 'x' }).valid).toBe(true);
     expect(validateBlockParams(INPORT_SPEC, { name: 'x', dtype: 'defaultInt' }).valid).toBe(true);
-    expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 1 }).valid).toBe(false);
+    expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 1 }).valid).toBe(true);
+    expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 0 }).valid).toBe(false);
 
-    expect(Object.keys(OUTPORT_SPEC.params.properties ?? {})).toEqual(['name']);
+    expect(Object.keys(OUTPORT_SPEC.params.properties ?? {})).toEqual(['name', 'order']);
+    expect(OUTPORT_SPEC.params.properties?.order).toMatchObject({ type: 'integer', minimum: 1 });
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y' }).valid).toBe(true);
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', dtype: 'defaultFloat' }).valid).toBe(false);
-    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 1 }).valid).toBe(false);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 2 }).valid).toBe(true);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 0 }).valid).toBe(false);
   });
 
   it('默认模块 displayName：func / ∫ / ZOH / 1/z（不改内部 id）', () => {

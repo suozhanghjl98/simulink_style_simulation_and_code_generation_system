@@ -47,6 +47,35 @@ describe('resolveBlockPorts', () => {
     expect(subsystemPorts(def)).toEqual(ports);
   });
 
+  it('封装端口按 params.order 升序排列；未设置排在已设置之后，同值按块 ID 稳定裁决', () => {
+    const def: SubsystemDef = {
+      blocks: [
+        { id: 'i3', type: 'Inport', params: { name: 'c' } },
+        { id: 'i2', type: 'Inport', params: { name: 'b', order: 2 } },
+        { id: 'i1', type: 'Inport', params: { name: 'a', order: 1 } },
+        { id: 'i4', type: 'Inport', params: { name: 'd', order: 2 } },
+        { id: 'i5', type: 'Inport', params: { name: 'e', order: 0 } },
+        { id: 'o2', type: 'Outport', params: { name: 'q' } },
+        { id: 'o1', type: 'Outport', params: { name: 'p', order: 1 } },
+        { id: 'o3', type: 'Outport', params: { name: 'r', order: 1 } },
+      ],
+      lines: [],
+    };
+    const ports = subsystemPorts(def);
+    expect(ports).toEqual([
+      { name: 'a', direction: 'in', type: 'real' },
+      { name: 'b', direction: 'in', type: 'real' },
+      { name: 'd', direction: 'in', type: 'real' },
+      // order=0 不满足 Schema（minimum 1），按未设置处理，与 c 同按块 ID 排序
+      { name: 'c', direction: 'in', type: 'real' },
+      { name: 'e', direction: 'in', type: 'real' },
+      { name: 'p', direction: 'out', type: 'real' },
+      { name: 'r', direction: 'out', type: 'real' },
+      { name: 'q', direction: 'out', type: 'real' },
+    ]);
+    expect(resolveBlockPorts({ id: 'sub', type: 'Subsystem', params: { definition: 'd' } }, semanticWith(def), blockRegistry)).toEqual(ports);
+  });
+
   it('Inport 固定输出端口 y，Outport 固定输入端口 u（标签名不改变端口名）', () => {
     const semantic = semanticWith({ blocks: [], lines: [] });
     const inBlock: SemanticBlock = { id: 'i', type: 'Inport', params: { name: 'anything' } };

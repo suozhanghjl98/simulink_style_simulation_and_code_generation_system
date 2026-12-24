@@ -35,7 +35,7 @@ export interface PaletteProps {
   onDragStart?: (spec: BlockSpec) => void;
   /** 当前是否处于子模块作用域：仅在子模块内显示“子模块接口”分组（Inport/Outport 标签） */
   interfaceScope?: boolean;
-  /** 子模块作用域中点击/双击接口标签条目（Inport / Outport） */
+  /** 子模块作用域中双击接口标签条目（Inport / Outport） */
   onAddInterface?: (spec: BlockSpec) => void;
 }
 
