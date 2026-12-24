@@ -67,6 +67,6 @@ export interface InspectorOptions {
   defaultAppearance?: NodeAppearance;
   /** 提供时显示“外观”颜色设置；只回调外部写入 view，不自行改语义 */
   onAppearanceChange?: (appearance: NodeAppearance | undefined) => void;
-  /** 外部脚本文件模式下，从服务端工作区路径载入脚本内容 */
-  loadScriptFile?: (path: string) => Promise<string>;
+  /** 外部脚本文件模式下，从服务端工作区路径载入脚本内容；返回解析后的相对路径与内容 */
+  loadScriptFile?: (path: string) => Promise<{ path: string; content: string }>;
 }

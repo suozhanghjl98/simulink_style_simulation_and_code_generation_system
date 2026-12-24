@@ -5,7 +5,7 @@
  * 分层约束：不做数值积分、不做语义计算；编译器与求解器经注入口驱动，
  * 编译请求只提交 semanticHash（cacheKey 由 compilerCacheKey 派生）。
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Duplex } from 'node:stream';
@@ -156,6 +156,48 @@ export interface ScriptFileResolution {
   relative: string;
 }
 
+const MAX_SCRIPT_SEARCH_DEPTH = 2;
+const MAX_SCRIPT_SEARCH_ENTRIES = 200;
+const MAX_SCRIPT_CANDIDATES = 20;
+const SCRIPT_SEARCH_IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.workbuddy']);
+
+/**
+ * 裸文件名在 scriptRoot 浅层子目录中的唯一匹配解析。
+ * 文件选择器只暴露 File.name（不含相对目录），需据此找回工作区相对路径。
+ */
+export async function findScriptFileCandidates(
+  root: string,
+  basename: string,
+  maxDepth = MAX_SCRIPT_SEARCH_DEPTH,
+): Promise<string[]> {
+  const base = path.resolve(root);
+  const candidates: string[] = [];
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (candidates.length >= MAX_SCRIPT_CANDIDATES) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries.slice(0, MAX_SCRIPT_SEARCH_ENTRIES)) {
+      if (candidates.length >= MAX_SCRIPT_CANDIDATES) break;
+      if (entry.isDirectory()) {
+        if (depth >= maxDepth || entry.name.startsWith('.') || SCRIPT_SEARCH_IGNORED_DIRS.has(entry.name)) continue;
+        await walk(path.join(dir, entry.name), depth + 1);
+      } else if (
+        entry.isFile() &&
+        entry.name === basename &&
+        resolveScriptFilePath(base, path.relative(base, path.join(dir, entry.name)))
+      ) {
+        candidates.push(path.relative(base, path.join(dir, entry.name)).split(path.sep).join('/'));
+      }
+    }
+  };
+  await walk(base, 0);
+  return candidates.sort();
+}
+
 /** 把用户提供的相对路径限制在 scriptRoot 内的 .py/.txt 文本文件；拒绝绝对路径与 .. 穿越 */
 export function resolveScriptFilePath(root: string, requested: string): ScriptFileResolution | undefined {
   const normalized = requested.trim().replace(/\\/g, '/');
@@ -302,23 +344,40 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
   /** 检查器「外部脚本文件」：从 scriptRoot 内读取 .py/.txt 文本；拒绝绝对路径与穿越 */
   app.get<{ Querystring: { path?: string } }>('/api/script-file', async (request, reply) => {
     const requested = request.query.path ?? '';
-    const resolved = resolveScriptFilePath(options.scriptRoot ?? process.cwd(), requested);
+    const root = options.scriptRoot ?? process.cwd();
+    const resolved = resolveScriptFilePath(root, requested);
     if (!resolved) {
       return reply.code(400).send({ error: 'invalid script file path' });
     }
-    try {
-      const content = await readFile(resolved.fullPath, 'utf8');
-      if (Buffer.byteLength(content, 'utf8') > MAX_SCRIPT_FILE_BYTES) {
-        return reply.code(413).send({ error: 'script file too large' });
+    const readScript = async (fullPath: string, relative: string) => {
+      try {
+        const content = await readFile(fullPath, 'utf8');
+        if (Buffer.byteLength(content, 'utf8') > MAX_SCRIPT_FILE_BYTES) {
+          return reply.code(413).send({ error: 'script file too large' });
+        }
+        return { path: relative, content };
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || code === 'EISDIR') return undefined;
+        return reply.code(500).send({ error: error instanceof Error ? error.message : String(error) });
       }
-      return { path: resolved.relative, content };
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT' || code === 'EISDIR') {
-        return reply.code(404).send({ error: 'script file not found' });
+    };
+    const direct = await readScript(resolved.fullPath, resolved.relative);
+    if (direct !== undefined) return direct;
+
+    // 裸文件名未直接命中根目录时，在浅层子目录查找唯一匹配并回传真实相对路径
+    if (!resolved.relative.includes('/')) {
+      const candidates = await findScriptFileCandidates(root, resolved.relative);
+      if (candidates.length === 1) {
+        const found = candidates[0];
+        const resolvedMatch = await readScript(path.resolve(root, found), found);
+        if (resolvedMatch !== undefined) return resolvedMatch;
       }
-      return reply.code(500).send({ error: error instanceof Error ? error.message : String(error) });
+      if (candidates.length > 1) {
+        return reply.code(409).send({ error: 'ambiguous script file path', candidates });
+      }
     }
+    return reply.code(404).send({ error: 'script file not found' });
   });
 
   app.put<{ Params: { id: string }; Body: ModelDocument }>('/models/:id', async (request, reply) => {

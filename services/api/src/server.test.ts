@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -668,5 +668,30 @@ describe('检查器语法检查与脚本文件读取端点', () => {
     }
     expect(resolveScriptFilePath(root, 'funcs/../pi.py')).toBeUndefined();
     expect(resolveScriptFilePath(root, 'funcs/pi.py')?.relative.replace(/\\/g, '/')).toBe('funcs/pi.py');
+  });
+
+  it('GET /api/script-file 裸文件名解析唯一子目录路径，歧义返回 409 候选', async () => {
+    const root = newTempDir();
+    mkdirSync(path.join(root, 'examples'), { recursive: true });
+    mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    writeFileSync(path.join(root, 'examples', 'demo-odepy-script.py'), 'def f(u):\n    return u\n');
+    server = await createApiServer({ libraryDir: newTempDir(), scriptRoot: root });
+    const app = server.app;
+
+    const ok = await app.inject({ method: 'GET', url: '/api/script-file?path=demo-odepy-script.py' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ path: 'examples/demo-odepy-script.py', content: 'def f(u):\n    return u\n' });
+
+    const byFullPath = await app.inject({ method: 'GET', url: '/api/script-file?path=examples/demo-odepy-script.py' });
+    expect(byFullPath.statusCode).toBe(200);
+    expect(byFullPath.json()).toEqual(ok.json());
+
+    writeFileSync(path.join(root, 'scripts', 'demo-odepy-script.py'), 'def f(u):\n    return -u\n');
+    const ambiguous = await app.inject({ method: 'GET', url: '/api/script-file?path=demo-odepy-script.py' });
+    expect(ambiguous.statusCode).toBe(409);
+    expect(ambiguous.json().candidates).toEqual(['examples/demo-odepy-script.py', 'scripts/demo-odepy-script.py']);
+
+    const missing = await app.inject({ method: 'GET', url: '/api/script-file?path=missing.py' });
+    expect(missing.statusCode).toBe(404);
   });
 });

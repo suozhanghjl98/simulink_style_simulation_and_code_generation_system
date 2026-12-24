@@ -26,8 +26,8 @@ export interface BodyEditorOptions {
   onBodySourceChange?: (source: 'inline' | 'file') => void;
   /** 外部脚本文件路径变更回调（由外部写语义） */
   onScriptFileChange?: (path: string) => void;
-  /** 从服务端工作区路径载入脚本内容 */
-  loadScriptFile?: (path: string) => Promise<string>;
+  /** 从服务端工作区路径载入脚本内容，并回传解析后的相对路径 */
+  loadScriptFile?: (path: string) => Promise<{ path: string; content: string }>;
 }
 
 export interface BodyEditor {
@@ -348,16 +348,34 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
     onInput();
   };
 
+  const syncScriptFilePath = (nextPath: string): void => {
+    if (fileInput.value === nextPath) return;
+    fileInput.value = nextPath;
+    options.onScriptFileChange?.(nextPath);
+  };
+
   const onFileInputChange = (): void => {
     const file = nativeFileInput.files?.[0];
     nativeFileInput.value = '';
     if (!file) return;
     void Promise.resolve(readFileText(file)).then(
-      (content) => {
+      async (content) => {
         if (disposed) return;
-        fileInput.value = file.name;
-        options.onScriptFileChange?.(file.name);
+        // 浏览器 File API 不暴露目录，尝试由服务端按裸文件名找回工作区相对路径
+        let path = file.name;
+        if (options.loadScriptFile) {
+          try {
+            const resolved = await options.loadScriptFile(file.name);
+            if (disposed) return;
+            path = resolved.path || file.name;
+          } catch {
+            // 本地文件不在工作区可解析范围内，保留文件名（内容已直接载入）
+          }
+        }
+        if (disposed) return;
+        syncScriptFilePath(path);
         applyLoadedBody(content);
+        showStatus(`已载入 ${path}`, 'ok');
       },
       (error: unknown) => {
         if (disposed) return;
@@ -378,10 +396,11 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
     }
     showStatus(`正在载入 ${path} ...`, 'pending');
     void Promise.resolve(options.loadScriptFile(path)).then(
-      (content) => {
+      (result) => {
         if (disposed) return;
-        applyLoadedBody(content);
-        showStatus(`已载入 ${path}`, 'ok');
+        syncScriptFilePath(result.path || path);
+        applyLoadedBody(result.content);
+        showStatus(`已载入 ${result.path || path}`, 'ok');
       },
       (error: unknown) => {
         if (disposed) return;

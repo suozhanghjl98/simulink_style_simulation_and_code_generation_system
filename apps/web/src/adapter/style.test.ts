@@ -1068,6 +1068,10 @@ describe('模块外观颜色', () => {
     expect(bodyInput).toContain('flex: 1 1 auto');
     expect(bodyInput).not.toContain('max-height:');
     expect(bodyInput).toContain('font: 12px\/18px');
+    const nativeHost = html.match(/\.inspector-host \.inspector-native-host \{([^}]*)\}/)?.[1] ?? '';
+    expect(nativeHost).toContain('flex: 1 1 auto');
+    expect(nativeHost).toContain('min-height: 0');
+    expect(nativeHost).toContain('display: flex');
     const codeWrap = html.match(/\.inspector-host \.body-code-wrap \{([^}]*)\}/)?.[1] ?? '';
     expect(codeWrap).toContain('flex: 1 1 auto');
     expect(html).toContain('.inspector-host .body-line-measure {');

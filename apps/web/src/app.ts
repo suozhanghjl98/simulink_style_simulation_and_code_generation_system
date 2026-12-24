@@ -2553,11 +2553,11 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
         },
       },
       loadScriptFile: async (path) => {
-        const payload = await inspectorApiFetch<{ content?: string }>(
+        const payload = await inspectorApiFetch<{ path?: string; content?: string }>(
           `/api/script-file?path=${encodeURIComponent(path)}`,
         );
         if (typeof payload.content !== 'string') throw new Error('响应未包含脚本内容');
-        return payload.content;
+        return { path: typeof payload.path === 'string' ? payload.path : path, content: payload.content };
       },
     });
     if (isSubsystemBlock) {

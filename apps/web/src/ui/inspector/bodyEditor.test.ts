@@ -218,8 +218,8 @@ describe('createBodyEditor', () => {
       onBodySourceChange: (source) => sources.push(source),
       onScriptFileChange: (path) => paths.push(path),
       loadScriptFile: async (path) => {
-        if (path !== 'funcs/pi.py') throw new Error('文件不存在');
-        return 'def f(u):\n    return mul(u, 2)';
+        if (path !== 'funcs/pi.py' && path !== 'pi.py') throw new Error('文件不存在');
+        return { path: 'funcs/pi.py', content: 'def f(u):\n    return mul(u, 2)' };
       },
     });
     const select = editor.element.querySelector('[data-testid="body-source-select"]') as HTMLSelectElement;
@@ -287,6 +287,40 @@ describe('createBodyEditor', () => {
     expect(item.textContent).toContain('意外的符号');
     item.click();
     expect(editor.highlight.getAttribute('data-offset')).toBe('10:13');
+    editor.dispose();
+  });
+
+  it('裸文件名载入后回写解析出的工作区相对路径，选择本地文件同样同步路径', async () => {
+    const paths: string[] = [];
+    const editor = createBodyEditor({
+      blockId: 'c1',
+      body: '',
+      bodySource: 'file',
+      dispatch: () => {},
+      onScriptFileChange: (path) => paths.push(path),
+      loadScriptFile: async (path) => {
+        if (path !== 'pi.py') throw new Error('文件不存在');
+        return { path: 'examples/pi.py', content: 'def f(u):\n    return mul(u, 2)' };
+      },
+    });
+    const fileInput = editor.element.querySelector('[data-testid="body-script-file"]') as HTMLInputElement;
+    const loadButton = editor.element.querySelector('[data-testid="body-script-load"]') as HTMLButtonElement;
+    const status = editor.element.querySelector('[data-testid="body-syntax-status"]') as HTMLElement;
+
+    fileInput.value = 'pi.py';
+    loadButton.click();
+    await vi.waitFor(() => expect(editor.getBody()).toBe('def f(u):\n    return mul(u, 2)'));
+    expect(fileInput.value).toBe('examples/pi.py');
+    expect(paths).toEqual(['examples/pi.py']);
+    expect(status.textContent).toContain('已载入 examples/pi.py');
+
+    const nativeInput = editor.element.querySelector('[data-testid="body-script-file-input"]') as HTMLInputElement;
+    const file = new File(['def f(u):\n    return u\n'], 'pi.py', { type: 'text/x-python' });
+    Object.defineProperty(nativeInput, 'files', { value: [file], configurable: true });
+    nativeInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(editor.getBody()).toBe('def f(u):\n    return u\n'));
+    expect(fileInput.value).toBe('examples/pi.py');
+    expect(paths).toEqual(['examples/pi.py']);
     editor.dispose();
   });
 });
