@@ -5,7 +5,8 @@
  * 代码生成标志；**不含 x/y/w/h/style/color 或任何几何/颜色字段**。
  * 几何与外观完全由 ModelDocument.view / ViewDescriptor 提供。
  */
-import type { BlockSpec, JsonSchema } from '@ode/contracts';
+import type { BlockSpec, DataType, JsonSchema } from '@ode/contracts';
+import { DATA_TYPES } from '../../contracts/src/constants';
 import { checkJsonSchema, type SchemaCheckResult } from './jsonSchema';
 
 /** I1 禁止出现在任何 BlockSpec 深层对象键上的几何/颜色字段 */
@@ -31,6 +32,30 @@ const INITIAL_STATE_PROPERTY: JsonSchema = {
   title: '状态初值',
   type: 'number',
   default: 0,
+};
+
+/** 标量数据类型（9 种）；组件代码生成范围内为必填，由类型推定阶段检查 */
+export const DTYPE_PROPERTY: JsonSchema = {
+  title: '数据类型',
+  description: '标量数据类型：bool / 定宽整数 int8..uint32 / float32 / float64',
+  type: 'string',
+  enum: [...DATA_TYPES],
+};
+
+/** 类型转换目标类型 */
+export const CONVERT_TO_PROPERTY: JsonSchema = {
+  title: '目标类型',
+  description: '转换后的输出数据类型（输入可为任意标量类型，运行时显式饱和/截断转换）',
+  type: 'string',
+  enum: [...DATA_TYPES],
+};
+
+/** 类型指定锚点类型 */
+export const TYPESPEC_TYPE_PROPERTY: JsonSchema = {
+  title: '指定类型',
+  description: '把所在信号网的类型固定为该类型（恒等断言，不生成运行时代码）',
+  type: 'string',
+  enum: [...DATA_TYPES],
 };
 
 /** Integrator (1/s)：入 dx/dt、出 x，1 个连续状态；仅仿真侧，不生成目标代码 */
@@ -113,6 +138,7 @@ export const UNIT_DELAY_SPEC: BlockSpec = {
     properties: {
       ts: TS_PROPERTY,
       x0: INITIAL_STATE_PROPERTY,
+      dtype: DTYPE_PROPERTY,
     },
     required: [],
     additionalProperties: false,
@@ -193,6 +219,10 @@ export const CONSTANT_SPEC: BlockSpec = {
         description: '固定数值输出；编译期内联为字面量',
         type: 'number',
         default: 1,
+      },
+      dtype: {
+        ...DTYPE_PROPERTY,
+        description: '可选：常量数据类型；缺省时按上下文约束或 defaultInt/defaultFloat 推定',
       },
     },
     required: ['value'],
@@ -327,6 +357,87 @@ export const OBSERVER_SPEC: BlockSpec = {
   },
   computeKernel: 'observer: 记录连到 u 端口的信号，不进入计算图',
 };
+
+/**
+ * 类型指定块（TypeSpec）：单入单出，编译期恒等断言。
+ * 输入与输出信号网的类型都必须等于 params.type；不改变数值、不生成运行时代码。
+ */
+export const TYPESPEC_SPEC: BlockSpec = {
+  id: 'TypeSpec',
+  displayName: '类型指定',
+  kind: 'typespec',
+  ports: [
+    { name: 'u', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: '类型指定参数',
+    type: 'object',
+    properties: {
+      type: TYPESPEC_TYPE_PROPERTY,
+    },
+    required: ['type'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '无状态编译期类型约束：输出周期与输入源一致',
+  },
+  codegen: {
+    enabled: true,
+    role: 'type-assert',
+    template: '/* 编译期类型断言：两侧信号网必须为 params.type，不产生运行时代码 */',
+  },
+  computeKernel: 'typespec: y = u（类型断言，不改变数值）',
+};
+
+/**
+ * 类型转换块（Convert）：输入任意标量类型，输出固定为 params.to。
+ * 运行时显式值转换：转 bool 按真值；浮点转整数向零截断并饱和；整数转整数饱和；
+ * 整/布尔转浮点按 C 规则；float64→float32 就近偶数舍入。
+ */
+export const CONVERT_SPEC: BlockSpec = {
+  id: 'Convert',
+  displayName: '类型转换',
+  kind: 'convert',
+  ports: [
+    { name: 'u', direction: 'in', type: 'real' },
+    { name: 'y', direction: 'out', type: 'real' },
+  ],
+  params: {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: '类型转换参数',
+    type: 'object',
+    properties: {
+      to: CONVERT_TO_PROPERTY,
+    },
+    required: ['to'],
+    additionalProperties: false,
+  },
+  isStateElement: false,
+  stateCount: 0,
+  samplePeriod: {
+    required: false,
+    defaultAllowed: false,
+    constraint: '无状态值转换：输出周期与输入源一致',
+  },
+  codegen: {
+    enabled: true,
+    role: 'type-convert',
+    template: 'y = convert_<from>_<to>(u) /* 饱和/截断转换 */',
+  },
+  computeKernel: 'convert: y = convert(u, to)，溢出饱和、浮点转整数向零截断',
+};
+
+/** 类型系统相关块（不出现在普通块库，由隐藏注册表解析；供组件代码生成使用） */
+export const CODEGEN_TYPE_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
+  TYPESPEC_SPEC,
+  CONVERT_SPEC,
+]);
 
 /** 冻结的八类普通块定义数组（注册表单例的唯一数据源） */
 export const BLOCK_SPEC_LIST: readonly BlockSpec[] = Object.freeze([

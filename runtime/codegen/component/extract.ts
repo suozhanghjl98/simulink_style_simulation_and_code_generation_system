@@ -1,0 +1,847 @@
+/**
+ * 组件代码生成：从 semantic.config.codegen.targets 选中的根层 Subsystem
+ * 提取可生成的纯离散组件图（含嵌套子模块与 Goto/From 展平、类型标签端口）。
+ *
+ * 只做结构提取与端口连接解析；采样周期、类型推定与代码发射在后续模块。
+ * 纯函数：不修改输入 semantic，不引入全局可变状态。
+ */
+import type {
+  DataType,
+  Diagnostic,
+  Edge,
+  FunctionRegistry,
+  IRStatement,
+  Line,
+  PortRef,
+  Semantic,
+  SemanticBlock,
+  SubsystemDef,
+} from '../../../packages/contracts/src/index';
+import {
+  EXTENDED_DIAGNOSTIC_CODES,
+  DIAGNOSTIC_CODES,
+  makeDiagnostic,
+} from '../../../packages/contracts/src/index';
+import { functionRegistry as defaultFunctionRegistry } from '../../../packages/blockspecs/src/index';
+import { parseBody, type ParsedBody } from '../../../packages/compiler/src/body/index';
+import { isDataType } from './types';
+
+export const SUBSYSTEM_MAX_DEPTH = 16;
+
+export interface TargetInput {
+  name: string;
+  dtype?: DataType;
+  rawDtype?: unknown;
+  order?: number;
+  blockId: string;
+  path: string;
+}
+
+export interface TargetOutput {
+  name: string;
+  dtype?: DataType;
+  rawDtype?: unknown;
+  order?: number;
+  blockId: string;
+  path: string;
+  source: string;
+}
+
+export interface ComponentBlock {
+  id: string;
+  type: 'UnitDelay' | 'Compute' | 'Constant' | 'Convert' | 'TypeSpec';
+  params: Record<string, unknown>;
+  path: string;
+  defId: string;
+  inputPorts: string[];
+  outputPorts: string[];
+  /** 输入端口 → 源信号 ID（`in:<name>` 或 `<blockId>:<port>`） */
+  inputs: Record<string, string>;
+  /** Compute 函数体解析结果 */
+  parsed?: ParsedBody;
+  statements?: IRStatement[];
+}
+
+export interface LabelConstraint {
+  blockId: string;
+  kind: 'Inport' | 'Outport';
+  name: string;
+  dtype?: DataType;
+  rawDtype?: unknown;
+  path: string;
+  signal: string;
+}
+
+export interface ComponentGraph {
+  targetId: string;
+  targetDefId: string;
+  inputs: TargetInput[];
+  outputs: TargetOutput[];
+  blocks: ComponentBlock[];
+  constants: Record<string, number>;
+  /** 嵌套子模块接口标签的类型断言（signal 必须为 dtype） */
+  labelConstraints: LabelConstraint[];
+  warnings: Diagnostic[];
+}
+
+export interface ExtractResult {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+  graph?: ComponentGraph;
+}
+
+interface RawBlock {
+  id: string;
+  type: string;
+  params: Record<string, unknown>;
+  path: string;
+  defId: string;
+  index: number;
+}
+
+interface LabelInfo {
+  id: string;
+  kind: 'Inport' | 'Outport';
+  name: string;
+  order?: number;
+  dtype?: DataType;
+  rawDtype?: unknown;
+  path: string;
+  /** 属于目标定义本身（根边界端口） */
+  root: boolean;
+}
+
+interface SubInstance {
+  defId: string;
+  inputLabels: Map<string, string>;
+  outputLabels: Map<string, string>;
+}
+
+const SEP = '\u0000';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function endpointKey(block: string, port: string): string {
+  return `${block}${SEP}${port}`;
+}
+
+function escapePointer(token: string): string {
+  return token.replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function compareLabels(
+  a: { order?: number; blockId: string },
+  b: { order?: number; blockId: string },
+): number {
+  const ao = a.order ?? Number.POSITIVE_INFINITY;
+  const bo = b.order ?? Number.POSITIVE_INFINITY;
+  if (ao !== bo) return ao < bo ? -1 : 1;
+  return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
+}
+
+function parseOrder(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+}
+
+function parseLabelName(block: SemanticBlock): string {
+  const params = isRecord(block.params) ? block.params : {};
+  return typeof params.name === 'string' ? params.name.trim() : '';
+}
+
+/** 目标选择：返回唯一目标块与定义 ID；非法时给出 E_CODEGEN_TARGET */
+export function selectTarget(semantic: Semantic): {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+  targetId?: string;
+  defId?: string;
+  def?: SubsystemDef;
+  skipped?: boolean;
+} {
+  const diagnostics: Diagnostic[] = [];
+  const codegen = semantic.config?.codegen;
+  const rawTargets = codegen?.targets;
+  if (rawTargets === undefined) return { ok: true, diagnostics, skipped: true };
+  const path = '/semantic/config/codegen/targets';
+  if (!Array.isArray(rawTargets)) {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+        'config.codegen.targets 必须为块 ID 数组',
+        path,
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  if (rawTargets.length === 0) return { ok: true, diagnostics, skipped: true };
+  if (rawTargets.length > 1) {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+        `v1 每个模型最多允许一个代码生成目标，实际 ${rawTargets.length} 个：${rawTargets.join(', ')}`,
+        path,
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  const targetId = rawTargets[0];
+  if (typeof targetId !== 'string' || targetId === '') {
+    diagnostics.push(
+      makeDiagnostic(EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET, '代码生成目标必须为非空块 ID', path),
+    );
+    return { ok: false, diagnostics };
+  }
+  for (const key of ['defaultInt', 'defaultFloat'] as const) {
+    const value = codegen?.[key];
+    if (value === undefined) continue;
+    const valid =
+      key === 'defaultInt'
+        ? value === 'int8' || value === 'int16' || value === 'int32' || value === 'uint8' || value === 'uint16' || value === 'uint32'
+        : value === 'float32' || value === 'float64';
+    if (!valid) {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+          `config.codegen.${key} 非法取值：${String(value)}`,
+          `/semantic/config/codegen/${key}`,
+        ),
+      );
+    }
+  }
+  if (diagnostics.length > 0) return { ok: false, diagnostics };
+  const block = (semantic.blocks ?? []).find((b) => b && b.id === targetId);
+  if (!block) {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+        `代码生成目标块不存在：${targetId}`,
+        path,
+        { origin: { blockId: targetId } },
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  if (block.type !== 'Subsystem') {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+        `代码生成目标必须是根层 Subsystem 实例，${targetId} 实际为 ${String(block.type)}`,
+        path,
+        { origin: { blockId: targetId } },
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  const params = isRecord(block.params) ? block.params : {};
+  const defId = typeof params.definition === 'string' ? params.definition.trim() : '';
+  const def = defId ? semantic.subsystems?.[defId] : undefined;
+  if (!defId || !def || !Array.isArray(def.blocks) || !Array.isArray(def.lines)) {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_TARGET,
+        `代码生成目标 ${targetId} 的子模块定义缺失或非法：${defId || '(空)'}`,
+        `/semantic/subsystems/${escapePointer(defId)}`,
+        { origin: { blockId: targetId } },
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  return { ok: true, diagnostics, targetId, defId, def };
+}
+
+export interface ExtractOptions {
+  targetId: string;
+  defId: string;
+  def: SubsystemDef;
+  constants?: Record<string, number>;
+  registry?: FunctionRegistry;
+}
+
+/** 提取目标子模块定义 → 组件图；所有结构/端口问题产出可定位诊断 */
+export function extractComponentGraph(
+  semantic: Semantic,
+  options: ExtractOptions,
+): ExtractResult {
+  const diagnostics: Diagnostic[] = [];
+  const warnings: Diagnostic[] = [];
+  const registry = options.registry ?? defaultFunctionRegistry;
+  const constants: Record<string, number> = { ...(semantic.boundaries?.constants ?? {}) };
+  for (const [key, value] of Object.entries(semantic.constants ?? {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) constants[key] = value;
+  }
+  for (const [key, value] of Object.entries(options.constants ?? {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) constants[key] = value;
+  }
+
+  const labels = new Map<string, LabelInfo>();
+  const rawBlocks = new Map<string, RawBlock>();
+  const mappedLines: Line[] = [];
+  const subInstances = new Map<string, SubInstance>();
+  const stack: string[] = [];
+  let failed = false;
+
+  const diag = (
+    code: string,
+    message: string,
+    path: string,
+    blockId?: string,
+  ): void => {
+    failed = true;
+    diagnostics.push(
+      makeDiagnostic(code, message, path, blockId ? { origin: { blockId } } : {}),
+    );
+  };
+
+  const inlineDef = (def: SubsystemDef, defId: string, prefix: string): void => {
+    if (stack.length >= SUBSYSTEM_MAX_DEPTH) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+        `子模块嵌套超过上限 ${SUBSYSTEM_MAX_DEPTH}：${[...stack, defId].join(' → ')}`,
+        `/semantic/subsystems/${escapePointer(defId)}`,
+      );
+      return;
+    }
+    if (stack.includes(defId)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+        `子模块定义循环引用：${[...stack, defId].join(' → ')}`,
+        `/semantic/subsystems/${escapePointer(defId)}`,
+      );
+      return;
+    }
+    stack.push(defId);
+    const blocks = Array.isArray(def.blocks) ? def.blocks : [];
+    const lines = Array.isArray(def.lines) ? def.lines : [];
+    const localById = new Map<string, { block: SemanticBlock; index: number }>();
+    blocks.forEach((block, index) => {
+      if (!block || typeof block !== 'object') return;
+      const id = String(block.id ?? '');
+      if (id) localById.set(id, { block, index });
+    });
+
+    for (const [localId, { block, index }] of localById) {
+      const newId = `${prefix}${localId}`;
+      const path = `/semantic/subsystems/${escapePointer(defId)}/blocks/${index}`;
+      const params = isRecord(block.params) ? { ...block.params } : {};
+      const type = String(block.type);
+      if (type === 'Subsystem') {
+        const subDefId = typeof params.definition === 'string' ? params.definition.trim() : '';
+        const subDef = subDefId ? semantic.subsystems?.[subDefId] : undefined;
+        if (!subDefId || !subDef || !Array.isArray(subDef.blocks)) {
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
+            `子模块实例 ${newId} 引用了不存在的定义 ${subDefId || '(空)'}`,
+            `${path}/params/definition`,
+            newId,
+          );
+          continue;
+        }
+        const subPrefix = `${newId}/`;
+        inlineDef(subDef, subDefId, subPrefix);
+        const inputLabels = new Map<string, string>();
+        const outputLabels = new Map<string, string>();
+        for (const subBlock of subDef.blocks ?? []) {
+          if (!subBlock || typeof subBlock !== 'object') continue;
+          if (subBlock.type !== 'Inport' && subBlock.type !== 'Outport') continue;
+          const name = parseLabelName(subBlock);
+          if (!name) continue;
+          const labelId = `${subPrefix}${String(subBlock.id ?? '')}`;
+          (subBlock.type === 'Inport' ? inputLabels : outputLabels).set(name, labelId);
+        }
+        subInstances.set(newId, { defId: subDefId, inputLabels, outputLabels });
+        continue;
+      }
+      if (type === 'Inport' || type === 'Outport') {
+        const rawDtype = params.dtype;
+        labels.set(newId, {
+          id: newId,
+          kind: type,
+          name: parseLabelName(block),
+          order: parseOrder(params.order),
+          dtype: isDataType(rawDtype) ? rawDtype : undefined,
+          rawDtype,
+          path,
+          root: prefix === '',
+        });
+        continue;
+      }
+      if (type === 'Integrator' || type === 'ZOH') {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_CONTINUOUS,
+          `代码生成范围内不允许连续内容：块 ${newId} 为 ${type}（仅支持 1/z、运算、常量、类型指定/转换）`,
+          path,
+          newId,
+        );
+        continue;
+      }
+      if (type === 'Observer') {
+        // 观测器只采样，不参与计算与代码生成
+        continue;
+      }
+      if (type === 'Goto' || type === 'From') {
+        const rawTag = typeof params.tag === 'string' ? params.tag : '';
+        if (prefix !== '' && rawTag.trim() !== '') params.tag = `${prefix}${rawTag}`;
+        rawBlocks.set(newId, { id: newId, type, params, path, defId, index });
+        continue;
+      }
+      if (
+        type !== 'UnitDelay' &&
+        type !== 'Compute' &&
+        type !== 'Constant' &&
+        type !== 'Convert' &&
+        type !== 'TypeSpec'
+      ) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_UNSUPPORTED,
+          `代码生成范围内出现不支持的块类型：${type}（块 ${newId}）`,
+          path,
+          newId,
+        );
+        continue;
+      }
+      rawBlocks.set(newId, { id: newId, type, params, path, defId, index });
+    }
+
+    const mapEndpoint = (
+      ref: PortRef | undefined,
+      index: number,
+      side: 'from' | 'to',
+      lineId: string,
+    ): PortRef | undefined => {
+      const blockId = String(ref?.block ?? '');
+      const port = String(ref?.port ?? '');
+      const local = localById.get(blockId);
+      if (!local) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `连线 ${lineId} 的 ${side} 端点引用了不存在的块 ${blockId}`,
+          `/semantic/subsystems/${escapePointer(defId)}/lines/${index}/${side}`,
+          blockId,
+        );
+        return undefined;
+      }
+      if (local.block.type === 'Subsystem') {
+        const instId = `${prefix}${blockId}`;
+        const inst = subInstances.get(instId);
+        if (!inst) return undefined;
+        if (side === 'from') {
+          const labelId = inst.outputLabels.get(port);
+          if (!labelId) {
+            diag(
+              EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+              `子模块 ${instId} 没有输出端口 ${port}`,
+              `/semantic/subsystems/${escapePointer(defId)}/lines/${index}/from`,
+              instId,
+            );
+            return undefined;
+          }
+          return { block: labelId, port: 'y' };
+        }
+        const labelId = inst.inputLabels.get(port);
+        if (!labelId) {
+          diag(
+            EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+            `子模块 ${instId} 没有输入端口 ${port}`,
+            `/semantic/subsystems/${escapePointer(defId)}/lines/${index}/to`,
+            instId,
+          );
+          return undefined;
+        }
+        return { block: labelId, port: 'u' };
+      }
+      return { block: `${prefix}${blockId}`, port };
+    };
+
+    lines.forEach((line, index) => {
+      if (!line || typeof line !== 'object') return;
+      const lineId = `${prefix}${String(line.id ?? `line${index}`)}`;
+      const from = mapEndpoint(line.from, index, 'from', lineId);
+      const to = mapEndpoint(line.to, index, 'to', lineId);
+      if (!from || !to) return;
+      const mapped: Line = { id: lineId, from, to };
+      if (typeof line.signal === 'string') mapped.signal = line.signal;
+      mappedLines.push(mapped);
+    });
+    stack.pop();
+  };
+
+  inlineDef(options.def, options.defId, '');
+  if (failed) return { ok: false, diagnostics, };
+
+  const incoming = new Map<string, Line[]>();
+  for (const line of mappedLines) {
+    const key = endpointKey(line.to.block, line.to.port);
+    const list = incoming.get(key);
+    if (list) list.push(line);
+    else incoming.set(key, [line]);
+  }
+
+  const gotosByTag = new Map<string, RawBlock>();
+  for (const raw of rawBlocks.values()) {
+    if (raw.type !== 'Goto') continue;
+    const tag = typeof raw.params.tag === 'string' ? raw.params.tag : '';
+    if (!tag) {
+      diag(
+        DIAGNOSTIC_CODES.E_GOTO_TAG,
+        `Goto 块 ${raw.id} 缺少 tag`,
+        `${raw.path}/params/tag`,
+        raw.id,
+      );
+      continue;
+    }
+    const existing = gotosByTag.get(tag);
+    if (existing) {
+      diag(
+        DIAGNOSTIC_CODES.E_GOTO_TAG,
+        `Goto tag "${tag}" 重复（${existing.id} 与 ${raw.id}）`,
+        `${raw.path}/params/tag`,
+        raw.id,
+      );
+      continue;
+    }
+    gotosByTag.set(tag, raw);
+  }
+
+  interface PreparedPorts {
+    inputPorts: string[];
+    outputPorts: string[];
+    parsed?: ParsedBody;
+    statements?: IRStatement[];
+  }
+  const prepared = new Map<string, PreparedPorts>();
+  const sortedRaw = [...rawBlocks.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const raw of sortedRaw) {
+    if (raw.type === 'Goto' || raw.type === 'From') continue;
+    let inputPorts: string[] = [];
+    let outputPorts: string[] = ['y'];
+    let parsed: ParsedBody | undefined;
+    let statements: IRStatement[] | undefined;
+    if (raw.type === 'UnitDelay' || raw.type === 'Convert' || raw.type === 'TypeSpec') {
+      inputPorts = ['u'];
+      outputPorts = ['y'];
+    } else if (raw.type === 'Constant') {
+      inputPorts = [];
+      outputPorts = ['y'];
+    } else if (raw.type === 'Compute') {
+      const bodyText = typeof raw.params.body === 'string' ? raw.params.body : undefined;
+      if (bodyText === undefined) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_UNSUPPORTED,
+          `Compute 块 ${raw.id} 缺少函数体 params.body`,
+          `${raw.path}/params/body`,
+          raw.id,
+        );
+        prepared.set(raw.id, { inputPorts, outputPorts });
+        continue;
+      }
+      parsed = parseBody(bodyText, {
+        blockId: raw.id,
+        constants,
+        inputs: [],
+        tunableNames: [],
+        registry,
+      });
+      for (const violation of parsed.violations) {
+        diag(
+          violation.code,
+          `Compute 块 ${raw.id} 函数体非法：${violation.message}`,
+          `${raw.path}/params/body`,
+          raw.id,
+        );
+        diagnostics[diagnostics.length - 1]!.offset = {
+          start: violation.start,
+          end: violation.end,
+        };
+      }
+      if (parsed.violations.length === 0) {
+        inputPorts = [...parsed.inputs];
+        outputPorts = [...parsed.outputs];
+        statements = parsed.statements;
+      }
+    }
+    prepared.set(raw.id, {
+      inputPorts,
+      outputPorts,
+      ...(parsed && parsed.violations.length === 0 ? { parsed } : {}),
+      ...(statements ? { statements } : {}),
+    });
+  }
+  if (failed) return { ok: false, diagnostics };
+
+  const resolveSource = (ref: PortRef, visited: Set<string>): string | undefined => {
+    const key = endpointKey(ref.block, ref.port);
+    if (visited.has(key)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `信号连接存在无状态环：${[...visited, key].join(' → ')}`,
+        '/semantic/blocks',
+        ref.block,
+      );
+      return undefined;
+    }
+    visited.add(key);
+    const label = labels.get(ref.block);
+    if (label) {
+      const inc = incoming.get(endpointKey(label.id, 'u')) ?? [];
+      if (inc.length === 0) {
+        if (label.root && label.kind === 'Inport') return `in:${label.name}`;
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `接口标签 ${label.id} 没有上游驱动`,
+          label.path,
+          label.id,
+        );
+        return undefined;
+      }
+      if (inc.length > 1) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `接口标签 ${label.id} 被多条连线驱动（${inc.length} 条）`,
+          label.path,
+          label.id,
+        );
+        return undefined;
+      }
+      return resolveSource(inc[0]!.from, visited);
+    }
+    const raw = rawBlocks.get(ref.block);
+    if (!raw) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `连线源端点 ${ref.block}:${ref.port} 未指向可生成块`,
+        '/semantic/blocks',
+        ref.block,
+      );
+      return undefined;
+    }
+    if (raw.type === 'From') {
+      const tag = typeof raw.params.tag === 'string' ? raw.params.tag : '';
+      const goto = gotosByTag.get(tag);
+      if (!goto) {
+        diag(
+          DIAGNOSTIC_CODES.E_GOTO_TAG,
+          `From 块 ${raw.id} 找不到配对 Goto（tag="${tag}"）`,
+          `${raw.path}/params/tag`,
+          raw.id,
+        );
+        return undefined;
+      }
+      const inc = incoming.get(endpointKey(goto.id, 'u')) ?? [];
+      if (inc.length === 0) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `Goto 块 ${goto.id} 的输入没有上游驱动`,
+          goto.path,
+          goto.id,
+        );
+        return undefined;
+      }
+      if (inc.length > 1) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `Goto 块 ${goto.id} 的输入被多条连线驱动（${inc.length} 条）`,
+          goto.path,
+          goto.id,
+        );
+        return undefined;
+      }
+      return resolveSource(inc[0]!.from, visited);
+    }
+    if (raw.type === 'Goto') {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `Goto 块 ${raw.id} 没有输出端口，不能作为信号源`,
+        `${raw.path}`,
+        raw.id,
+      );
+      return undefined;
+    }
+    const ports = prepared.get(raw.id);
+    if (!ports || !ports.outputPorts.includes(ref.port)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `块 ${raw.id} 没有输出端口 ${ref.port}（可用输出：${ports?.outputPorts.join(', ') || '无'}）`,
+        raw.path,
+        raw.id,
+      );
+      return undefined;
+    }
+    return `${raw.id}:${ref.port}`;
+  };
+
+  const sourceOfInput = (blockId: string, port: string, path: string): string | undefined => {
+    const inc = incoming.get(endpointKey(blockId, port)) ?? [];
+    if (inc.length === 0) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `块 ${blockId} 的输入端口 ${port} 未连接`,
+        path,
+        blockId,
+      );
+      return undefined;
+    }
+    if (inc.length > 1) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `块 ${blockId} 的输入端口 ${port} 被多条连线驱动（${inc.length} 条）`,
+        path,
+        blockId,
+      );
+      return undefined;
+    }
+    return resolveSource(inc[0]!.from, new Set<string>());
+  };
+
+  const blocks: ComponentBlock[] = [];
+  for (const raw of sortedRaw) {
+    if (raw.type === 'Goto' || raw.type === 'From') continue;
+    const ports = prepared.get(raw.id);
+    if (!ports || (raw.type === 'Compute' && ports.parsed === undefined)) continue;
+    const inputPorts = ports.inputPorts;
+    const outputPorts = ports.outputPorts;
+    const parsed = ports.parsed;
+    const statements = ports.statements;
+    const inputs: Record<string, string> = {};
+    for (const port of inputPorts) {
+      const source = sourceOfInput(raw.id, port, raw.path);
+      if (source !== undefined) inputs[port] = source;
+    }
+    blocks.push({
+      id: raw.id,
+      type: raw.type as ComponentBlock['type'],
+      params: raw.params,
+      path: raw.path,
+      defId: raw.defId,
+      inputPorts,
+      outputPorts,
+      inputs,
+      ...(parsed ? { parsed } : {}),
+      ...(statements ? { statements } : {}),
+    });
+  }
+  if (failed) return { ok: false, diagnostics };
+
+  // 根边界端口与嵌套标签约束
+  const inputs: TargetInput[] = [];
+  const outputs: TargetOutput[] = [];
+  const labelConstraints: LabelConstraint[] = [];
+  const rootLabels = [...labels.values()]
+    .filter((label) => label.root)
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const label of rootLabels) {
+    if (!label.name) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `${label.kind} 标签 ${label.id} 缺少 name`,
+        label.path,
+        label.id,
+      );
+      continue;
+    }
+    if (label.kind === 'Inport') {
+      inputs.push({
+        name: label.name,
+        dtype: label.dtype,
+        rawDtype: label.rawDtype,
+        order: label.order,
+        blockId: label.id,
+        path: label.path,
+      });
+    } else {
+      const inc = incoming.get(endpointKey(label.id, 'u')) ?? [];
+      if (inc.length === 0) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `Outport ${label.name}（${label.id}）没有上游驱动`,
+          label.path,
+          label.id,
+        );
+        continue;
+      }
+      if (inc.length > 1) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+          `Outport ${label.name}（${label.id}）被多条连线驱动（${inc.length} 条）`,
+          label.path,
+          label.id,
+        );
+        continue;
+      }
+      const source = resolveSource(inc[0]!.from, new Set<string>());
+      if (source === undefined) continue;
+      outputs.push({
+        name: label.name,
+        dtype: label.dtype,
+        rawDtype: label.rawDtype,
+        order: label.order,
+        blockId: label.id,
+        path: label.path,
+        source,
+      });
+    }
+  }
+  for (const label of labels.values()) {
+    if (label.root) continue;
+    const inc = incoming.get(endpointKey(label.id, 'u')) ?? [];
+    if (inc.length === 0) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `嵌套子模块接口标签 ${label.id} 没有上游驱动`,
+        label.path,
+        label.id,
+      );
+      continue;
+    }
+    if (inc.length > 1) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `嵌套子模块接口标签 ${label.id} 被多条连线驱动（${inc.length} 条）`,
+        label.path,
+        label.id,
+      );
+      continue;
+    }
+    const signal = resolveSource(inc[0]!.from, new Set<string>());
+    if (signal === undefined) continue;
+    labelConstraints.push({
+      blockId: label.id,
+      kind: label.kind,
+      name: label.name,
+      dtype: label.dtype,
+      rawDtype: label.rawDtype,
+      path: label.path,
+      signal,
+    });
+  }
+  if (failed) return { ok: false, diagnostics };
+  if (outputs.length === 0) {
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_PORT,
+        `代码生成目标 ${options.targetId} 至少需要一个 Outport 输出`,
+        `/semantic/subsystems/${escapePointer(options.defId)}/blocks`,
+        { origin: { blockId: options.targetId } },
+      ),
+    );
+    return { ok: false, diagnostics };
+  }
+  inputs.sort(compareLabels);
+  outputs.sort(compareLabels);
+  return {
+    ok: true,
+    diagnostics,
+    graph: {
+      targetId: options.targetId,
+      targetDefId: options.defId,
+      inputs,
+      outputs,
+      blocks,
+      constants,
+      labelConstraints,
+      warnings,
+    },
+  };
+}
+
+export type { Edge };

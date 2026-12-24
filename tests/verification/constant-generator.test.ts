@@ -167,7 +167,7 @@ describe('Constant 常数模块（默认注册表 + 全链路）', () => {
     expect(spec.kind).toBe('constant');
     expect(spec.displayName).toBe('Constant');
     expect(spec.ports).toEqual([{ name: 'y', direction: 'out', type: 'real' }]);
-    expect(Object.keys(spec.params.properties ?? {})).toEqual(['value']);
+    expect(Object.keys(spec.params.properties ?? {})).toEqual(['value', 'dtype']);
     expect(spec.isStateElement).toBe(false);
     expect(spec.stateCount).toBe(0);
     expect(spec.codegen.enabled).toBe(true);

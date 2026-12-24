@@ -17,6 +17,8 @@ const DEFAULT_ICON_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object
   observer: '◉',
   subsystem: '▣',
   'port-label': '⇥',
+  typespec: 'T',
+  convert: '⇄',
 });
 
 /**
@@ -39,6 +41,8 @@ const GROUP_BY_KIND: Readonly<Record<BlockSpec['kind'], string>> = Object.freeze
   observer: '观测',
   subsystem: '子模块',
   'port-label': '子模块接口',
+  typespec: '类型系统',
+  convert: '类型系统',
 });
 
 export function defaultIconFor(spec: BlockSpec): string {

@@ -108,7 +108,9 @@
             "Observer",
             "Subsystem",
             "Inport",
-            "Outport"
+            "Outport",
+            "TypeSpec",
+            "Convert"
           ],
           "description": "块类型；Subsystem 为子模块实例（端口由定义内标签派生），Inport/Outport 为子模块接口标签（仅子模块内合法）"
         },
@@ -220,6 +222,9 @@
             "boolean"
           ]
         },
+        "dtype": {
+          "$ref": "#/definitions/DataType"
+        },
         "dimension": {
           "type": "integer",
           "minimum": 1
@@ -250,6 +255,9 @@
             "boolean"
           ]
         },
+        "dtype": {
+          "$ref": "#/definitions/DataType"
+        },
         "dimension": {
           "type": "integer",
           "minimum": 1
@@ -259,6 +267,20 @@
           "minimum": 0
         }
       }
+    },
+    "DataType": {
+      "type": "string",
+      "enum": [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "uint8",
+        "uint16",
+        "uint32",
+        "float32",
+        "float64"
+      ]
     },
     "SemanticConfig": {
       "type": "object",
@@ -274,6 +296,29 @@
           "items": {
             "$ref": "#/definitions/Probe"
           }
+        },
+        "codegen": {
+          "type": "object",
+          "description": "子模块 C 代码生成配置：targets 为根作用域中勾选生成的 Subsystem 块 ID",
+          "properties": {
+            "targets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "defaultInt": {
+              "type": "string",
+              "enum": ["int8", "int16", "int32", "uint8", "uint16", "uint32"]
+            },
+            "defaultFloat": {
+              "type": "string",
+              "enum": ["float32", "float64"]
+            }
+          },
+          "required": ["targets"],
+          "additionalProperties": false
         }
       }
     },

@@ -47,6 +47,28 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_TYPE: 'E_TYPE',
   /** 子模块：定义缺失/循环/嵌套过深、接口标签非法/重名、根作用域出现标签 */
   E_SUBSYSTEM: 'E_SUBSYSTEM',
+  /** 子模块代码生成：目标非法/不存在/多于一个/非根层 Subsystem */
+  E_CODEGEN_TARGET: 'E_CODEGEN_TARGET',
+  /** 子模块代码生成：范围内出现连续内容（Integrator / ZOH） */
+  E_CODEGEN_CONTINUOUS: 'E_CODEGEN_CONTINUOUS',
+  /** 子模块代码生成：采样周期非法或倍率/LCM 超出表示范围 */
+  E_CODEGEN_RATE: 'E_CODEGEN_RATE',
+  /** 子模块代码生成：端口名非法/重名/缺少 Outport/驱动冲突 */
+  E_CODEGEN_PORT: 'E_CODEGEN_PORT',
+  /** 子模块代码生成：组合逻辑环（不经过 1/z 状态） */
+  E_CODEGEN_LOOP: 'E_CODEGEN_LOOP',
+  /** 子模块代码生成：范围内出现不支持的块类型 */
+  E_CODEGEN_UNSUPPORTED: 'E_CODEGEN_UNSUPPORTED',
+  /** 类型推定：状态块 / 组件端口缺少 dtype */
+  E_TYPE_MISSING: 'E_TYPE_MISSING',
+  /** 类型推定：同一信号网被约束为冲突的类型 */
+  E_TYPE_CONFLICT: 'E_TYPE_CONFLICT',
+  /** 类型推定：迭代后仍无法确定类型 */
+  E_TYPE_UNRESOLVED: 'E_TYPE_UNRESOLVED',
+  /** 类型推定：数值超出声明类型可表示范围 */
+  E_TYPE_RANGE: 'E_TYPE_RANGE',
+  /** 类型推定：算子不支持该类型组合 */
+  E_TYPE_UNSUPPORTED: 'E_TYPE_UNSUPPORTED',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -71,6 +93,17 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_BOUNDARY: 'error',
   E_TYPE: 'error',
   E_SUBSYSTEM: 'error',
+  E_CODEGEN_TARGET: 'error',
+  E_CODEGEN_CONTINUOUS: 'error',
+  E_CODEGEN_RATE: 'error',
+  E_CODEGEN_PORT: 'error',
+  E_CODEGEN_LOOP: 'error',
+  E_CODEGEN_UNSUPPORTED: 'error',
+  E_TYPE_MISSING: 'error',
+  E_TYPE_CONFLICT: 'error',
+  E_TYPE_UNRESOLVED: 'error',
+  E_TYPE_RANGE: 'error',
+  E_TYPE_UNSUPPORTED: 'error',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(
@@ -105,6 +138,8 @@ export const BLOCK_TYPES = [
   'Subsystem',
   'Inport',
   'Outport',
+  'TypeSpec',
+  'Convert',
 ] as const;
 export type BlockType = (typeof BLOCK_TYPES)[number];
 
@@ -176,6 +211,26 @@ export const SELECTABLE_SOLVER_TYPES = [
 
 export const VALUE_TYPES = ['real', 'vector', 'boolean'] as const;
 export type ValueType = (typeof VALUE_TYPES)[number];
+
+/** 子模块代码生成的标量数据类型集合（9 种） */
+export const DATA_TYPES = [
+  'bool',
+  'int8',
+  'int16',
+  'int32',
+  'uint8',
+  'uint16',
+  'uint32',
+  'float32',
+  'float64',
+] as const;
+export type DataType = (typeof DATA_TYPES)[number];
+
+export const INT_DATA_TYPES = ['int8', 'int16', 'int32', 'uint8', 'uint16', 'uint32'] as const;
+export type IntDataType = (typeof INT_DATA_TYPES)[number];
+
+export const FLOAT_DATA_TYPES = ['float32', 'float64'] as const;
+export type FloatDataType = (typeof FLOAT_DATA_TYPES)[number];
 
 /** 规范化节点生成顺序（CSE 依赖，保证 Goto/From 与直接连线产物逐字段相同） */
 export const NODE_ID_ORDER_RULE =

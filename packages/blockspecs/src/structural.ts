@@ -8,6 +8,7 @@
  *  - Inport：固定一个输出端口 y；Outport：固定一个输入端口 u。
  */
 import type { BlockSpec, JsonSchema } from '@ode/contracts';
+import { CODEGEN_TYPE_SPEC_LIST, DTYPE_PROPERTY } from './blocks';
 
 const LABEL_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
@@ -24,6 +25,10 @@ const LABEL_PARAMS: JsonSchema = {
       title: '排序序号',
       description: '可选；父级端口按 order 再按块 ID 稳定排序',
       type: 'number',
+    },
+    dtype: {
+      ...DTYPE_PROPERTY,
+      description: '接口端口数据类型；组件代码生成目标内必填',
     },
   },
   required: ['name'],
@@ -112,6 +117,7 @@ export const STRUCTURAL_SPEC_LIST: readonly BlockSpec[] = Object.freeze([
   SUBSYSTEM_SPEC,
   INPORT_SPEC,
   OUTPORT_SPEC,
+  ...CODEGEN_TYPE_SPEC_LIST,
 ]);
 
 export const STRUCTURAL_SPEC_IDS: readonly string[] = Object.freeze(

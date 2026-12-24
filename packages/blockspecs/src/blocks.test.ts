@@ -187,7 +187,7 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(CONSTANT_SPEC.samplePeriod?.required).toBe(false);
     expect(CONSTANT_SPEC.samplePeriod?.defaultAllowed).toBe(false);
     expect(CONSTANT_SPEC.codegen.enabled).toBe(true);
-    expect(Object.keys(CONSTANT_SPEC.params.properties ?? {})).toEqual(['value']);
+    expect(Object.keys(CONSTANT_SPEC.params.properties ?? {})).toEqual(['value', 'dtype']);
     expect(validateBlockParams(CONSTANT_SPEC, { value: 2 }).valid).toBe(true);
     expect(validateBlockParams(CONSTANT_SPEC, { value: 0 }).valid).toBe(true);
     expect(validateBlockParams(CONSTANT_SPEC, { value: -1.5 }).valid).toBe(true);

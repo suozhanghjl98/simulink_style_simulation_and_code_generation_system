@@ -35,7 +35,16 @@ export interface BlockSpec {
   id: BlockType | (string & {});
   /** UI 显示名（例如 Integrator → ∫、Compute → func）；缺省显示 id */
   displayName?: string;
-  kind: 'state' | 'compute' | 'constant' | 'alias' | 'observer' | 'subsystem' | 'port-label';
+  kind:
+    | 'state'
+    | 'compute'
+    | 'constant'
+    | 'alias'
+    | 'observer'
+    | 'subsystem'
+    | 'port-label'
+    | 'typespec'
+    | 'convert';
   ports: PortSpec[];
   params: JsonSchema;
   isStateElement: boolean;

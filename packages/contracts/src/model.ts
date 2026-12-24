@@ -2,7 +2,7 @@
  * ModelDocument 契约类型（与 schema/ModelDocument.schema.json 字段一一对应）。
  * 语义 / 视图分离是 I1 的落点：编译器只读 Semantic，绝不读 View。
  */
-import type { BlockType, SolverType, ValueType } from './constants';
+import type { BlockType, DataType, FloatDataType, IntDataType, SolverType, ValueType } from './constants';
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -114,6 +114,8 @@ export interface InputDecl {
   dimension?: number;
   default?: number;
   tunable?: boolean;
+  /** 组件代码生成时的标量数据类型（整模型仿真可缺省） */
+  dtype?: DataType;
 }
 
 export interface OutputDecl {
@@ -121,12 +123,25 @@ export interface OutputDecl {
   type?: ValueType;
   dimension?: number;
   slot?: number;
+  /** 组件代码生成时的标量数据类型（整模型仿真可缺省） */
+  dtype?: DataType;
 }
 
 export interface SemanticConfig {
   solver: SolverConfig;
   /** 探针不参与计算图，只在 ExecutablePlan 中登记采样位置 */
   probes?: Probe[];
+  /** 子模块 C 代码生成配置；缺省或 targets 为空表示不生成 */
+  codegen?: CodegenConfig;
+}
+
+/** 子模块代码生成配置：targets 为根作用域中勾选「生成代码」的 Subsystem 块 ID（v1 至多一个） */
+export interface CodegenConfig {
+  targets: string[];
+  /** 无上下文整数字面量/常量的缺省类型（缺省 int32） */
+  defaultInt?: IntDataType;
+  /** 无上下文小数/浮点字面量/常量的缺省类型（缺省 float64） */
+  defaultFloat?: FloatDataType;
 }
 
 export interface SolverConfig {
