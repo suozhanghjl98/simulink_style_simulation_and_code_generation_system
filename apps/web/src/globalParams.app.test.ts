@@ -97,7 +97,7 @@ describe('建模页块库与独立全局参数页', () => {
     try {
       expect(q('[data-testid="page-model"]')).not.toBeNull();
       expect(q('[data-testid="page-model"]')?.children).toHaveLength(3);
-      // 块库左栏只剩块库与（子模块作用域下的）子系统参数，全局参数面板已迁出
+      // 块库左栏只剩块库本身（含子模块作用域下的接口分组），参数面板已迁出
       expect(q('[data-testid="global-params-panel"]')).toBeNull();
       expect(q('[data-testid="global-params-empty"]')).toBeNull();
       expect(q('[data-testid="block-palette"]')?.closest('[data-testid="palette-panel"]')).not.toBeNull();

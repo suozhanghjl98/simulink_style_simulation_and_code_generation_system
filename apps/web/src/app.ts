@@ -78,7 +78,6 @@ import {
   type SelectionState,
 } from './store';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
-import { SubsystemParamsPanel } from './ui/params';
 import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
 import {
@@ -109,6 +108,7 @@ import {
   suggestProjectFilename,
 } from './projectFile';
 import { ParamsPage } from './pages/ParamsPage';
+import { LocalParamsPage } from './pages/LocalParamsPage';
 import { SignalsPage } from './pages/SignalsPage';
 
 /** 注入点全部可选，便于替换注册表 / store / 画布适配层 / 通道地址。 */
@@ -2553,12 +2553,6 @@ function ModelPage(props: { services: AppServices }): ReactElement {
               interfaceScope: inSubsystemScope,
               onAddInterface: (spec: BlockSpec) => services.addBlock(spec),
             }),
-            inSubsystemScope
-              ? createElement(SubsystemParamsPanel, {
-                  store: services.store,
-                  definitionId: scope.stack[scope.stack.length - 1]?.definitionId ?? '',
-                })
-              : null,
           ),
           createElement(PanelResizeHandle, {
             width: leftWidth,
@@ -2731,7 +2725,7 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
   );
 }
 
-/** 建模分组子页标签：画布 / 全局参数 / 信号表（页头不新增一级入口，子页各有独立路由） */
+/** 建模分组子页标签：画布 / 全局参数 / 局部参数 / 信号表（页头不新增一级入口，子页各有独立路由） */
 function ModelGroupTabs(props: { services: AppServices; route: PageRoute }): ReactElement {
   const { services, route } = props;
   return createElement(
@@ -2793,8 +2787,13 @@ export function AppView(props: { services: AppServices }): ReactElement {
       ? createElement(ModelPage, { services })
       : route === 'params'
         ? createElement(ParamsPage, { store: services.store })
-        : route === 'signals'
-          ? createElement(SignalsPage, { store: services.store })
+        : route === 'local-params'
+          ? createElement(LocalParamsPage, {
+              store: services.store,
+              navigation: services.navigation,
+            })
+          : route === 'signals'
+            ? createElement(SignalsPage, { store: services.store })
           : route === 'run'
             ? createElement(RunPage, { services, current })
             : createElement(ResultsPage, { services }),

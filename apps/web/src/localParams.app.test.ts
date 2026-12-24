@@ -41,6 +41,7 @@ function makeDoc(): ModelDocument {
 async function mountApp(doc = makeDoc()) {
   document.body.replaceChildren();
   selectionStore.getState().clear();
+  window.location.hash = '#/model';
   const root = document.createElement('div');
   root.id = 'root';
   document.body.appendChild(root);
@@ -66,6 +67,7 @@ async function mountApp(doc = makeDoc()) {
       });
       selectionStore.getState().clear();
       document.body.replaceChildren();
+      window.location.hash = '#/model';
     },
   };
 }
@@ -133,7 +135,7 @@ describe('子模块局部参数：store 命令与工程文件', () => {
 });
 
 describe('子模块局部参数：UI 接线', () => {
-  it('进入子模块作用域显示局部参数设置面板；新增/编辑类型与缺省值落到定义', async () => {
+  it('建模页左栏块库不再内嵌局部参数面板；改为建模分组独立子页承载', async () => {
     const mounted = await mountApp();
     const { app, q, qAll } = mounted;
     try {
@@ -141,7 +143,20 @@ describe('子模块局部参数：UI 接线', () => {
       await act(async () => {
         expect(app.enterSubsystem('sub')).toBe(true);
       });
-      expect(q('[data-testid="subsystem-params-panel"]')).not.toBeNull();
+      // 进入子模块作用域后左栏也只保留块库与子模块接口
+      expect(q('[data-testid="palette-panel"] [data-testid="subsystem-params-panel"]')).toBeNull();
+      expect(q('[data-testid="subnav-local-params"]')?.textContent).toBe('局部参数');
+
+      await fireClick(q('[data-testid="subnav-local-params"]'));
+      expect(q('[data-testid="page-local-params"]')).not.toBeNull();
+      expect(q('[data-testid="page-model"]')).toBeNull();
+      expect(q('[data-testid="nav-model"]')?.getAttribute('aria-current')).toBe('page');
+      expect(q('[data-testid="subnav-local-params"]')?.getAttribute('aria-current')).toBe('page');
+      // 页面按当前作用域栈顶定义 d1 选中，并展示 page 变体表格
+      expect(q('[data-testid="local-params-definition"]')?.getAttribute('data-definition-id')).toBe('d1');
+      const panel = q('[data-testid="subsystem-params-panel"]');
+      expect(panel?.getAttribute('data-definition-id')).toBe('d1');
+      expect(panel?.getAttribute('data-variant')).toBe('page');
       expect(qAll('[data-testid="subsystem-param-row"]').map((r) => r.getAttribute('data-param-name'))).toEqual(['gain']);
 
       await fireClick(q('[data-testid="subsystem-param-add"]'));
@@ -160,6 +175,48 @@ describe('子模块局部参数：UI 接线', () => {
       await fireInput(row!.querySelector('[data-testid="subsystem-param-default"]'), 'bad');
       expect(app.store.getHistory().undo.length).toBe(before);
       expect(row!.querySelector('[data-testid="subsystem-param-type"]')?.tagName).toBe('SELECT');
+    } finally {
+      await mounted.dispose();
+    }
+  });
+
+  it('独立路由直达；按子模块定义切换，新增/编辑只落在选中定义', async () => {
+    const doc = makeDoc();
+    doc.semantic.blocks.push({ id: 'sub2', type: 'Subsystem', params: { definition: 'd2' } });
+    doc.view?.nodes?.push({ id: 'sub2', x: 200, y: 40 });
+    doc.semantic.subsystems!.d2 = {
+      parameters: { bias: { type: 'float64', default: 0.5 } },
+      blocks: [
+        { id: 'i2', type: 'Inport', params: { name: 'in2' } },
+        { id: 'o2', type: 'Outport', params: { name: 'out2' } },
+      ],
+      lines: [{ id: 'l2', from: { block: 'i2', port: 'y' }, to: { block: 'o2', port: 'u' } }],
+    };
+    const mounted = await mountApp(doc);
+    const { app, q, qAll } = mounted;
+    try {
+      window.location.hash = '#/local-params';
+      await act(async () => {
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      });
+      expect(q('[data-testid="page-local-params"]')).not.toBeNull();
+      expect(qAll('[data-testid="local-params-definition"]').map((el) => el.getAttribute('data-definition-id'))).toEqual(['d1', 'd2']);
+      expect(q('[data-testid="subsystem-params-panel"]')?.getAttribute('data-definition-id')).toBe('d1');
+
+      const d2Button = q('[data-testid="local-params-definition"][data-definition-id="d2"]');
+      await fireClick(d2Button);
+      expect(q('[data-testid="subsystem-params-panel"]')?.getAttribute('data-definition-id')).toBe('d2');
+      expect(qAll('[data-testid="subsystem-param-row"]').map((r) => r.getAttribute('data-param-name'))).toEqual(['bias']);
+      await fireClick(q('[data-testid="subsystem-param-add"]'));
+      expect(Object.keys(app.store.getSemantic().subsystems!.d2.parameters ?? {})).toEqual(['bias', 'param1']);
+      expect(app.store.getSemantic().subsystems!.d1.parameters).toEqual({ gain: { type: 'float32', default: 2 } });
+      // 切回画布并进入 d2 实例，再回到局部参数页时按作用域栈顶自动聚焦 d2
+      await act(async () => {
+        app.route.set('model');
+        expect(app.enterSubsystem('sub2')).toBe(true);
+      });
+      await act(async () => { app.route.set('local-params'); });
+      expect(q('[data-testid="subsystem-params-panel"]')?.getAttribute('data-definition-id')).toBe('d2');
     } finally {
       await mounted.dispose();
     }

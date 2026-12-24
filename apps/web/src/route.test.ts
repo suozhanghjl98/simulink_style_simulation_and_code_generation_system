@@ -12,19 +12,25 @@ import {
 } from './route';
 
 describe('页面路由', () => {
-  it('页头主导航保持三项，全局参数与信号表位于建模分组子页而非页头', () => {
+  it('页头主导航保持三项，全局参数、局部参数与信号表位于建模分组子页而非页头', () => {
     expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'run', 'results']);
     expect(ROUTE_LINKS.some((link) => link.id === 'params')).toBe(false);
+    expect(ROUTE_LINKS.some((link) => link.id === 'local-params')).toBe(false);
     expect(ROUTE_LINKS.some((link) => link.id === 'signals')).toBe(false);
-    expect(MODEL_GROUP_TABS.map((tab) => tab.id)).toEqual(['model', 'params', 'signals']);
+    expect(MODEL_GROUP_TABS.map((tab) => tab.id)).toEqual(['model', 'params', 'local-params', 'signals']);
     expect(MODEL_GROUP_TABS.find((tab) => tab.id === 'params')?.hash).toBe('#/params');
+    expect(MODEL_GROUP_TABS.find((tab) => tab.id === 'local-params')?.hash).toBe('#/local-params');
+    expect(MODEL_GROUP_TABS.find((tab) => tab.id === 'local-params')?.label).toBe('局部参数');
     expect(MODEL_GROUP_TABS.find((tab) => tab.id === 'signals')?.hash).toBe('#/signals');
   });
 
-  it('resolveRoute 识别 #/params 与 #/signals（含查询串）且未知 hash 仍回落建模页', () => {
+  it('resolveRoute 识别 #/params、#/local-params 与 #/signals（含查询串）且未知 hash 仍回落建模页', () => {
     expect(resolveRoute('#/params')).toBe('params');
     expect(resolveRoute('#/params?from=model')).toBe('params');
     expect(resolveRoute('params')).toBe('params');
+    expect(resolveRoute('#/local-params')).toBe('local-params');
+    expect(resolveRoute('#/local-params?def=d1')).toBe('local-params');
+    expect(resolveRoute('local-params')).toBe('local-params');
     expect(resolveRoute('#/signals')).toBe('signals');
     expect(resolveRoute('#/signals?name=v')).toBe('signals');
     expect(resolveRoute('signals')).toBe('signals');
@@ -37,12 +43,14 @@ describe('页面路由', () => {
 
   it('routeHash 覆盖子页，primaryRouteOf 把子页归入建模分组', () => {
     expect(routeHash('params')).toBe('#/params');
+    expect(routeHash('local-params')).toBe('#/local-params');
     expect(routeHash('signals')).toBe('#/signals');
     expect(routeHash('model')).toBe('#/model');
     expect(routeHash('run')).toBe('#/run');
     expect(routeHash('results')).toBe('#/results');
 
     expect(primaryRouteOf('params')).toBe('model');
+    expect(primaryRouteOf('local-params')).toBe('model');
     expect(primaryRouteOf('signals')).toBe('model');
     expect(primaryRouteOf('model')).toBe('model');
     expect(primaryRouteOf('run')).toBe('run');
@@ -50,6 +58,7 @@ describe('页面路由', () => {
 
     expect(isModelGroupRoute('model')).toBe(true);
     expect(isModelGroupRoute('params')).toBe(true);
+    expect(isModelGroupRoute('local-params')).toBe(true);
     expect(isModelGroupRoute('signals')).toBe(true);
     expect(isModelGroupRoute('run')).toBe(false);
     expect(isModelGroupRoute('results')).toBe(false);

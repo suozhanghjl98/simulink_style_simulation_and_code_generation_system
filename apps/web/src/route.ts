@@ -1,5 +1,5 @@
 /**
- * 页面路由：结果展示 / 仿真操作 / 建模（含全局参数、信号表子页）。
+ * 页面路由：结果展示 / 仿真操作 / 建模（含全局参数、局部参数、信号表子页）。
  *
  * 纯逻辑 + 可订阅 store；不依赖画布库、不接触 ModelDocument。
  * 用 hash 而非 Path，静态托管与单端口 demo 服务无需额外 rewrite 规则。
@@ -7,7 +7,7 @@
  * 页头主导航只列 ROUTE_LINKS；建模分组的子页列在 MODEL_GROUP_TABS，
  * 两者都是独立可直达的页面路由，互不混用。
  */
-export type PageRoute = 'model' | 'params' | 'signals' | 'run' | 'results';
+export type PageRoute = 'model' | 'params' | 'local-params' | 'signals' | 'run' | 'results';
 
 export interface RouteLink {
   id: PageRoute;
@@ -27,6 +27,7 @@ export const ROUTE_LINKS: readonly RouteLink[] = Object.freeze([
 export const MODEL_GROUP_TABS: readonly RouteLink[] = Object.freeze([
   { id: 'model', hash: '#/model', label: '画布', hint: '块库 / 画布 / 检查器' },
   { id: 'params', hash: '#/params', label: '全局参数', hint: '全局参数表 / 类型 / 可调' },
+  { id: 'local-params', hash: '#/local-params', label: '局部参数', hint: '子模块局部参数声明 / 类型 / 缺省值' },
   { id: 'signals', hash: '#/signals', label: '信号表', hint: 'Signal Write 信号 / 类型 / 初值' },
 ]);
 
@@ -34,6 +35,7 @@ export const MODEL_GROUP_TABS: readonly RouteLink[] = Object.freeze([
 export function resolveRoute(hash: string): PageRoute {
   const path = hash.replace(/^#\/?/, '').split(/[?&]/)[0] ?? '';
   if (path.startsWith('params')) return 'params';
+  if (path.startsWith('local-params')) return 'local-params';
   if (path.startsWith('signals')) return 'signals';
   if (path.startsWith('run')) return 'run';
   if (path.startsWith('results')) return 'results';
@@ -54,7 +56,7 @@ export function primaryRouteOf(route: PageRoute): PageRoute {
 
 /** 路由是否属于建模分组（需要显示分组子页标签） */
 export function isModelGroupRoute(route: PageRoute): boolean {
-  return route === 'model' || route === 'params' || route === 'signals';
+  return route === 'model' || route === 'params' || route === 'local-params' || route === 'signals';
 }
 
 export interface RouteStore {

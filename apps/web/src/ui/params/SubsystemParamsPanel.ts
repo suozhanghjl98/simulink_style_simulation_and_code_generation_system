@@ -1,8 +1,9 @@
 /**
- * 子模块局部参数面板（设置）：编辑当前子模块定义的 `parameters` 声明表。
+ * 子模块局部参数面板：编辑指定子模块定义的 `parameters` 声明表。
  *
- * 仅在进入子模块定义作用域时展示；局部参数的类型由定义内部固定声明，
- * 实例只能在选中 Subsystem 块时于检查器中给定数值（params.parameterValues）。
+ * 由建模分组的「局部参数」子页承载（variant='page'），按子模块定义 ID 编辑；
+ * 局部参数的类型由定义内部固定声明，实例只能在选中 Subsystem 块时于检查器中
+ * 给定数值（params.parameterValues）。
  * 编辑折成单条 `set-subsystem-parameters` 原子语义命令（scope=定义 ID），
  * 支持撤销/重做与加载回显。
  */
@@ -21,6 +22,8 @@ import type { GlobalParamsStore } from './GlobalParamsPanel';
 export interface SubsystemParamsPanelProps {
   store: GlobalParamsStore;
   definitionId: string;
+  /** page：局部参数子页全宽表格；sidebar：紧凑卡片（默认，兼容独立嵌入） */
+  variant?: 'sidebar' | 'page';
 }
 
 export interface LocalParameterRowDraft {
@@ -125,7 +128,8 @@ function nextDefaultName(rows: readonly LocalParameterRowDraft[]): string {
 }
 
 export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactElement {
-  const { store, definitionId } = props;
+  const { store, definitionId, variant = 'sidebar' } = props;
+  const isPage = variant === 'page';
   const parameters = useSyncExternalStore(
     useCallback((onStoreChange: () => void) => store.subscribe(onStoreChange), [store]),
     () => store.getDocument().semantic.subsystems?.[definitionId]?.parameters,
@@ -186,15 +190,16 @@ export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactEle
   return createElement(
     'section',
     {
-      className: 'global-params-panel local-params-panel',
+      className: `global-params-panel local-params-panel${isPage ? ' local-params-panel--page' : ''}`,
       'data-testid': 'subsystem-params-panel',
+      'data-variant': variant,
       'data-definition-id': definitionId,
       'aria-label': '子模块局部参数',
     },
     createElement(
       'div',
       { className: 'global-params-head' },
-      createElement('h3', { className: 'global-params-title' }, '局部参数'),
+      createElement('h3', { className: 'global-params-title' }, isPage ? '参数声明表' : '局部参数'),
       createElement(
         'button',
         {
@@ -207,6 +212,16 @@ export function SubsystemParamsPanel(props: SubsystemParamsPanelProps): ReactEle
         '新增参数',
       ),
     ),
+    isPage
+      ? createElement(
+          'div',
+          { className: 'local-param-table-head' },
+          createElement('span', null, '参数名'),
+          createElement('span', null, '类型'),
+          createElement('span', null, '缺省值（可选）'),
+          createElement('span', null, '操作'),
+        )
+      : null,
     rows.length === 0
       ? createElement(
           'p',
