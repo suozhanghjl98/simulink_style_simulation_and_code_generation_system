@@ -5,7 +5,7 @@
  * 工程文件与 examples/demo-model.json 同构：完整保留 semantic 与 view，
  * 加载后可直接作为当前工作台文档使用。
  */
-import type { ModelDocument } from '@ode/contracts';
+import { schemaVersion, type ModelDocument } from '@ode/contracts';
 
 /** 工程文件扩展名 */
 export const PROJECT_FILE_EXTENSION = '.json';
@@ -24,6 +24,22 @@ const MAX_FILENAME_BASE_LENGTH = 100;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 新建工程：空白画布、空语义与默认求解器配置，满足 ModelDocument 契约及 parseProject 校验 */
+export function createBlankProject(name = '未命名工程'): ModelDocument {
+  return {
+    schemaVersion,
+    id: 'mdl_new_project',
+    name,
+    semantic: {
+      blocks: [],
+      lines: [],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', stop: 2 } },
+    },
+    view: { nodes: [], edges: [] },
+  };
 }
 
 /** 当前文档 → 格式化 JSON（2 空格缩进） */

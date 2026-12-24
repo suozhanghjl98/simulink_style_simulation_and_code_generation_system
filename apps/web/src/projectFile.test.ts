@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelDocument } from '@ode/contracts';
 import {
   PROJECT_FILENAME_FALLBACK,
+  createBlankProject,
   normalizeProjectFilename,
   parseProject,
   serializeProject,
@@ -159,6 +160,30 @@ describe('projectFile 工程序列化与解析', () => {
     );
     expect(badLines.ok).toBe(false);
     if (!badLines.ok) expect(badLines.error).toContain('semantic.lines');
+  });
+});
+
+describe('createBlankProject', () => {
+  it('生成契约版本正确的空白工程，parseProject 往返一致', () => {
+    const project = createBlankProject();
+    expect(project.schemaVersion).toBe('0.2');
+    expect(project.name).toBe('未命名工程');
+    expect(project.semantic.blocks).toEqual([]);
+    expect(project.semantic.lines).toEqual([]);
+    expect(project.semantic.boundaries).toEqual({ inputs: [], constants: {} });
+    expect(project.semantic.config.solver.type).toBe('fixed-step-euler');
+    expect(project.view?.nodes).toEqual([]);
+    expect(project.view?.edges).toEqual([]);
+
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.document).toEqual(project);
+  });
+
+  it('可指定工程名称，suggestProjectFilename 生成安全文件名', () => {
+    const project = createBlankProject('新建/测试: v1');
+    expect(project.name).toBe('新建/测试: v1');
+    expect(suggestProjectFilename(project)).toBe('新建_测试_ v1.json');
   });
 });
 

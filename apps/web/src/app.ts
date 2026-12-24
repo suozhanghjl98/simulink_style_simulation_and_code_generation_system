@@ -121,11 +121,17 @@ import {
   type RunControlPanel,
 } from './ui/controls';
 import {
+  createBlankProject,
   normalizeProjectFilename,
   parseProject,
   serializeProject,
   suggestProjectFilename,
 } from './projectFile';
+import {
+  createProjectFilePickers,
+  writeProjectFile,
+  type ProjectFileHandle,
+} from './projectFiles';
 import { ParamsPage } from './pages/ParamsPage';
 import { LocalParamsPage } from './pages/LocalParamsPage';
 import { SignalsPage } from './pages/SignalsPage';
@@ -211,14 +217,24 @@ export interface AppServices {
   resubscribeAdapter(): void;
   /** 当前工程文件名（保存与另存为默认名） */
   getProjectFilename(): string;
-  /** 按当前工程文件名下载为格式化 JSON 文件 */
-  saveProject(): void;
-  /** 以指定文件名另存为工程；成功触发下载后更新当前工程文件名 */
+  /** 当前工程是否已绑定本地可写文件句柄 */
+  hasProjectFile(): boolean;
+  /** 当前环境是否支持系统文件打开 / 另存为窗口 */
+  supportsSystemFileDialog(): boolean;
+  /** 新建空白工程：清空文件绑定、历史、选择与诊断，回到建模页 */
+  newProject(): void;
+  /** 保存工程：已绑定文件直接原地覆盖；新建/未绑定文件调用系统另存为窗口 */
+  saveProject(): Promise<boolean>;
+  /** 调用系统「另存为」窗口保存当前工程并绑定新文件 */
+  saveProjectAsFile(): Promise<boolean>;
+  /** 不支持系统文件窗口时的降级：以指定文件名另存为下载 */
   saveProjectAs(filename: string): boolean;
   /** 以给定文档替换当前工程（清空历史、选择与诊断，回到建模页） */
   loadProject(document: ModelDocument): void;
   /** 读取并加载用户选择的工程文件；失败时保留当前文档并提示，返回是否成功 */
   loadProjectFile(file: Blob): Promise<boolean>;
+  /** 调用系统「打开」窗口加载工程并绑定可写文件句柄；不支持时返回 false */
+  openProjectFile(): Promise<boolean>;
   /** 写入代码生成设置（语义原子命令，同值 no-op） */
   updateCodegenConfig(patch: Partial<CodegenConfig>): void;
   /** 同步模型 → 编译门禁 → 提交后端代码生成作业并回读结果 */
@@ -1388,8 +1404,12 @@ export function createAppServices(
 
   /** 当前工程文件名：初始由模型名派生，加载 / 另存为后跟随实际文件名 */
   let currentProjectFilename = suggestProjectFilename(store.getDocument());
+  /** 系统文件选择器：Chromium 系浏览器原生打开 / 另存为 / 原地覆盖 */
+  const projectPickers = createProjectFilePickers(doc.defaultView ?? globalThis);
+  /** 当前绑定的本地工程文件句柄（新建工程或传统文件选择时为 undefined） */
+  let currentProjectFile: ProjectFileHandle | undefined;
 
-  /** 下载当前工程：格式化 JSON → Blob → 临时隐藏链接触发下载并释放 ObjectURL */
+  /** 下载当前工程：格式化 JSON → Blob → 临时隐藏链接触发下载并释放 ObjectURL（降级路径） */
   const downloadProject = (filename: string): boolean => {
     const current = store.getDocument();
     let text: string;
@@ -1443,15 +1463,73 @@ export function createAppServices(
     }
   };
 
-  const saveProject = (): void => {
-    downloadProject(currentProjectFilename);
+  /** 将序列化文本通过文件句柄直接写入磁盘，覆盖原文件；成功后绑定句柄与文件名 */
+  const saveProjectToHandle = async (
+    handle: ProjectFileHandle,
+    text: string,
+  ): Promise<boolean> => {
+    try {
+      await writeProjectFile(handle, text);
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    currentProjectFile = handle;
+    currentProjectFilename = handle.name
+      ? normalizeProjectFilename(handle.name.split(/[\\/]/).pop())
+      : suggestProjectFilename(store.getDocument());
+    clearNotice();
+    showNotice(`工程已保存：${currentProjectFilename}`);
+    return true;
   };
 
+  /** 另存为：调用系统文件保存窗口，用户取消返回 false 且不报错 */
+  const saveProjectAsFile = async (): Promise<boolean> => {
+    if (!projectPickers) return false;
+    let text: string;
+    try {
+      text = serializeProject(store.getDocument());
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    let handle: ProjectFileHandle | undefined;
+    try {
+      handle = await projectPickers.saveAs(currentProjectFilename);
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    if (!handle) return false;
+    return await saveProjectToHandle(handle, text);
+  };
+
+  /** 保存工程：已绑定文件原地覆盖；新建/未绑定文件弹出系统另存为窗口 */
+  const saveProject = async (): Promise<boolean> => {
+    if (!projectPickers) return downloadProject(currentProjectFilename);
+    let text: string;
+    try {
+      text = serializeProject(store.getDocument());
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    if (currentProjectFile) return await saveProjectToHandle(currentProjectFile, text);
+    return await saveProjectAsFile();
+  };
+
+  /** 降级另存为：传统下载路径，清空文件绑定以免后续覆盖无关文件 */
   const saveProjectAs = (rawFilename: string): boolean => {
     const filename = normalizeProjectFilename(rawFilename);
     if (!downloadProject(filename)) return false;
+    currentProjectFile = undefined;
     currentProjectFilename = filename;
     return true;
+  };
+
+  const newProject = (): void => {
+    applyLoadedProject(createBlankProject());
+    showNotice('已新建工程');
   };
 
   const resetSelectionForProject = (): void => {
@@ -1490,7 +1568,11 @@ export function createAppServices(
   };
 
   /** 应用新工程：替换文档、清空历史/选择/诊断、作废后端同步缓存并切回建模页 */
-  const applyLoadedProject = (next: ModelDocument, filename?: string): void => {
+  const applyLoadedProject = (
+    next: ModelDocument,
+    filename?: string,
+    handle?: ProjectFileHandle,
+  ): void => {
     clearNotice();
     // 加载工程后回到主模型作用域（当前层级只是临时 UI 状态，不写入工程文件）
     navigation.getState().reset();
@@ -1499,7 +1581,11 @@ export function createAppServices(
     const normalized = materializeLoadedViewNodes(next);
     store.reset(normalized);
     adapter.render(normalized);
-    currentProjectFilename = normalizeProjectFilename(filename ?? suggestProjectFilename(next));
+    currentProjectFile = handle;
+    const boundName = handle?.name ?? filename;
+    currentProjectFilename = boundName
+      ? normalizeProjectFilename(boundName.split(/[\\/]/).pop())
+      : suggestProjectFilename(next);
     // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
     lastSyncedBody = '';
     modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
@@ -1547,6 +1633,31 @@ export function createAppServices(
     const filename = typeof named.name === 'string' ? named.name : undefined;
     applyLoadedProject(parsed.document, filename);
     return true;
+  };
+
+  /** 系统「打开」窗口：加载选中工程并持有可写句柄，后续保存直接覆盖该文件 */
+  const openProjectFile = async (): Promise<boolean> => {
+    if (!projectPickers) return false;
+    let handle: ProjectFileHandle | undefined;
+    try {
+      handle = await projectPickers.open();
+    } catch (error) {
+      showNotice(`加载工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
+    if (!handle) return true;
+    try {
+      const parsed = parseProject(await readProjectFile(await handle.getFile()));
+      if (!parsed.ok) {
+        showNotice(`加载工程失败：${parsed.error}`);
+        return true;
+      }
+      applyLoadedProject(parsed.document, handle.name, handle);
+      return true;
+    } catch (error) {
+      showNotice(`加载工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return true;
+    }
   };
 
   /** 在建模页画布上定位并聚焦诊断目标（需适配器已挂载且作用域已同步） */
@@ -1997,10 +2108,15 @@ export function createAppServices(
     },
     resubscribeAdapter,
     getProjectFilename: () => currentProjectFilename,
+    hasProjectFile: () => currentProjectFile !== undefined,
+    supportsSystemFileDialog: () => projectPickers !== undefined,
+    newProject,
     saveProject,
+    saveProjectAsFile,
     saveProjectAs,
     loadProject,
     loadProjectFile,
+    openProjectFile,
     updateCodegenConfig,
     generateCode,
     downloadCodegenFile,
@@ -3047,9 +3163,25 @@ function FileMenu(props: {
               type: 'button',
               role: 'menuitem',
               className: 'file-menu-item',
+              'data-testid': 'new-project-button',
+              title: '新建空白工程',
+              onClick: () => run(() => services.newProject()),
+            },
+            '新建工程',
+          ),
+          createElement(
+            'button',
+            {
+              type: 'button',
+              role: 'menuitem',
+              className: 'file-menu-item',
               'data-testid': 'load-project-button',
               title: '从本地 JSON 文件加载工程',
-              onClick: () => run(() => fileInputRef.current?.click()),
+              onClick: () =>
+                run(() => {
+                  if (services.supportsSystemFileDialog()) void services.openProjectFile();
+                  else fileInputRef.current?.click();
+                }),
             },
             '加载工程',
           ),
@@ -3060,8 +3192,8 @@ function FileMenu(props: {
               role: 'menuitem',
               className: 'file-menu-item',
               'data-testid': 'save-project-button',
-              title: '将当前工程下载为 JSON 文件',
-              onClick: () => run(() => services.saveProject()),
+              title: '保存工程：已关联文件直接覆盖，新建工程调用系统另存为',
+              onClick: () => run(() => void services.saveProject()),
             },
             '保存工程',
           ),
@@ -3072,8 +3204,12 @@ function FileMenu(props: {
               role: 'menuitem',
               className: 'file-menu-item',
               'data-testid': 'save-as-project-button',
-              title: '指定文件名另存当前工程',
-              onClick: () => run(onSaveAs),
+              title: '通过系统另存为窗口指定目标文件',
+              onClick: () =>
+                run(() => {
+                  if (services.supportsSystemFileDialog()) void services.saveProjectAsFile();
+                  else onSaveAs();
+                }),
             },
             '另存为工程',
           ),

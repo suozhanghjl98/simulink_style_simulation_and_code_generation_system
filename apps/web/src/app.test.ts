@@ -2020,6 +2020,192 @@ describe('工程保存与加载', () => {
   });
 });
 
+describe('工程文件管理（系统文件窗口）', () => {
+  interface NativeHandle {
+    name: string;
+    getFile: () => Promise<Blob>;
+    createWritable: () => Promise<{
+      write: (data: string) => Promise<void>;
+      close: () => Promise<void>;
+      abort?: () => Promise<void>;
+    }>;
+    texts: string[];
+    aborted: boolean;
+  }
+
+  function makeNativeHandle(name: string, initialText = ''): NativeHandle {
+    const handle: NativeHandle = {
+      name,
+      texts: [],
+      aborted: false,
+      async getFile() {
+        return new Blob([handle.texts[handle.texts.length - 1] ?? initialText], {
+          type: 'application/json',
+        });
+      },
+      async createWritable() {
+        return {
+          async write(data: string) {
+            handle.texts.push(data);
+          },
+          async close() {
+            // 模拟系统文件落盘
+          },
+          async abort() {
+            handle.aborted = true;
+          },
+        };
+      },
+    };
+    return handle;
+  }
+
+  function stubPickers(openImpl: () => Promise<unknown[]>, saveImpl: () => Promise<unknown>) {
+    const open = vi.fn(openImpl);
+    const saveAs = vi.fn(saveImpl);
+    vi.stubGlobal('showOpenFilePicker', open);
+    vi.stubGlobal('showSaveFilePicker', saveAs);
+    return { open, saveAs };
+  }
+
+  it('新建工程：清空当前文档与文件绑定；保存时调用系统另存为窗口；后续保存直接覆盖该文件', async () => {
+    const doc = observerDocument();
+    const open = vi.fn(async () => [makeNativeHandle('unused.json')]);
+    const target = makeNativeHandle('新建工程.json');
+    const saveAs = vi.fn(async () => target);
+    vi.stubGlobal('showOpenFilePicker', open);
+    vi.stubGlobal('showSaveFilePicker', saveAs);
+    const downloadSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      expect(app.supportsSystemFileDialog()).toBe(true);
+      expect(app.hasProjectFile()).toBe(false);
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      expect(q('[data-testid="new-project-button"]')?.textContent).toBe('新建工程');
+      await fireClick(q('[data-testid="new-project-button"]'));
+      expect(app.store.getDocument().semantic.blocks).toEqual([]);
+      expect(app.store.getDocument().semantic.lines).toEqual([]);
+      expect(app.getProjectFilename()).toBe('未命名工程.json');
+      expect(app.hasProjectFile()).toBe(false);
+      expect(app.store.getHistory().undo).toHaveLength(0);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('已新建工程');
+
+      // 新建工程第一次保存：必须弹出系统另存为窗口
+      await act(async () => { app.addBlock(blockRegistry.get('Integrator')!); });
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(saveAs).toHaveBeenCalledTimes(1);
+      expect(saveAs.mock.calls[0][0]).toEqual({
+        suggestedName: '未命名工程.json',
+        types: [{ description: 'ODE 工程文件', accept: { 'application/json': ['.json'] } }],
+      });
+      expect(app.hasProjectFile()).toBe(true);
+      expect(app.getProjectFilename()).toBe('新建工程.json');
+      expect(target.texts).toHaveLength(1);
+      expect(JSON.parse(target.texts[0]).semantic.blocks).toHaveLength(1);
+      expect(downloadSpy).not.toHaveBeenCalled();
+
+      // 后续保存直接覆盖同一文件，不再弹窗也不触发下载
+      await act(async () => { app.addBlock(blockRegistry.get('Constant')!); });
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(saveAs).toHaveBeenCalledTimes(1);
+      expect(target.texts).toHaveLength(2);
+      expect(JSON.parse(target.texts[1]).semantic.blocks).toHaveLength(2);
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已保存：新建工程.json');
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('加载工程绑定可写句柄：保存原地覆盖；另存为始终调用系统另存为窗口并切换绑定', async () => {
+    const doc = observerDocument();
+    const opened = makeNativeHandle('examples/demo-model.json', JSON.stringify(doc));
+    const savedAs = makeNativeHandle('copies/another.json');
+    const { open, saveAs } = stubPickers(
+      async () => [opened],
+      async () => savedAs,
+    );
+    const downloadSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { app, q, dispose } = await mountApp({ store: createAppStore(emptyModelDocument()) });
+    try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="load-project-button"]'));
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(3);
+      expect(app.hasProjectFile()).toBe(true);
+      expect(app.getProjectFilename()).toBe('demo-model.json');
+
+      await act(async () => { app.addBlock(blockRegistry.get('Integrator')!); });
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(opened.texts).toHaveLength(1);
+      expect(JSON.parse(opened.texts[0]).semantic.blocks).toHaveLength(4);
+      expect(saveAs).not.toHaveBeenCalled();
+      expect(downloadSpy).not.toHaveBeenCalled();
+
+      await act(async () => { app.addBlock(blockRegistry.get('Constant')!); });
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-as-project-button"]'));
+      expect(saveAs).toHaveBeenCalledTimes(1);
+      expect(app.getProjectFilename()).toBe('another.json');
+      expect(savedAs.texts).toHaveLength(1);
+      expect(JSON.parse(savedAs.texts[0]).semantic.blocks).toHaveLength(5);
+      expect(q('[data-testid="save-as-dialog"]')).toBeNull();
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(savedAs.texts).toHaveLength(2);
+      expect(opened.texts).toHaveLength(1);
+      expect(saveAs).toHaveBeenCalledTimes(1);
+      expect(downloadSpy).not.toHaveBeenCalled();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('取消系统文件窗口不报错、不下载、不改动文档；写入失败时提示错误', async () => {
+    const doc = observerDocument();
+    const abort = Object.assign(new Error('user cancel'), { name: 'AbortError' });
+    const opened = makeNativeHandle('demo.json', JSON.stringify(doc));
+    const { saveAs } = stubPickers(
+      async () => [opened],
+      async () => {
+        throw abort;
+      },
+    );
+    const downloadSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(saveAs).toHaveBeenCalledTimes(1);
+      expect(downloadSpy).not.toHaveBeenCalled();
+      expect(app.store.getDocument()).toBe(doc);
+      expect(app.hasProjectFile()).toBe(false);
+      expect(q('[data-testid="canvas-notice"]')).toBeNull();
+
+      // 绑定句柄后模拟写入失败：保留绑定与文档并给出错误提示
+      vi.stubGlobal('showOpenFilePicker', async () => [opened]);
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="load-project-button"]'));
+      opened.createWritable = async () => {
+        throw new Error('模拟磁盘写入失败');
+      };
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('保存工程失败');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('模拟磁盘写入失败');
+      expect(app.hasProjectFile()).toBe(true);
+      expect(downloadSpy).not.toHaveBeenCalled();
+    } finally {
+      await dispose();
+    }
+  });
+});
+
 describe('薄型节点几何契约（Goto / From / Inport / Outport）', () => {
   it('foldEvent move-node / add-block：薄型高度固定 30 且纵向中心吸附格线；普通节点保持原量化', () => {
     const base = emptyModelDocument();
