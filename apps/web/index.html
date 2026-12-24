@@ -574,7 +574,14 @@
         border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; word-break: break-all;
       }
       [data-testid="diagnostics-list"] { font-size: 11px; padding-left: 16px; }
-      .inspector-host { font-size: 12px; flex: 1 1 auto; }
+      .inspector-host {
+        font-size: 12px; flex: 1 1 auto; min-height: 0;
+        display: flex; flex-direction: column; overflow: auto;
+      }
+      .inspector-host [data-testid="inspector"] {
+        display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0;
+      }
+      .inspector-host [data-testid="inspector"] > * { flex: 0 0 auto; }
       .inspector-host label { display: block; margin: 6px 0 2px; color: var(--muted); font-size: 11px; }
       .inspector-host input, .inspector-host textarea, .inspector-host select {
         width: 100%; padding: 5px 7px; border: 1px solid var(--line);
@@ -668,7 +675,10 @@
       .inspector-host mark[data-testid="body-offset-highlight"] {
         background: #ffd8a8; color: #1b2333; padding: 0 1px; border-radius: 2px;
       }
-      /* func 检查器：函数定义代码框（仅纵向拖动、固定宽度、左侧行号） */
+      /* func 检查器：自动换行、默认撑满剩余高度、左侧逻辑行号、仅纵向拖动 */
+      .inspector-host [data-testid="body-editor"] {
+        display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0;
+      }
       .inspector-host .body-editor-head {
         display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
       }
@@ -690,7 +700,10 @@
       .inspector-host [data-testid="body-script-file"] {
         flex: 1 1 120px; width: auto; min-width: 100px; padding: 3px 6px; font-size: 11px;
       }
-      .inspector-host .body-code-wrap { position: relative; margin-top: 2px; }
+      .inspector-host .body-code-wrap {
+        position: relative; margin-top: 2px; flex: 1 1 auto; min-height: 76px;
+        display: flex; flex-direction: column;
+      }
       .inspector-host .body-line-numbers {
         position: absolute; left: 0; top: 0; bottom: 0; width: 32px;
         padding: 5px 6px 5px 0; box-sizing: border-box; overflow: hidden;
@@ -699,10 +712,17 @@
         font: 12px/18px ui-monospace, Consolas, monospace;
       }
       .inspector-host .body-line-numbers-inner > div { height: 18px; line-height: 18px; }
+      .inspector-host .body-line-measure {
+        position: absolute; left: 32px; top: 0; width: calc(100% - 32px);
+        padding: 5px 7px; box-sizing: border-box; visibility: hidden; pointer-events: none;
+        white-space: pre-wrap; overflow-wrap: break-word; tab-size: 4;
+        font: 12px/18px ui-monospace, Consolas, monospace;
+      }
+      .inspector-host .body-line-measure > div { min-height: 18px; }
       .inspector-host [data-testid="body-input"] {
         display: block; width: calc(100% - 32px); margin-left: 32px; box-sizing: border-box;
-        min-height: 76px; max-height: 460px; padding: 5px 7px;
-        resize: vertical; white-space: pre; overflow: auto; tab-size: 4;
+        flex: 1 1 auto; min-height: 76px; padding: 5px 7px;
+        resize: vertical; white-space: pre-wrap; overflow-wrap: break-word; overflow: auto; tab-size: 4;
         font: 12px/18px ui-monospace, Consolas, monospace;
       }
       .inspector-host [data-testid="body-input"][readonly] { background: #f6f7fb; }

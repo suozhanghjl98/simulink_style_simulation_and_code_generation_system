@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /** T20 函数体编辑器：params.body → set-function-body（target=both，自动同步节点扩高）+ 后端权威诊断回显 */
+import { vi } from 'vitest';
 import { makeDiagnostic, type Command, type Diagnostic } from '@ode/contracts';
 import { createBodyEditor } from './bodyEditor';
 import { createMockDiagnosticSource } from './mocks';
@@ -157,6 +158,28 @@ describe('createBodyEditor', () => {
 
     editor.setBody('y = u');
     expect(Array.from(inner.children).map((node) => node.textContent)).toEqual(['1']);
+    editor.dispose();
+  });
+
+  it('开启自动换行：行号保持逻辑行编号，行高随软换行后的视觉行数调整', () => {
+    const editor = createBodyEditor({ blockId: 'c1', body: 'def f(u):\n    return u', dispatch: () => {} });
+    expect(editor.textarea.getAttribute('wrap')).toBe('soft');
+    const measure = editor.element.querySelector('.body-line-measure') as HTMLElement;
+    expect(measure).not.toBeNull();
+    const inner = editor.element.querySelector('[data-testid="body-line-numbers"]')!.firstElementChild!;
+    const spy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.parentElement === measure ? 36 : 18;
+    });
+    try {
+      fireInput(editor, 'def f(u):\n    return u');
+      expect(Array.from(inner.children).map((node) => node.textContent)).toEqual(['1', '2']);
+      expect((inner.children[0] as HTMLElement).style.height).toBe('36px');
+      expect((inner.children[1] as HTMLElement).style.height).toBe('36px');
+    } finally {
+      spy.mockRestore();
+    }
     editor.dispose();
   });
 

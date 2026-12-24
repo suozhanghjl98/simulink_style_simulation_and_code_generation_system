@@ -1058,13 +1058,19 @@ describe('模块外观颜色', () => {
     expect(source).toContain('color: colors.text');
   });
 
-  it('func 检查器代码框仅允许纵向拖动、宽度固定且左侧行号与文本行高一致', () => {
+  it('func 检查器代码框自动换行、默认撑满剩余高度、仅纵向拖动且左侧行号与文本行高一致', () => {
     const html = readFileSync(HTML_PATH, 'utf8');
     const bodyInput = html.match(/\.inspector-host \[data-testid="body-input"\] \{([^}]*)\}/)?.[1] ?? '';
     expect(bodyInput).toContain('resize: vertical');
     expect(bodyInput).not.toMatch(/resize:\s*(both|horizontal|none)/);
-    expect(bodyInput).toContain('white-space: pre');
+    expect(bodyInput).toContain('white-space: pre-wrap');
+    expect(bodyInput).toContain('overflow-wrap: break-word');
+    expect(bodyInput).toContain('flex: 1 1 auto');
+    expect(bodyInput).not.toContain('max-height:');
     expect(bodyInput).toContain('font: 12px\/18px');
+    const codeWrap = html.match(/\.inspector-host \.body-code-wrap \{([^}]*)\}/)?.[1] ?? '';
+    expect(codeWrap).toContain('flex: 1 1 auto');
+    expect(html).toContain('.inspector-host .body-line-measure {');
     const gutter = html.match(/\.inspector-host \.body-line-numbers \{([^}]*)\}/)?.[1] ?? '';
     expect(gutter).toContain('position: absolute');
     expect(gutter).toContain('overflow: hidden');

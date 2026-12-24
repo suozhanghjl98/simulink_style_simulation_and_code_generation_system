@@ -165,12 +165,18 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   gutter.appendChild(gutterInner);
   codeWrap.appendChild(gutter);
 
+  // 与 textarea 同宽同字体的隐藏镜像，用于测量自动换行后每个逻辑行占据的视觉高度
+  const measure = doc.createElement('div');
+  measure.className = 'body-line-measure';
+  measure.setAttribute('aria-hidden', 'true');
+  codeWrap.appendChild(measure);
+
   const textarea = doc.createElement('textarea');
   textarea.value = options.body;
   textarea.setAttribute('data-testid', 'body-input');
   textarea.setAttribute('name', 'body');
   textarea.setAttribute('spellcheck', 'false');
-  textarea.setAttribute('wrap', 'off');
+  textarea.setAttribute('wrap', 'soft');
   codeWrap.appendChild(textarea);
   element.appendChild(codeWrap);
 
@@ -184,17 +190,33 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   let requestSeq = 0;
   let disposed = false;
 
+  /** 行号按逻辑行编号（1..N，不随软换行增加）；行高按镜像测得的实际视觉行数分配 */
   const renderLineNumbers = (): void => {
-    const count = Math.max(1, textarea.value.split('\n').length);
+    const lines = textarea.value.split('\n');
+    const count = Math.max(1, lines.length);
+    measure.replaceChildren();
+    const heights: number[] = [];
+    for (const line of lines) {
+      const probe = doc.createElement('div');
+      probe.textContent = line.length > 0 ? line : '\u200b';
+      measure.appendChild(probe);
+      heights.push(Math.max(18, Math.round(probe.offsetHeight || 18)));
+    }
     if (count !== lineCount) {
       lineCount = count;
       const fragment = doc.createDocumentFragment();
-      for (let i = 1; i <= count; i += 1) {
+      for (let i = 0; i < count; i += 1) {
         const row = doc.createElement('div');
-        row.textContent = String(i);
+        row.textContent = String(i + 1);
+        row.style.height = `${heights[i] ?? 18}px`;
         fragment.appendChild(row);
       }
       gutterInner.replaceChildren(fragment);
+    } else {
+      const rows = gutterInner.children;
+      for (let i = 0; i < count; i += 1) {
+        (rows[i] as HTMLElement | undefined)?.style.setProperty('height', `${heights[i] ?? 18}px`);
+      }
     }
     gutterInner.style.transform = `translateY(${-textarea.scrollTop}px)`;
   };
@@ -208,6 +230,15 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   };
   applySource(source);
   renderLineNumbers();
+
+  // 检查器拖宽或容器尺寸变化会改变软换行位置，需重算行号行高
+  const lineResizeObserver =
+    typeof ResizeObserver === 'undefined'
+      ? undefined
+      : new ResizeObserver(() => {
+          if (!disposed) renderLineNumbers();
+        });
+  lineResizeObserver?.observe(textarea);
 
   const applyHighlightRange = (range?: CharacterRange): void => {
     highlight.replaceChildren();
@@ -438,6 +469,7 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
     highlightRange: applyHighlightRange,
     dispose() {
       disposed = true;
+      lineResizeObserver?.disconnect();
       textarea.removeEventListener('input', onInput);
       textarea.removeEventListener('keydown', onKeyDown);
       textarea.removeEventListener('scroll', onScroll);
