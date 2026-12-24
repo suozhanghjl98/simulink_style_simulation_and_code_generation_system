@@ -102,7 +102,12 @@ import {
   type AckResult,
   type RunControlPanel,
 } from './ui/controls';
-import { parseProject, serializeProject, suggestProjectFilename } from './projectFile';
+import {
+  normalizeProjectFilename,
+  parseProject,
+  serializeProject,
+  suggestProjectFilename,
+} from './projectFile';
 import { ParamsPage } from './pages/ParamsPage';
 import { SignalsPage } from './pages/SignalsPage';
 
@@ -168,8 +173,12 @@ export interface AppServices {
   clearNotice(): void;
   /** 重新绑定适配器提示通道（适配器 destroy 会清空订阅集合，重新 mount 后调用） */
   resubscribeAdapterNotice(): void;
-  /** 下载当前工程为格式化 JSON 文件 */
+  /** 当前工程文件名（保存与另存为默认名） */
+  getProjectFilename(): string;
+  /** 按当前工程文件名下载为格式化 JSON 文件 */
   saveProject(): void;
+  /** 以指定文件名另存为工程；成功触发下载后更新当前工程文件名 */
+  saveProjectAs(filename: string): boolean;
   /** 以给定文档替换当前工程（清空历史、选择与诊断，回到建模页） */
   loadProject(document: ModelDocument): void;
   /** 读取并加载用户选择的工程文件；失败时保留当前文档并提示，返回是否成功 */
@@ -1039,16 +1048,18 @@ export function createAppServices(
 
   /* --------------------------- 工程保存 / 加载 --------------------------- */
 
+  /** 当前工程文件名：初始由模型名派生，加载 / 另存为后跟随实际文件名 */
+  let currentProjectFilename = suggestProjectFilename(store.getDocument());
+
   /** 下载当前工程：格式化 JSON → Blob → 临时隐藏链接触发下载并释放 ObjectURL */
-  const saveProject = (): void => {
+  const downloadProject = (filename: string): boolean => {
     const current = store.getDocument();
-    const filename = suggestProjectFilename(current);
     let text: string;
     try {
       text = serializeProject(current);
     } catch (error) {
       showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
-      return;
+      return false;
     }
     const BlobCtor = (globalThis as { Blob?: typeof Blob }).Blob;
     const UrlCtor = (globalThis as { URL?: typeof URL }).URL;
@@ -1058,7 +1069,7 @@ export function createAppServices(
       typeof UrlCtor.createObjectURL !== 'function'
     ) {
       showNotice('保存工程失败：当前环境不支持文件下载');
-      return;
+      return false;
     }
     let objectUrl: string | undefined;
     let anchor: HTMLAnchorElement | undefined;
@@ -1074,8 +1085,10 @@ export function createAppServices(
       anchor.click();
       clearNotice();
       showNotice(`工程已保存：${filename}`);
+      return true;
     } catch (error) {
       showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
     } finally {
       try {
         if (anchor && anchor.parentNode) anchor.parentNode.removeChild(anchor);
@@ -1092,13 +1105,24 @@ export function createAppServices(
     }
   };
 
+  const saveProject = (): void => {
+    downloadProject(currentProjectFilename);
+  };
+
+  const saveProjectAs = (rawFilename: string): boolean => {
+    const filename = normalizeProjectFilename(rawFilename);
+    if (!downloadProject(filename)) return false;
+    currentProjectFilename = filename;
+    return true;
+  };
+
   const resetSelectionForProject = (): void => {
     adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
     selectionStore.getState().clear();
   };
 
   /** 应用新工程：替换文档、清空历史/选择/诊断、作废后端同步缓存并切回建模页 */
-  const applyLoadedProject = (next: ModelDocument): void => {
+  const applyLoadedProject = (next: ModelDocument, filename?: string): void => {
     clearNotice();
     // 加载工程后回到主模型作用域（当前层级只是临时 UI 状态，不写入工程文件）
     navigation.getState().reset();
@@ -1106,6 +1130,7 @@ export function createAppServices(
     resetSelectionForProject();
     store.reset(next);
     adapter.render(next);
+    currentProjectFilename = normalizeProjectFilename(filename ?? suggestProjectFilename(next));
     // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
     lastSyncedBody = '';
     modelUi.setState({ compile: 'dirty', diagnostics: [], activeDiagnostic: undefined });
@@ -1149,7 +1174,9 @@ export function createAppServices(
       showNotice(`加载工程失败：${parsed.error}`);
       return false;
     }
-    applyLoadedProject(parsed.document);
+    const named = file as Blob & { name?: unknown };
+    const filename = typeof named.name === 'string' ? named.name : undefined;
+    applyLoadedProject(parsed.document, filename);
     return true;
   };
 
@@ -1261,7 +1288,9 @@ export function createAppServices(
     },
     clearNotice,
     resubscribeAdapterNotice,
+    getProjectFilename: () => currentProjectFilename,
     saveProject,
+    saveProjectAs,
     loadProject,
     loadProjectFile,
     route,
@@ -2071,15 +2100,228 @@ function HeaderNotice(props: { services: AppServices; route: PageRoute }): React
   );
 }
 
+/** 文件菜单：加载 / 保存 / 另存为工程，统一收口工程文件操作 */
+function FileMenu(props: {
+  services: AppServices;
+  onSaveAs: () => void;
+}): ReactElement {
+  const { services, onSaveAs } = props;
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const view =
+      services.document.defaultView ??
+      (typeof window !== 'undefined' ? window : undefined);
+    if (!view) return;
+    const onPointerDown = (event: Event): void => {
+      const container = rootRef.current;
+      const target = event.target as Node | null;
+      if (container && target && container.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    view.addEventListener('pointerdown', onPointerDown);
+    view.addEventListener('keydown', onKeyDown);
+    return () => {
+      view.removeEventListener('pointerdown', onPointerDown);
+      view.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, services.document]);
+
+  const run = (action: () => void): void => {
+    setOpen(false);
+    action();
+  };
+
+  return createElement(
+    'div',
+    { className: 'file-menu', ref: rootRef, 'data-testid': 'file-menu' },
+    createElement(
+      'button',
+      {
+        type: 'button',
+        className: 'file-menu-trigger',
+        'data-testid': 'file-menu-button',
+        'aria-haspopup': 'menu',
+        'aria-expanded': String(open),
+        title: '工程文件操作',
+        onClick: () => setOpen((value) => !value),
+      },
+      '文件',
+    ),
+    open
+      ? createElement(
+          'div',
+          { className: 'file-menu-list', role: 'menu', 'data-testid': 'file-menu-list' },
+          createElement(
+            'div',
+            { className: 'file-menu-caption', 'data-testid': 'file-menu-caption' },
+            `当前文件：${services.getProjectFilename()}`,
+          ),
+          createElement(
+            'button',
+            {
+              type: 'button',
+              role: 'menuitem',
+              className: 'file-menu-item',
+              'data-testid': 'load-project-button',
+              title: '从本地 JSON 文件加载工程',
+              onClick: () => run(() => fileInputRef.current?.click()),
+            },
+            '加载工程',
+          ),
+          createElement(
+            'button',
+            {
+              type: 'button',
+              role: 'menuitem',
+              className: 'file-menu-item',
+              'data-testid': 'save-project-button',
+              title: '将当前工程下载为 JSON 文件',
+              onClick: () => run(() => services.saveProject()),
+            },
+            '保存工程',
+          ),
+          createElement(
+            'button',
+            {
+              type: 'button',
+              role: 'menuitem',
+              className: 'file-menu-item',
+              'data-testid': 'save-as-project-button',
+              title: '指定文件名另存当前工程',
+              onClick: () => run(onSaveAs),
+            },
+            '另存为工程',
+          ),
+        )
+      : null,
+    createElement('input', {
+      ref: fileInputRef,
+      type: 'file',
+      accept: '.json,application/json',
+      className: 'project-file-input',
+      'data-testid': 'load-project-input',
+      'aria-hidden': 'true',
+      tabIndex: -1,
+      style: { display: 'none' },
+      onChange: (event: ReactChangeEvent<HTMLInputElement>) => {
+        const input = event.target;
+        const file = input.files && input.files.length > 0 ? input.files[0] : undefined;
+        if (!file) return;
+        void services.loadProjectFile(file).finally(() => {
+          try {
+            input.value = '';
+          } catch {
+            // 某些环境禁止清空 file input，忽略即可
+          }
+        });
+      },
+    }),
+  );
+}
+
+/** 另存为对话框：输入目标文件名（可省略 .json），确认后下载并切换当前工程文件名 */
+function SaveAsDialog(props: {
+  initialFilename: string;
+  onConfirm: (filename: string) => void;
+  onCancel: () => void;
+}): ReactElement {
+  const { initialFilename, onConfirm, onCancel } = props;
+  const [value, setValue] = useState(initialFilename);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+  const submit = (): void => {
+    if (value.trim() === '') return;
+    onConfirm(value);
+  };
+  return createElement(
+    'div',
+    {
+      className: 'save-as-overlay',
+      'data-testid': 'save-as-overlay',
+      onMouseDown: (event: { target: unknown; currentTarget: unknown }) => {
+        if (event.target === event.currentTarget) onCancel();
+      },
+    },
+    createElement(
+      'div',
+      {
+        className: 'save-as-dialog',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '另存为工程',
+        'data-testid': 'save-as-dialog',
+        onKeyDown: (event: { key: string; preventDefault(): void }) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            onCancel();
+          } else if (event.key === 'Enter') {
+            event.preventDefault();
+            submit();
+          }
+        },
+      },
+      createElement('h2', { className: 'save-as-title' }, '另存为工程'),
+      createElement(
+        'label',
+        { className: 'save-as-label', htmlFor: 'save-as-filename' },
+        '文件名（可省略 .json 后缀）',
+      ),
+      createElement('input', {
+        id: 'save-as-filename',
+        ref: inputRef,
+        type: 'text',
+        className: 'save-as-input',
+        'data-testid': 'save-as-filename-input',
+        value,
+        onChange: (event: ReactChangeEvent<HTMLInputElement>) => setValue(event.target.value),
+      }),
+      createElement(
+        'div',
+        { className: 'save-as-actions' },
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'save-as-cancel',
+            'data-testid': 'save-as-cancel-button',
+            onClick: onCancel,
+          },
+          '取消',
+        ),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'save-as-confirm',
+            'data-testid': 'save-as-confirm-button',
+            onClick: submit,
+          },
+          '保存',
+        ),
+      ),
+    ),
+  );
+}
+
 /** 页头：三个页面各自有独立 URL，切换不重建服务对象 */
 function AppHeader(props: {
   services: AppServices;
   route: PageRoute;
   current: ModelDocument;
   typeCount: number;
+  onSaveAs: () => void;
 }): ReactElement {
-  const { services, route, current, typeCount } = props;
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { services, route, current, typeCount, onSaveAs } = props;
   const activePrimary = primaryRouteOf(route);
   return createElement(
     'header',
@@ -2109,52 +2351,7 @@ function AppHeader(props: {
     ),
     createElement(HeaderNotice, { services, route }),
     createElement('span', { className: 'spacer' }),
-    createElement(
-      'button',
-      {
-        type: 'button',
-        className: 'project-button',
-        'data-testid': 'save-project-button',
-        title: '将当前工程下载为 JSON 文件',
-        onClick: () => services.saveProject(),
-      },
-      '保存工程',
-    ),
-    createElement(
-      'button',
-      {
-        type: 'button',
-        className: 'project-button project-button-load',
-        'data-testid': 'load-project-button',
-        title: '从本地 JSON 文件加载工程',
-        onClick: () => {
-          fileInputRef.current?.click();
-        },
-      },
-      '加载工程',
-    ),
-    createElement('input', {
-      ref: fileInputRef,
-      type: 'file',
-      accept: '.json,application/json',
-      className: 'project-file-input',
-      'data-testid': 'load-project-input',
-      'aria-hidden': 'true',
-      tabIndex: -1,
-      style: { display: 'none' },
-      onChange: (event: ReactChangeEvent<HTMLInputElement>) => {
-        const input = event.target;
-        const file = input.files && input.files.length > 0 ? input.files[0] : undefined;
-        if (!file) return;
-        void services.loadProjectFile(file).finally(() => {
-          try {
-            input.value = '';
-          } catch {
-            // 某些环境禁止清空 file input，忽略即可
-          }
-        });
-      },
-    }),
+    createElement(FileMenu, { services, onSaveAs }),
     createElement(
       'span',
       { 'data-testid': 'block-count' },
@@ -2165,6 +2362,7 @@ function AppHeader(props: {
       {
         type: 'button',
         'data-testid': 'connect-runtime',
+        title: '建立与后端求解运行时的 WebSocket 连接，用于编译、运行和接收示波器帧数据',
         onClick: () => services.controller.connect(),
       },
       '连接运行时',
@@ -2572,6 +2770,7 @@ export function AppView(props: { services: AppServices }): ReactElement {
   const items = createPaletteItems(services.registry);
   const needsCompile = useSyncExternalStore(services.store.subscribe, services.store.needsCompile);
   const route = useRoute(services);
+  const [saveAsOpen, setSaveAsOpen] = useState(false);
   return createElement(
     'div',
     {
@@ -2580,7 +2779,13 @@ export function AppView(props: { services: AppServices }): ReactElement {
       'data-page': route,
       'data-needs-compile': String(needsCompile),
     },
-    createElement(AppHeader, { services, route, current, typeCount: items.length }),
+    createElement(AppHeader, {
+      services,
+      route,
+      current,
+      typeCount: items.length,
+      onSaveAs: () => setSaveAsOpen(true),
+    }),
     isModelGroupRoute(route)
       ? createElement(ModelGroupTabs, { services, route })
       : null,
@@ -2593,6 +2798,15 @@ export function AppView(props: { services: AppServices }): ReactElement {
           : route === 'run'
             ? createElement(RunPage, { services, current })
             : createElement(ResultsPage, { services }),
+    saveAsOpen
+      ? createElement(SaveAsDialog, {
+          initialFilename: services.getProjectFilename(),
+          onConfirm: (filename: string) => {
+            if (services.saveProjectAs(filename)) setSaveAsOpen(false);
+          },
+          onCancel: () => setSaveAsOpen(false),
+        })
+      : null,
   );
 }
 

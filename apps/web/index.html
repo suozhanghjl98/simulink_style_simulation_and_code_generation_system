@@ -38,12 +38,50 @@
         background: var(--accent); color: #fff; font-size: 12px;
       }
       .app-header button:hover { background: #245bc0; }
-      .app-header .project-button { min-width: 78px; }
-      .app-header .project-button-load {
-        background: #fff; color: var(--accent);
+      .app-header .file-menu { position: relative; }
+      .app-header .file-menu-trigger { min-width: 64px; }
+      .app-header .file-menu-list {
+        position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
+        min-width: 176px; padding: 5px; margin: 0;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+        box-shadow: 0 8px 24px rgba(27, 35, 51, .12);
+        display: flex; flex-direction: column; gap: 2px;
       }
-      .app-header .project-button-load:hover { background: var(--accent-soft); }
+      .app-header .file-menu-caption {
+        padding: 5px 8px; font-size: 11px; color: var(--muted);
+        border-bottom: 1px solid var(--line); margin-bottom: 3px;
+        max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .app-header .file-menu-item {
+        width: 100%; text-align: left; padding: 7px 10px;
+        border: 1px solid transparent; border-radius: 5px;
+        background: transparent; color: var(--ink); font-size: 12px;
+      }
+      .app-header .file-menu-item:hover { background: var(--accent-soft); color: var(--accent); }
       .app-header .project-file-input { display: none; }
+      .save-as-overlay {
+        position: fixed; inset: 0; z-index: 50;
+        background: rgba(27, 35, 51, .32); display: flex; align-items: center; justify-content: center;
+      }
+      .save-as-dialog {
+        width: 340px; max-width: calc(100vw - 32px); padding: 18px 20px;
+        background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+        box-shadow: 0 12px 36px rgba(27, 35, 51, .2);
+        display: flex; flex-direction: column; gap: 10px;
+      }
+      .save-as-title { margin: 0; font-size: 15px; font-weight: 650; }
+      .save-as-label { font-size: 12px; color: var(--muted); }
+      .save-as-input {
+        width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+        background: var(--panel); color: var(--ink); font-size: 13px;
+      }
+      .save-as-input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+      .save-as-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+      .save-as-actions button { padding: 6px 14px; border-radius: 6px; font-size: 12px; }
+      .save-as-cancel { border: 1px solid var(--line); background: var(--panel); color: var(--muted); }
+      .save-as-cancel:hover { background: var(--bg); }
+      .save-as-confirm { border: 1px solid var(--accent); background: var(--accent); color: #fff; }
+      .save-as-confirm:hover { background: #245bc0; }
       .app-header .header-notice {
         max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         padding: 3px 8px; border: 1px solid #d9480f; border-radius: 5px;

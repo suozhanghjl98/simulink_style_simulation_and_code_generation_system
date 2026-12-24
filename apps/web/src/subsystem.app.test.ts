@@ -488,6 +488,7 @@ describe('复制子模块与保存加载', () => {
       await fireClick(q('[data-testid="enter-subsystem-button"]'));
       expect(app.getScopeStack()).toHaveLength(1);
       // 保存完整文档
+      await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(captured.blob).toBeInstanceOf(Blob);
       const text = await captured.blob!.text();

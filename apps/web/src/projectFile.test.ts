@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ModelDocument } from '@ode/contracts';
 import {
   PROJECT_FILENAME_FALLBACK,
+  normalizeProjectFilename,
   parseProject,
   serializeProject,
   suggestProjectFilename,
@@ -202,5 +203,20 @@ describe('projectFile 文件名生成', () => {
     });
     expect(filename).toBe('小幅度单摆示例（显式 sin 块 + 1_s 反馈）.json');
     expect(filename).not.toMatch(/[<>:"/\\|?*]/);
+  });
+});
+
+describe('normalizeProjectFilename', () => {
+  it('允许带或不带 .json 后缀，去掉重复后缀并统一为 .json', () => {
+    expect(normalizeProjectFilename('demo')).toBe('demo.json');
+    expect(normalizeProjectFilename('demo.JSON')).toBe('demo.json');
+    expect(normalizeProjectFilename('  demo.json.json  ')).toBe('demo.json');
+  });
+
+  it('清理非法字符与 Windows 保留名，空输入回退默认文件名', () => {
+    expect(normalizeProjectFilename('单摆/模型: v1.json')).toBe('单摆_模型_ v1.json');
+    expect(normalizeProjectFilename('CON.json')).toBe('_CON.json');
+    expect(normalizeProjectFilename('   .json  ')).toBe(`${PROJECT_FILENAME_FALLBACK}.json`);
+    expect(normalizeProjectFilename(undefined)).toBe(`${PROJECT_FILENAME_FALLBACK}.json`);
   });
 });

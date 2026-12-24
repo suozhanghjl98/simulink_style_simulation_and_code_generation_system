@@ -164,3 +164,16 @@ export function suggestProjectFilename(
     PROJECT_FILENAME_FALLBACK;
   return `${base}${PROJECT_FILE_EXTENSION}`;
 }
+
+/**
+ * 用户在「另存为」对话框输入的文件名 → 安全 .json 文件名。
+ * 允许带或不带 .json 后缀（大小写不敏感），去掉尾部重复扩展名后再清理非法字符。
+ */
+export function normalizeProjectFilename(raw: unknown): string {
+  let base = typeof raw === 'string' ? raw.trim() : '';
+  const suffix = new RegExp(`${PROJECT_FILE_EXTENSION.replace('.', '\\.')}$`, 'i');
+  while (suffix.test(base)) {
+    base = base.replace(suffix, '').trim();
+  }
+  return suggestProjectFilename({ name: base });
+}

@@ -1561,13 +1561,18 @@ async function chooseProjectFile(input: HTMLInputElement, file: File): Promise<v
 }
 
 describe('工程保存与加载', () => {
-  it('各页面页头均提供保存工程/加载工程按钮与隐藏文件输入，点击加载触发文件选择', async () => {
+  it('各页面页头均提供文件菜单（加载/保存/另存为）与隐藏文件输入，点击加载触发文件选择', async () => {
     const { app, root, q, dispose } = await mountApp({
       store: createAppStore(observerDocument()),
     });
     try {
-      expect(q('[data-testid="save-project-button"]')?.textContent).toBe('保存工程');
+      expect(q('[data-testid="file-menu-button"]')?.textContent).toBe('文件');
+      expect(q('[data-testid="file-menu-list"]')).toBeNull();
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      expect(q('[data-testid="file-menu-list"]')).not.toBeNull();
       expect(q('[data-testid="load-project-button"]')?.textContent).toBe('加载工程');
+      expect(q('[data-testid="save-project-button"]')?.textContent).toBe('保存工程');
+      expect(q('[data-testid="save-as-project-button"]')?.textContent).toBe('另存为工程');
       const input = q<HTMLInputElement>('[data-testid="load-project-input"]');
       expect(input).not.toBeNull();
       expect(input?.getAttribute('type')).toBe('file');
@@ -1578,14 +1583,94 @@ describe('工程保存与加载', () => {
       const clickSpy = vi.spyOn(input!, 'click').mockImplementation(() => undefined);
       await fireClick(q('[data-testid="load-project-button"]'));
       expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(q('[data-testid="file-menu-list"]')).toBeNull();
 
       await act(async () => { app.route.set('results'); });
       expect(q('[data-testid="page-results"]')).not.toBeNull();
-      expect(q('[data-testid="save-project-button"]')).not.toBeNull();
-      expect(q('[data-testid="load-project-button"]')).not.toBeNull();
+      expect(q('[data-testid="file-menu-button"]')).not.toBeNull();
       expect(q('[data-testid="load-project-input"]')).not.toBeNull();
     } finally {
       await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('文件菜单支持 Esc 关闭与点击外部关闭，另存为项打开文件名对话框且可取消', async () => {
+    const { q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      expect(q('[data-testid="file-menu-list"]')).not.toBeNull();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(q('[data-testid="file-menu-list"]')).toBeNull();
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await act(async () => {
+        document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      });
+      expect(q('[data-testid="file-menu-list"]')).toBeNull();
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-as-project-button"]'));
+      expect(q('[data-testid="save-as-dialog"]')).not.toBeNull();
+      await fireClick(q('[data-testid="save-as-cancel-button"]'));
+      expect(q('[data-testid="save-as-dialog"]')).toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('另存为工程：规范化用户输入文件名并下载，后续保存沿用新文件名；加载工程后沿用加载文件名', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    const downloads: string[] = [];
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const hadRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true, writable: true, value: (_blob: Blob) => 'blob:save-as-url',
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: () => undefined });
+    const clickSpy = vi.spyOn(HTMLElement.prototype, 'click').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this instanceof HTMLAnchorElement) downloads.push(this.download);
+    });
+    try {
+      const initialName = app.getProjectFilename();
+      expect(initialName.endsWith('.json')).toBe(true);
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-as-project-button"]'));
+      const input = q<HTMLInputElement>('[data-testid="save-as-filename-input"]')!;
+      expect(input.value).toBe(initialName);
+      await act(async () => {
+        const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        valueSetter?.call(input, ' 别名/模型: v2.JSON ');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await fireClick(q('[data-testid="save-as-confirm-button"]'));
+      expect(q('[data-testid="save-as-dialog"]')).toBeNull();
+      expect(app.getProjectFilename()).toBe('别名_模型_ v2.json');
+      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.json');
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.json');
+
+      await chooseProjectFile(q<HTMLInputElement>('[data-testid="load-project-input"]')!, {
+        name: '外部工程.json',
+        type: 'application/json',
+        text: async () => JSON.stringify(observerDocument()),
+      } as unknown as File);
+      expect(app.getProjectFilename()).toBe('外部工程.json');
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      expect(q('[data-testid="file-menu-caption"]')?.textContent).toContain('外部工程.json');
+    } finally {
+      clickSpy.mockRestore();
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
+      if (hadRevoke) Object.defineProperty(URL, 'revokeObjectURL', hadRevoke);
+      else Reflect.deleteProperty(URL, 'revokeObjectURL');
       await dispose();
     }
   });
@@ -1621,6 +1706,7 @@ describe('工程保存与加载', () => {
       }
     });
     try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(createObjectURL).toHaveBeenCalledTimes(1);
       expect(captured.blob).toBeInstanceOf(Blob);
@@ -1654,6 +1740,7 @@ describe('工程保存与加载', () => {
       value: undefined,
     });
     try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('保存工程失败');
       expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('不支持');
