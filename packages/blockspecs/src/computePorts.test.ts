@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assignOutputNames, computePortsFromBody } from './computePorts';
+import { assignOutputNames, computePortsFromBody, portsForBlock } from './computePorts';
 import { COMPUTE_SPEC } from './blocks';
 
 describe('computePortsFromBody：Python 函数定义 → 输入/输出端口', () => {
@@ -37,7 +37,52 @@ describe('computePortsFromBody：Python 函数定义 → 输入/输出端口', (
 
   it('COMPUTE_SPEC 不再声明静态端口与 inputs/outputs 参数', () => {
     expect(COMPUTE_SPEC.ports).toEqual([]);
-    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body']);
+    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body', 'language']);
     expect(COMPUTE_SPEC.displayName).toBe('func');
+  });
+});
+
+describe('computePortsFromBody：odePy 端口派生', () => {
+  const odeBody = [
+    'def ctrl(u: float32, k: const float32) -> (v: float32, ok: bool):',
+    '    v = u * k',
+    '    ok = v > 0',
+    '    return v, ok',
+  ].join('\n');
+
+  it('language=odepy 时按返回注解命名输出，const 参数不进入 inputs', () => {
+    expect(computePortsFromBody(odeBody, 'odepy')).toEqual({
+      inputs: ['u'],
+      outputs: ['v', 'ok'],
+    });
+  });
+
+  it('-> T 单类型注解输出 y（与输入重名则回退）', () => {
+    expect(computePortsFromBody('def f(u: float32) -> float32:\n    return u + 1', 'odepy'))
+      .toEqual({ inputs: ['u'], outputs: ['y'] });
+    expect(computePortsFromBody('def f(y: float32) -> float32:\n    return y', 'odepy'))
+      .toEqual({ inputs: ['y'], outputs: ['y_1'] });
+  });
+
+  it('无返回注解时退化为旧 return 反推规则', () => {
+    expect(computePortsFromBody('def f(u: float32, k: const float32):\n    s = u + k\n    return s, u', 'odepy'))
+      .toEqual({ inputs: ['u'], outputs: ['s', 'y2'] });
+  });
+
+  it('language 非 odePy 时保持既有逻辑（const 参数按普通参数处理）', () => {
+    expect(computePortsFromBody(odeBody)).toBeUndefined();
+    expect(computePortsFromBody('def f(u, v):\n    return u + v')).toEqual({
+      inputs: ['u', 'v'],
+      outputs: ['y'],
+    });
+    expect(computePortsFromBody('def f(u, v):\n    return u + v', 'python-subset'))
+      .toEqual({ inputs: ['u', 'v'], outputs: ['y'] });
+  });
+
+  it('portsForBlock 透传 params.language', () => {
+    const specs = portsForBlock(COMPUTE_SPEC, { body: odeBody, language: 'odepy' });
+    expect(specs.map((p) => `${p.direction}:${p.name}`)).toEqual(['in:u', 'out:v', 'out:ok']);
+    const legacy = portsForBlock(COMPUTE_SPEC, { body: 'def f(u, v):\n    return u + v' });
+    expect(legacy.map((p) => `${p.direction}:${p.name}`)).toEqual(['in:u', 'in:v', 'out:y']);
   });
 });

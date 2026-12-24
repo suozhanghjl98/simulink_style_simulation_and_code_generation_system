@@ -63,8 +63,12 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
       expect(key === 'ui:order' || key === 'ui:submitButtonOptions' || !key.includes(':')).toBe(true);
     }
     expect(appearanceUiSchema(ZOH_SPEC)['ui:order']).toEqual(['ts']);
-    expect(appearanceUiSchema(COMPUTE_SPEC)['ui:order']).toEqual(['body']);
-    expect((appearanceUiSchema(COMPUTE_SPEC).body as Record<string, unknown>)['ui:widget']).toBe('hidden');
+    const computeUi = appearanceUiSchema(COMPUTE_SPEC);
+    expect(computeUi['ui:order']).toEqual(['body', 'language']);
+    expect((computeUi.body as Record<string, unknown>)['ui:widget']).toBe('hidden');
+    expect((computeUi.language as Record<string, unknown> | undefined)?.['ui:widget']).not.toBe(
+      'hidden',
+    );
     dispose();
   });
 
@@ -343,10 +347,31 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     dispose();
   });
 
-  it('无可见参数字段时隐藏参数框，但保留隐藏字段供诊断高亮定位', () => {
+  it('仅隐藏字段时隐藏参数框；Compute 现有可见 language，body 隐藏字段仍保留供诊断高亮定位', () => {
+    const bodyOnlySpec: BlockSpec = {
+      ...COMPUTE_SPEC,
+      params: {
+        ...COMPUTE_SPEC.params,
+        properties: { body: COMPUTE_SPEC.params.properties!.body },
+        required: ['body'],
+      },
+    };
+    const bodyOnly = setup(bodyOnlySpec, { body: 'def f(u):\n    return u' });
+    expect(bodyOnly.panel.element.hidden).toBe(true);
+    expect(bodyOnly.panel.element.querySelector('form')).not.toBeNull();
+    expect(bodyOnly.panel.highlightField('/semantic/blocks/0/params/body')).toBe('body');
+    bodyOnly.dispose();
+
     const compute = setup(COMPUTE_SPEC, { body: 'def f(u):\n    return u' });
-    expect(compute.panel.element.hidden).toBe(true);
-    expect(compute.panel.element.querySelector('form')).not.toBeNull();
+    expect(compute.panel.element.hidden).toBe(false);
+    const language = compute.panel.element.querySelector('#root_language') as HTMLSelectElement | null;
+    expect(language).not.toBeNull();
+    expect(language!.tagName).toBe('SELECT');
+    expect(Array.from(language!.options).map((option) => option.textContent)).toEqual([
+      'python-subset',
+      'odepy',
+    ]);
+    expect(compute.panel.element.querySelector('#root_body')).not.toBeNull();
     expect(compute.panel.highlightField('/semantic/blocks/0/params/body')).toBe('body');
     compute.dispose();
 

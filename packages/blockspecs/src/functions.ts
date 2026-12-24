@@ -5,7 +5,8 @@
  * 覆盖 02 号 1.2.2 受限函数体语法与 03 号 2.2 节允许的算子：
  *   算术 (+ - * / // % ^)、min/max、sat/clamp、三角 (sin/cos/tan/atan/atan2)、
  *   sqrt/abs/exp/log/tanh/sign、mux/demux、比较 (eq/ne/lt/le/gt/ge)、
- *   逻辑 (and/or/not，Python 真值语义)、gain/neg/identity。
+ *   逻辑 (and/or/not，Python 真值语义)、gain/neg/identity、
+ *   位运算 (band/bor/bxor/bnot/shl/shr，int32 补码语义)。
  *   运算符语义与 Python 对齐：`%` 为地板模（结果符号随除数）、`//` 为地板除。
  *
  * 模板占位符约定（供 T10/T13 只读消费）：`{0}`…`{n-1}`，n = signature.arity，
@@ -104,6 +105,20 @@ const BOOLEAN_OUTPUT: DefineOptions = {
 
 const SATURATION_OUTPUT: DefineOptions = { overflow: 'sat' };
 
+/**
+ * 位运算口径：操作数先按 int32（有符号 32 位补码）截断，输出亦为 int32 范围内的数值
+ * （由 real_t = double 精确承载，无需额外类型）；回绕而非饱和。
+ */
+const BITWISE_OUTPUT: DefineOptions = {
+  overflow: 'wrap',
+  promotion: 'real -> int32_t (ToInt32 截断为 32 位补码)，逐位运算后以 real_t 精确承载',
+};
+
+/** 移位量取低 5 位（0..31），保证 JS 与 C99 对 >=32 或负移位量逐位一致 */
+function shiftCount(n: number): number {
+  return (n | 0) & 31;
+}
+
 const DEFINITIONS: readonly FunctionSpec[] = [
   define('add', ['a', 'b'], (a, b) => a + b, '(({0}) + ({1}))'),
   define('sub', ['a', 'b'], (a, b) => a - b, '(({0}) - ({1}))'),
@@ -175,6 +190,38 @@ const DEFINITIONS: readonly FunctionSpec[] = [
   define('eq', ['a', 'b'], (a, b) => (a === b ? 1 : 0), '(({0}) == ({1}))', BOOLEAN_OUTPUT),
   define('ne', ['a', 'b'], (a, b) => (a !== b ? 1 : 0), '(({0}) != ({1}))', BOOLEAN_OUTPUT),
   define('identity', ['a'], (a) => a, '(({0}))'),
+  /**
+   * 位运算算子（与 legacy python-subset 的 `^` 幂运算无关，仅按算子 ID 调用）。
+   * C99 模板依赖 <stdint.h> 的 int32_t / uint32_t：component 代码生成始终包含该头，
+   * T13 c99 代码生成在存在类型化全局参数时包含；操作数须为 int32 可表示的整数值
+   * （浮点向零截断），使 double → int32_t 的转换在 C99 下有定义且与 JS ToInt32 一致。
+   *
+   * 取舍：JS ~ / & / | / ^ 与 C 对 int32 补码结果逐位一致；但 C99 对有符号数左移
+   * 及负有符号数右移分别为 UB / 实现定义行为，故移位一律先转 uint32_t，
+   * 移位量 & 31u 取低 5 位；左移后转回 int32_t 实现 32 位回绕，
+   * 右移用 uint32_t 逻辑右移 + 符号位扩展掩码（~(~0u >> s) 在 s == 0 时恰为 0，
+   * 避开 C99 移位 32 位的 UB）实现算术右移，与 JS `>>` 逐位一致。
+   */
+  define('band', ['a', 'b'], (a, b) => a & b, '((int32_t)((int32_t)({0}) & (int32_t)({1})))', BITWISE_OUTPUT),
+  define('bor', ['a', 'b'], (a, b) => a | b, '((int32_t)((int32_t)({0}) | (int32_t)({1})))', BITWISE_OUTPUT),
+  define('bxor', ['a', 'b'], (a, b) => a ^ b, '((int32_t)((int32_t)({0}) ^ (int32_t)({1})))', BITWISE_OUTPUT),
+  define('bnot', ['a'], (a) => ~a, '((int32_t)(~(int32_t)({0})))', BITWISE_OUTPUT),
+  // 左移：uint32_t 移位天然模 2^32 回绕，再转回 int32_t；绝不对有符号数做 <<
+  define(
+    'shl',
+    ['a', 'b'],
+    (a, b) => (a | 0) << shiftCount(b),
+    '((int32_t)((uint32_t)(int32_t)({0}) << ((uint32_t)(int32_t)({1}) & 31u)))',
+    BITWISE_OUTPUT,
+  ),
+  // 算术右移：uint32_t 逻辑右移 + 符号位填充；0u - ((A >> 31) & 1u) 为符号掩码
+  define(
+    'shr',
+    ['a', 'b'],
+    (a, b) => (a | 0) >> shiftCount(b),
+    '((int32_t)(((uint32_t)(int32_t)({0}) >> ((uint32_t)(int32_t)({1}) & 31u)) | ((0u - (((uint32_t)(int32_t)({0}) >> 31) & 1u)) & (~((~(uint32_t)0) >> ((uint32_t)(int32_t)({1}) & 31u))))))',
+    BITWISE_OUTPUT,
+  ),
 ];
 
 /** 冻结的算子定义数组（注册表单例的唯一数据源） */

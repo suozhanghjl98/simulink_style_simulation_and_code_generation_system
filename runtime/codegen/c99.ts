@@ -924,9 +924,11 @@ export function generateC99(
     ctx.sourceById.set(source.id, expr);
     if (source.name) ctx.sourceById.set(source.name, expr);
   }
+  // 按需判定 <stdint.h>：仅当参数结构体或实际生成的算子表达式含定宽整数类型时包含
+  let needsStdint = false;
   for (const node of plan.nodes ?? []) {
     for (const operand of node.in) operandExpr(ctx, operand);
-    nodeExpression(ctx, node); // 校验 arity 与 FunctionSpec
+    if (/\b(?:u?int32_t)\b/.test(nodeExpression(ctx, node))) needsStdint = true; // 校验 arity 与 FunctionSpec
   }
 
   const headerBuilder = new CodeBuilder();
@@ -936,6 +938,8 @@ export function generateC99(
   builder.line(`#include "${modelName}.h"`);
   if (paramEntries.length > 0) {
     builder.line('#include <stdbool.h>');
+    builder.line('#include <stdint.h>');
+  } else if (needsStdint) {
     builder.line('#include <stdint.h>');
   }
   builder.line('');

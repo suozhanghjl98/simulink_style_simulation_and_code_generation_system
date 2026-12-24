@@ -110,7 +110,12 @@ describe('createInspector / 诊断定位', () => {
   it('每条诊断由 origin 唯一定位到视图节点/端口，path 用于字段', () => {
     const { adapter, inspector, dispose } = setup();
     expect(inspector.paramPanel.schema).toBe(COMPUTE_SPEC.params);
-    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body']);
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body', 'language']);
+    expect(inspector.paramPanel.schema.properties?.language).toMatchObject({
+      enum: ['python-subset', 'odepy'],
+      default: 'python-subset',
+    });
+    expect(inspector.paramPanel.uiSchema.body).toMatchObject({ 'ui:widget': 'hidden' });
     expect(inspector.paramPanel.element.querySelector('[id^="root_inputs"]')).toBeNull();
     expect(inspector.paramPanel.element.querySelector('[id^="root_outputs"]')).toBeNull();
     expect(inspector.bodyEditor?.getBody()).toBe(COMPUTE_BODY);
@@ -280,14 +285,16 @@ describe('createInspector / 诊断定位', () => {
     dispose();
   });
 
-  it('Compute 参数面板只保留 body，不再渲染 inputs/outputs 端口名字段', () => {
+  it('Compute 参数面板只保留 body 与 language，不再渲染 inputs/outputs 端口名字段', () => {
     const { inspector, dispose } = mountOwned();
     const panel = inspector.paramPanel.element;
     expect(panel.querySelector('#root_inputs')).toBeNull();
     expect(panel.querySelector('#root_outputs')).toBeNull();
     expect(panel.querySelector('#root_inputs__add')).toBeNull();
     expect(panel.querySelector('#root_outputs__add')).toBeNull();
-    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body']);
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body', 'language']);
+    expect(panel.querySelector('#root_language')).not.toBeNull();
+    expect(panel.querySelector('#root_body')).not.toBeNull();
     dispose();
   });
 

@@ -217,3 +217,36 @@ describe('elaborateBody：端口推导、结构化输入、确定性与顺序', 
     expect(r.opNodes).toEqual([]);
   });
 });
+
+describe('elaborateBody：params.language 语言分发', () => {
+  it('language=odepy 走带类型注解的 ODEPy 解析，缺省与 python-subset 行为一致', () => {
+    const odepyBody = 'def f(u: float64) -> float64:\n    return u + 1.0';
+    const r = stage(
+      makeFlat({ id: 'c1', inputs: ['u'], params: { body: odepyBody, language: 'odepy' } }),
+      registry,
+    );
+    expect(r.ok).toBe(true);
+    expect(r.bodies.c1!.inputs).toEqual(['u']);
+    expect(r.bodies.c1!.outputs).toEqual(['y']);
+    // 缺省 python-subset 无法解析 ODEPy 类型注解，证明 language=odepy 确实走了分发
+    expect(
+      stage(makeFlat({ id: 'c1', inputs: ['u'], params: { body: odepyBody } }), registry).ok,
+    ).toBe(false);
+
+    const python = JSON.stringify(
+      stage(makeFlat({ id: 'c1', inputs: ['u'], params: { body: STATIC_BODY } }), registry),
+    );
+    expect(
+      JSON.stringify(
+        stage(
+          makeFlat({
+            id: 'c1',
+            inputs: ['u'],
+            params: { body: STATIC_BODY, language: 'python-subset' },
+          }),
+          registry,
+        ),
+      ),
+    ).toBe(python);
+  });
+});

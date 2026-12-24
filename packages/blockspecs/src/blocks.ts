@@ -197,6 +197,13 @@ export const COMPUTE_SPEC: BlockSpec = {
         type: 'string',
         minLength: 1,
       },
+      language: {
+        title: '函数体语言',
+        description: '选择 Compute 函数体脚本语言；缺省 python-subset 保持既有行为',
+        type: 'string',
+        enum: ['python-subset', 'odepy'],
+        default: 'python-subset',
+      },
     },
     required: ['body'],
     additionalProperties: false,

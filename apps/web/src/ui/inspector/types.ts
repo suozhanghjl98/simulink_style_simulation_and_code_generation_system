@@ -15,6 +15,8 @@ export interface CompileDiagnosticsRequest {
   blockId: string;
   /** 编排层裁决：Compute 函数体字段名统一 params.body */
   body: string;
+  /** 函数体语言（缺省 python-subset） */
+  language?: string;
 }
 
 /** 后端权威编译诊断源；T20 用 mock 实现，不 import 编译器或同批其它卡 */

@@ -652,11 +652,17 @@ describe('模块设置精简（检查器）', () => {
     }
   });
 
-  it('无可用参数时隐藏检查器参数框（Compute / 输出标签 / 无外部参数的子模块）', async () => {
+  it('无可用参数时隐藏检查器参数框（输出标签 / 无外部参数的子模块）；Compute 显示 language 下拉与 body 编辑器', async () => {
     const { app, q, dispose } = await mountApp();
     try {
       await select(app, ['src']);
-      expect(q('[data-testid="param-panel"]')?.hidden).toBe(true);
+      expect(q('[data-testid="param-panel"]')?.hidden).toBe(false);
+      const languageSelect = q<HTMLSelectElement>('#root_language');
+      expect(languageSelect).not.toBeNull();
+      expect(Array.from(languageSelect!.options).map((option) => option.textContent)).toEqual([
+        'python-subset',
+        'odepy',
+      ]);
       expect(q('[data-testid="body-editor"]')).not.toBeNull();
 
       await packZeta(app);

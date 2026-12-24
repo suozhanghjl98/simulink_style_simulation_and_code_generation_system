@@ -164,7 +164,8 @@ export function normalizedRect(
 function isSourceCompute(params: Readonly<Record<string, unknown>> | undefined): boolean {
   const body = params?.body;
   if (typeof body !== 'string') return false;
-  const derived = computePortsFromBody(body);
+  const language = typeof params?.language === 'string' ? params.language : undefined;
+  const derived = computePortsFromBody(body, language);
   return derived !== undefined && derived.inputs.length === 0 && derived.outputs.length > 0;
 }
 

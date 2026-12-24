@@ -24,7 +24,8 @@ import {
   makeDiagnostic,
 } from '../../../packages/contracts/src/index';
 import { functionRegistry as defaultFunctionRegistry } from '../../../packages/blockspecs/src/index';
-import { parseBody, type ParsedBody } from '../../../packages/compiler/src/body/index';
+import type { ParsedBody } from '../../../packages/compiler/src/body/index';
+import { parseBodyForLanguage } from '../../../packages/odepy/src/dispatch';
 import {
   isSampleRateParamKey,
   lookupParamValue,
@@ -816,13 +817,17 @@ export function extractComponentGraph(
       const parseConstants: Record<string, number> = localScope
         ? { ...constants, ...localScope.values }
         : constants;
-      parsed = parseBody(bodyText, {
-        blockId: raw.id,
-        constants: parseConstants,
-        inputs: [],
-        tunableNames: [],
-        registry,
-      });
+      parsed = parseBodyForLanguage(
+        bodyText,
+        typeof raw.params.language === 'string' ? raw.params.language : undefined,
+        {
+          blockId: raw.id,
+          constants: parseConstants,
+          inputs: [],
+          tunableNames: [],
+          registry,
+        },
+      );
       if (localScope && Object.keys(localScope.keys).length > 0) {
         parsed = {
           ...parsed,

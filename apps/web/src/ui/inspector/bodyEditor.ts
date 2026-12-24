@@ -14,6 +14,8 @@ export interface BodyEditorOptions {
   diagnostics?: DiagnosticSource;
   onDiagnostics?: (diagnostics: readonly Diagnostic[], body: string) => void;
   document?: Document;
+  /** 函数体语言（缺省 python-subset），仅用于诊断请求与 label 文案 */
+  language?: string;
 }
 
 export interface BodyEditor {
@@ -23,9 +25,17 @@ export interface BodyEditor {
   getBody(): string;
   /** 外部 store 回写，不触发 Command 与后端请求 */
   setBody(body: string): void;
+  /** 更新语言（仅影响诊断请求参数与 label 文案） */
+  setLanguage(language?: string): void;
   /** 诊断 offset 字符区间高亮（含 textarea 选区） */
   highlightRange(range?: CharacterRange): void;
   dispose(): void;
+}
+
+function labelForLanguage(language?: string): string {
+  return language === 'odepy'
+    ? 'ODEPy 函数定义 (params.body)'
+    : 'Python 函数定义 (params.body)';
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -40,8 +50,9 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   element.setAttribute('data-testid', 'body-editor');
   element.setAttribute('data-block-id', options.blockId);
 
+  let language = options.language;
   const label = doc.createElement('label');
-  label.textContent = 'Python 函数定义 (params.body)';
+  label.textContent = labelForLanguage(language);
   const textarea = doc.createElement('textarea');
   textarea.value = options.body;
   textarea.setAttribute('data-testid', 'body-input');
@@ -60,7 +71,13 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
   const requestDiagnostics = (body: string): void => {
     if (!options.diagnostics) return;
     const seq = ++requestSeq;
-    void Promise.resolve(options.diagnostics.compile({ blockId: options.blockId, body })).then(
+    void Promise.resolve(
+      options.diagnostics.compile({
+        blockId: options.blockId,
+        body,
+        ...(language !== undefined ? { language } : {}),
+      }),
+    ).then(
       (result) => {
         if (disposed || seq !== requestSeq) return;
         options.onDiagnostics?.(result, body);
@@ -96,6 +113,10 @@ export function createBodyEditor(options: BodyEditorOptions): BodyEditor {
       } catch {
         // 某些环境不支持 selection API；值已同步即可
       }
+    },
+    setLanguage(next) {
+      language = next;
+      label.textContent = labelForLanguage(language);
     },
     highlightRange(range) {
       highlight.replaceChildren();

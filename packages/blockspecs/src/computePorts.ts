@@ -7,6 +7,7 @@
  *    表达式或重名位置退化为 y（单输出）/ y1, y2…（多输出）。
  */
 import type { BlockSpec, PortSpec } from '@ode/contracts';
+import { parseOdePyHeader } from '../../odepy/src/header';
 
 export interface ComputePorts {
   readonly inputs: readonly string[];
@@ -121,8 +122,12 @@ function splitReturnList(raw: string): string[] {
  * 从函数定义文本提取端口（轻量、容错：用于 UI 实时渲染与校验阶段端口表）。
  * 无法识别 def 头时返回 undefined。
  */
-export function computePortsFromBody(body: string): ComputePorts | undefined {
+export function computePortsFromBody(body: string, language?: string): ComputePorts | undefined {
   if (typeof body !== 'string' || body.trim() === '') return undefined;
+  if (language === 'odepy') {
+    const derived = parseOdePyHeader(body);
+    if (derived !== undefined) return derived;
+  }
   const lines = body.replace(/\r\n?/g, '\n').split('\n');
   let headerIndex = -1;
   let inputs: string[] | undefined;
@@ -187,7 +192,10 @@ export function portsForBlock(
   params: Readonly<Record<string, unknown>>,
 ): PortSpec[] {
   if (spec.kind === 'compute' && typeof params.body === 'string') {
-    const derived = computePortsFromBody(params.body);
+    const derived = computePortsFromBody(
+      params.body,
+      typeof params.language === 'string' ? params.language : undefined,
+    );
     if (derived !== undefined) return computePortSpecs(derived);
   }
   return spec.ports.map((port) => ({ ...port }));

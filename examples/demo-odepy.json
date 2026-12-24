@@ -1,0 +1,110 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_odepy",
+  "name": "ODEPy 类型化脚本示例（输入/输出类型注解 + const 参数 + 位运算 + 定长循环）",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "d1",
+        "type": "UnitDelay",
+        "params": {
+          "ts": 0.1,
+          "x0": -2.25
+        }
+      },
+      {
+        "id": "d2",
+        "type": "UnitDelay",
+        "params": {
+          "ts": 0.1,
+          "x0": 0
+        }
+      },
+      {
+        "id": "c1",
+        "type": "Compute",
+        "params": {
+          "language": "odepy",
+          "body": "#pragma overflow wrap\n\ndef control(u: float64, k: const float64, mask: const int32, sh: const int32) -> (y: float64, flags: int32):\n    e: float64 = u - k\n    acc: float64 = 0.0\n    if e > 1.0:\n        acc = e // 0.5\n    elif e < -1.0:\n        acc = e % 0.5\n    else:\n        acc = e * 2.0\n    for i in range(3):\n        acc = acc + 0.25 * float64(i)\n    q: int32 = int32(clamp(acc, -8.0, 8.0))\n    flags = ((q & mask) ^ int32(3)) | (q << sh)\n    y = clamp(acc + sqrt(float64(4.0)), -10.0, 10.0)\n    return y, flags"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "L0",
+        "from": { "block": "d1", "port": "y" },
+        "to": { "block": "c1", "port": "u" }
+      },
+      {
+        "id": "L1",
+        "from": { "block": "c1", "port": "y" },
+        "to": { "block": "d1", "port": "u" }
+      },
+      {
+        "id": "L2",
+        "from": { "block": "c1", "port": "flags" },
+        "to": { "block": "d2", "port": "u" }
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {
+        "k": 0.25,
+        "mask": 1445,
+        "sh": 35
+      },
+      "outputs": [
+        { "name": "y" },
+        { "name": "flags" }
+      ]
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "h": 0.1,
+        "stop": 0.8
+      }
+    },
+    "outputs": [
+      { "name": "y" },
+      { "name": "flags" }
+    ]
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "c1",
+        "x": 60,
+        "y": 120,
+        "w": 220,
+        "h": 100,
+        "style": "ode-compute",
+        "label": "control(u: float64) -> (y: float64, flags: int32)",
+        "icon": "py"
+      },
+      {
+        "id": "d1",
+        "x": 360,
+        "y": 120,
+        "w": 160,
+        "h": 80,
+        "style": "ode-unitdelay",
+        "label": "1/z",
+        "icon": "1/z"
+      }
+    ],
+    "edges": [
+      { "id": "L0" },
+      { "id": "L1" },
+      { "id": "L2" }
+    ],
+    "annotations": [
+      {
+        "id": "a1",
+        "text": "Compute.params.language = odepy；x0 = -2.25，h = 0.1；y[k+1] 反馈到 u，flags 为 int32 位标志",
+        "x": 60,
+        "y": 40
+      }
+    ]
+  }
+}

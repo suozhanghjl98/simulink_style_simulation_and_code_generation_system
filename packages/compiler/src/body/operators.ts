@@ -12,6 +12,7 @@ export const UNARY_OPERATOR_IDS: Readonly<Record<string, readonly string[]>> = O
   '-': ['neg', 'negate'],
   '+': ['identity', 'pos'],
   '!': ['not'],
+  '~': ['bnot'],
 });
 
 export const BINARY_OPERATOR_IDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
@@ -31,6 +32,12 @@ export const BINARY_OPERATOR_IDS: Readonly<Record<string, readonly string[]>> = 
   '>=': ['ge'],
   '&&': ['and'],
   '||': ['or'],
+  // ODEPy 位运算（与 legacy python-subset 的 '^' -> pow 严格区分）
+  '&': ['band'],
+  '|': ['bor'],
+  'xor': ['bxor'],
+  '<<': ['shl'],
+  '>>': ['shr'],
 });
 
 type RegistryLookup = Pick<FunctionRegistry, 'has'>;

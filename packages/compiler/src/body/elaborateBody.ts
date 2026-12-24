@@ -24,7 +24,8 @@ import { DIAGNOSTIC_CODES } from '../../../contracts/src/constants';
 import { makeDiagnostic } from '../../../contracts/src/diagnostics';
 import { analyzeFlow } from './flow';
 import { emitOpNodes, DEFAULT_BODY_PERIOD } from './nodes';
-import { normalizeStatements, parseBody, type ParsedBody, type StatementRange } from './parser';
+import { normalizeStatements, type ParsedBody, type StatementRange } from './parser';
+import { parseBodyForLanguage } from '../../../odepy/src/dispatch';
 import type { StaticContext } from './staticEval';
 import { rewriteIRConstants } from '../localParams';
 
@@ -209,7 +210,11 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
     } else {
       // 文本函数定义：输入/输出端口由 def 参数与 return 值派生
       const ctx = { blockId, constants: parseConstants, inputs: [], tunableNames, registry };
-      parsed = parseBody(source.text ?? '', ctx);
+      parsed = parseBodyForLanguage(
+        source.text ?? '',
+        typeof params.language === 'string' ? params.language : undefined,
+        ctx,
+      );
     }
     if (Object.keys(localKeyMap).length > 0) {
       parsed = {

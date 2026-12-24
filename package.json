@@ -12,7 +12,8 @@
     "audit": "node scripts/audit.ts",
     "demo:build": "vite build --config apps/web/vite.config.ts",
     "demo": "node --experimental-transform-types scripts/serve-demo.mjs",
-    "demo:codegen": "node --experimental-transform-types scripts/demo-codegen.mjs"
+    "demo:codegen": "node --experimental-transform-types scripts/demo-codegen.mjs",
+    "demo:odepy": "node --experimental-transform-types scripts/demo-odepy.mjs"
   },
   "devDependencies": {
     "@rjsf/core": "^6.11.1",

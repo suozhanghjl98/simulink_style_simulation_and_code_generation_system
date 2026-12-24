@@ -187,7 +187,35 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(COMPUTE_SPEC, { body: '' }).valid).toBe(false);
     expect(validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u', x: 10 }).valid).toBe(false);
     expect(COMPUTE_SPEC.ports).toEqual([]);
-    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body']);
+    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body', 'language']);
+    expect(COMPUTE_SPEC.params.required).toEqual(['body']);
+    expect(COMPUTE_SPEC.params.additionalProperties).toBe(false);
+  });
+
+  it('Compute 的 language 可选：合法枚举、缺省与非法值（E_PARAM）', () => {
+    expect(COMPUTE_SPEC.params.properties?.language).toEqual({
+      title: '函数体语言',
+      description: '选择 Compute 函数体脚本语言；缺省 python-subset 保持既有行为',
+      type: 'string',
+      enum: ['python-subset', 'odepy'],
+      default: 'python-subset',
+    });
+
+    const body = 'def f(u):\n    return u';
+    expect(validateBlockParams(COMPUTE_SPEC, { body }).valid).toBe(true);
+    expect(validateBlockParams(COMPUTE_SPEC, { body, language: 'python-subset' }).valid).toBe(true);
+    expect(validateBlockParams(COMPUTE_SPEC, { body, language: 'odepy' }).valid).toBe(true);
+
+    for (const language of ['python', 'ODEPy', '', 1, null, {}]) {
+      const result = validateBlockParams(COMPUTE_SPEC, { body, language });
+      expect(result.valid, String(language)).toBe(false);
+      expect(result.errors.some((e) => e.path === '/language' && (e.keyword === 'enum' || e.keyword === 'type')), String(language)).toBe(true);
+    }
+    // 非法 language 与缺 body 同时出现时，两类参数错误均被报告（编译期映射为 E_PARAM）
+    expect(validateBlockParams(COMPUTE_SPEC, { language: 'python3' }).errors.map((e) => e.path)).toEqual([
+      '/body',
+      '/language',
+    ]);
   });
 
   it('Constant 的 value 必填且为有限数值，拒绝额外属性', () => {

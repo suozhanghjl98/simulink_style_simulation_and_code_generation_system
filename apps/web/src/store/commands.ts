@@ -338,7 +338,8 @@ function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
   if (type === 'Compute') {
     const params = isRecordLike(block.params) ? block.params : {};
     if (typeof params.body === 'string') {
-      const derived = computePortsFromBody(params.body);
+      const language = typeof params.language === 'string' ? params.language : undefined;
+      const derived = computePortsFromBody(params.body, language);
       if (derived) maxSide = Math.max(1, derived.inputs.length, derived.outputs.length);
     }
   } else if (type === 'Subsystem') {
