@@ -11,9 +11,11 @@ import {
   useCallback,
   useEffect,
   useRef,
+  useState,
   useSyncExternalStore,
   type ChangeEvent as ReactChangeEvent,
   type DragEvent as ReactDragEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactElement,
   type ReactNode,
   type RefCallback,
@@ -66,6 +68,7 @@ import {
   type SelectionState,
 } from './store';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
+import { GlobalParamsPanel } from './ui/params';
 import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
@@ -1632,6 +1635,19 @@ function ModelDiagnosticsPanel(props: { services: AppServices }): ReactElement {
   );
 }
 
+/** 仅保留当前检查器表单声明的字段（避免被剥离的 name/definition 等触发额外属性校验） */
+function pickFormFields(
+  params: Record<string, unknown>,
+  fields: readonly string[] | null,
+): Record<string, unknown> {
+  if (fields === null) return { ...params };
+  const picked: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (field in params) picked[field] = params[field];
+  }
+  return picked;
+}
+
 /** 选中块 → 检查器；诊断激活时只做字段/字符高亮，不重建检查器 */
 function InspectorHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
@@ -1644,6 +1660,8 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   );
   const hostRef = useRef<HTMLDivElement | null>(null);
   const portLabelInputRef = useRef<HTMLInputElement | null>(null);
+  /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
+  const formFieldsRef = useRef<readonly string[] | null>(null);
   const blockId = selected[0];
   const defId = stackDefinitionId(scope.stack);
   const projection = scopeProjection(current, defId);
@@ -1695,25 +1713,35 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     }
     host.removeAttribute('data-empty');
     const scopeField = defId !== undefined ? { scope: defId } : {};
-    // 接口标签名称走专用原子命令（重命名同步更新父级连线、重名校验提示），
-    // 因此检查器参数面板不重复渲染标签的 name/order 字段。
+    // 接口标签：name 走专用原子命令（重命名同步更新父级连线、重名校验提示），
+    // 因此表单不重复渲染 name；Inport 仅保留可设置的 dtype，Outport 类型由上游推断故无字段；
+    // Subsystem 的 definition 是内部引用，不暴露为可编辑设置。
     const isLabelBlock = block?.type === 'Inport' || block?.type === 'Outport';
+    const isSubsystemBlock = block?.type === 'Subsystem';
+    const labelProperties =
+      block?.type === 'Inport'
+        ? { ...(spec?.params.properties?.dtype !== undefined ? { dtype: spec.params.properties.dtype } : {}) }
+        : {};
     const inspectorSpec =
-      isLabelBlock && spec
+      (isLabelBlock || isSubsystemBlock) && spec
         ? {
             ...spec,
             params: {
               ...spec.params,
-              properties: {},
+              properties: isLabelBlock ? labelProperties : {},
               required: [],
             },
           }
         : spec;
     if (!inspectorSpec) return;
+    formFieldsRef.current = (isLabelBlock || isSubsystemBlock)
+      ? Object.keys(inspectorSpec.params.properties ?? {})
+      : null;
+    const observerBlock = block?.type === 'Observer';
     const inspector = createInspector({
       spec: inspectorSpec,
       blockId,
-      params: { ...snapshot.params },
+      params: pickFormFields({ ...snapshot.params }, formFieldsRef.current),
       adapter: services.adapter,
       dispatch: (cmd: Command) => {
         if (isLabelBlock && cmd.kind === 'set-param') {
@@ -1725,18 +1753,24 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
             return;
           }
         }
-        services.store.dispatch(cmd);
+        // 检查器位于子模块定义作用域时必须携带 scope，否则 set-param 找不到定义内块
+        services.store.dispatch({ ...cmd, ...scopeField });
       },
       document: services.document,
       label: snapshot.label,
-      onLabelChange: (value: string) => {
-        services.store.dispatch({
-          kind: 'set-label',
-          target: 'view',
-          payload: { id: blockId, label: value },
-          ...scopeField,
-        });
-      },
+      // Observer 已有专用「观测名称」参数，不再重复显示通用显示名称
+      ...(observerBlock
+        ? {}
+        : {
+            onLabelChange: (value: string) => {
+              services.store.dispatch({
+                kind: 'set-label',
+                target: 'view',
+                payload: { id: blockId, label: value },
+                ...scopeField,
+              });
+            },
+          }),
       portLabelsVisible,
       onPortLabelsChange: (visible: boolean) => {
         services.store.dispatch({
@@ -1747,6 +1781,14 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
         });
       },
     });
+    if (isSubsystemBlock) {
+      const doc = services.document;
+      const definition = snapshot.params.definition;
+      const info = doc.createElement('div');
+      info.setAttribute('data-testid', 'subsystem-definition');
+      info.textContent = `子模块定义：${typeof definition === 'string' ? definition : ''}`;
+      inspector.element.appendChild(info);
+    }
     if (isLabelBlock) {
       const doc = services.document;
       const field = doc.createElement('label');
@@ -1784,7 +1826,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   useEffect(() => {
     const inspector = services.holder.inspector;
     if (!inspector || !block) return;
-    inspector.setParams(block.params);
+    inspector.setParams(pickFormFields(block.params, formFieldsRef.current));
   }, [services, block, blockId]);
 
   // 外部回写显示名称
@@ -2022,11 +2064,117 @@ function AppHeader(props: {
   );
 }
 
-/** 建模页：块库 / 受控画布（工具条 + 提示 + 诊断） / 检查器 */
+/** 建模页侧栏尺寸约束（px）：支持折叠与拖拽调宽 */
+const MODEL_LEFT_DEFAULT_WIDTH = 220;
+const MODEL_LEFT_MIN_WIDTH = 160;
+const MODEL_LEFT_MAX_WIDTH = 480;
+const MODEL_RIGHT_DEFAULT_WIDTH = 300;
+const MODEL_RIGHT_MIN_WIDTH = 220;
+const MODEL_RIGHT_MAX_WIDTH = 520;
+const MODEL_PANEL_RAIL_WIDTH = 28;
+
+function clampPanelWidth(width: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.round(width)));
+}
+
+/** 侧栏拖拽调宽手柄：direction=1 表示手柄位于面板右侧（向右拖变宽），-1 表示位于左侧 */
+function PanelResizeHandle(props: {
+  width: number;
+  min: number;
+  max: number;
+  direction: 1 | -1;
+  side: 'left' | 'right';
+  onResize: (width: number) => void;
+}): ReactElement {
+  const { width, min, max, direction, side, onResize } = props;
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = width;
+    const body = document.body;
+    body.classList.add('is-resizing-panel');
+    const onMove = (moveEvent: PointerEvent): void => {
+      onResize(clampPanelWidth(startWidth + direction * (moveEvent.clientX - startX), min, max));
+    };
+    const onEnd = (): void => {
+      body.classList.remove('is-resizing-panel');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+  return createElement('div', {
+    className: `panel-resize-handle panel-resize-handle-${side}`,
+    'data-testid': `panel-resize-${side}`,
+    role: 'separator',
+    'aria-orientation': 'vertical',
+    'aria-label': side === 'left' ? '调整块库宽度' : '调整检查器宽度',
+    title: '拖动调整宽度',
+    onPointerDown,
+  });
+}
+
+/** 可折叠侧栏标题栏：标题 + 折叠按钮 */
+function CollapsiblePanelHead(props: {
+  title: string;
+  arrow: string;
+  collapseLabel: string;
+  testId: string;
+  onCollapse: () => void;
+}): ReactElement {
+  return createElement(
+    'div',
+    { className: 'panel-head' },
+    createElement('h2', { className: 'panel-title' }, props.title),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        className: 'panel-collapse-button',
+        'data-testid': props.testId,
+        title: props.collapseLabel,
+        'aria-label': props.collapseLabel,
+        onClick: props.onCollapse,
+      },
+      props.arrow,
+    ),
+  );
+}
+
+/** 折叠后的侧栏窄条：点击重新展开 */
+function CollapsedPanelRail(props: {
+  label: string;
+  expandLabel: string;
+  testId: string;
+  onExpand: () => void;
+}): ReactElement {
+  return createElement(
+    'button',
+    {
+      type: 'button',
+      className: 'panel-rail',
+      'data-testid': props.testId,
+      title: props.expandLabel,
+      'aria-label': props.expandLabel,
+      onClick: props.onExpand,
+    },
+    props.label,
+  );
+}
+
+/** 建模页：块库 / 受控画布（工具条 + 悬浮提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const scope = useScopeState(services);
   const inSubsystemScope = scope.stack.length > 0;
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(MODEL_LEFT_DEFAULT_WIDTH);
+  const [rightWidth, setRightWidth] = useState(MODEL_RIGHT_DEFAULT_WIDTH);
 
   useEffect(() => {
     const view =
@@ -2066,39 +2214,95 @@ function ModelPage(props: { services: AppServices }): ReactElement {
 
   return createElement(
     'main',
-    { className: 'page page-model', 'data-testid': 'page-model' },
-    createElement(
-      'section',
-      { className: 'panel' },
-      createElement('h2', { className: 'panel-title' }, '块库'),
-      createElement(Palette, {
-        registry: services.registry,
-        onAdd: services.addBlock,
-        interfaceScope: inSubsystemScope,
-        onAddInterface: (spec: BlockSpec) => services.addBlock(spec),
-      }),
-    ),
+    {
+      className: 'page page-model',
+      'data-testid': 'page-model',
+      style: {
+        gridTemplateColumns: `${String(leftCollapsed ? MODEL_PANEL_RAIL_WIDTH : leftWidth)}px minmax(320px, 1fr) ${String(rightCollapsed ? MODEL_PANEL_RAIL_WIDTH : rightWidth)}px`,
+      },
+    },
+    leftCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '块库',
+          expandLabel: '展开块库',
+          testId: 'expand-left-panel-button',
+          onExpand: () => setLeftCollapsed(false),
+        })
+      : createElement(
+          'div',
+          { className: 'panel-column', 'data-testid': 'palette-panel' },
+          createElement(
+            'section',
+            { className: 'panel' },
+            createElement(CollapsiblePanelHead, {
+              title: '块库',
+              arrow: '«',
+              collapseLabel: '折叠块库',
+              testId: 'collapse-left-panel-button',
+              onCollapse: () => setLeftCollapsed(true),
+            }),
+            createElement(Palette, {
+              registry: services.registry,
+              onAdd: services.addBlock,
+              interfaceScope: inSubsystemScope,
+              onAddInterface: (spec: BlockSpec) => services.addBlock(spec),
+            }),
+            createElement(GlobalParamsPanel, { store: services.store }),
+          ),
+          createElement(PanelResizeHandle, {
+            width: leftWidth,
+            min: MODEL_LEFT_MIN_WIDTH,
+            max: MODEL_LEFT_MAX_WIDTH,
+            direction: 1,
+            side: 'left',
+            onResize: setLeftWidth,
+          }),
+        ),
     createElement(
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '受控画布'),
       createElement(ScopeAddressBar, { services }),
       createElement(ModelToolbar, { services }),
-      createElement(ModelNotice, { services }),
-      createElement(CanvasHost, { services }),
       createElement(
-        'p',
-        { className: 'canvas-hint', 'data-testid': 'canvas-hint' },
-        `节点与折点对齐 ${String(GRID_SIZE)}px 格点；拖动节点自动吸附，连线由正交路由分配独立通道，避开模块与已有连线。从出口拖到入口即可连线；空白处左键拖动可框选多个模块（Ctrl/Shift 点击增减），中键平移；选中模块后右键拖动可创建整组副本，在信号线上右键拖动可从同一信号源再拉出一条新连接。`,
+        'div',
+        { className: 'canvas-stage' },
+        createElement(CanvasHost, { services }),
+        createElement(ModelNotice, { services }),
       ),
       createElement(ModelDiagnosticsPanel, { services }),
     ),
-    createElement(
-      'section',
-      { className: 'panel' },
-      createElement('h2', { className: 'panel-title' }, '检查器'),
-      createElement(InspectorHost, { services }),
-    ),
+    rightCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '检查器',
+          expandLabel: '展开检查器',
+          testId: 'expand-right-panel-button',
+          onExpand: () => setRightCollapsed(false),
+        })
+      : createElement(
+          'div',
+          { className: 'panel-column', 'data-testid': 'inspector-panel' },
+          createElement(
+            'section',
+            { className: 'panel' },
+            createElement(CollapsiblePanelHead, {
+              title: '检查器',
+              arrow: '»',
+              collapseLabel: '折叠检查器',
+              testId: 'collapse-right-panel-button',
+              onCollapse: () => setRightCollapsed(true),
+            }),
+            createElement(InspectorHost, { services }),
+          ),
+          createElement(PanelResizeHandle, {
+            width: rightWidth,
+            min: MODEL_RIGHT_MIN_WIDTH,
+            max: MODEL_RIGHT_MAX_WIDTH,
+            direction: -1,
+            side: 'right',
+            onResize: setRightWidth,
+          }),
+        ),
   );
 }
 

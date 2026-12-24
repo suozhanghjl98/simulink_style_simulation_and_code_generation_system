@@ -60,7 +60,51 @@
         color: var(--accent); font-weight: 650;
       }
       .page { display: grid; gap: 10px; flex: 1 1 auto; min-height: 0; }
-      .page-model { grid-template-columns: 220px minmax(320px, 1fr) 300px; }
+      .page-model { grid-template-columns: 220px minmax(320px, 1fr) 300px; align-items: stretch; }
+      /* 建模页侧栏：可折叠、可拖拽调宽 */
+      .panel-column { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+      .panel-column > .panel { flex: 1 1 auto; min-height: 0; }
+      .panel-head {
+        display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+        margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line);
+      }
+      .panel-head .panel-title { margin: 0; padding: 0; border: 0; flex: 1 1 auto; }
+      .panel-collapse-button {
+        padding: 0 6px; border: 1px solid var(--line); border-radius: 4px;
+        background: #fff; color: var(--muted); font-size: 12px; line-height: 16px;
+      }
+      .panel-collapse-button:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+      .panel-rail {
+        display: flex; align-items: center; justify-content: center;
+        width: 100%; height: 100%; padding: 10px 0;
+        border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+        color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: 2px;
+        writing-mode: vertical-rl; text-orientation: upright;
+        box-shadow: 0 1px 2px rgba(27, 35, 51, .04);
+      }
+      .panel-rail:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+      .panel-resize-handle {
+        position: absolute; top: 0; bottom: 0; width: 10px; z-index: 6;
+        cursor: col-resize; touch-action: none;
+      }
+      .panel-resize-handle-left { right: -10px; }
+      .panel-resize-handle-right { left: -10px; }
+      .panel-resize-handle::before {
+        content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+        width: 2px; height: 36px; border-radius: 2px; background: transparent;
+        transition: background .15s;
+      }
+      .panel-resize-handle:hover::before,
+      .panel-resize-handle:active::before { background: var(--accent); }
+      body.is-resizing-panel { cursor: col-resize; user-select: none; }
+      /* 画布舞台：提示以悬浮层叠加在画布上方，不挤压画布布局 */
+      .canvas-stage { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 240px; }
+      .canvas-stage > .editor-canvas { flex: 1 1 auto; min-height: 0; }
+      .canvas-stage > .canvas-notice {
+        position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+        z-index: 15; margin: 0; max-width: calc(100% - 24px);
+        box-shadow: 0 2px 8px rgba(27, 35, 51, .12); pointer-events: none;
+      }
       .page-run { grid-template-columns: minmax(320px, 1.2fr) minmax(240px, .9fr) minmax(240px, .9fr); }
       .page-results { grid-template-columns: 220px minmax(420px, 1fr) 280px; }
       .canvas-hint {
@@ -577,6 +621,59 @@
       }
       .palette-interface-item:hover { border-color: var(--accent); background: var(--accent-soft); }
       .inspector-host [data-testid="port-label-field"] input { width: 100%; }
+      /* 全局参数面板：建模页左栏块库下方，卡片式行布局适配窄列 */
+      .global-params-panel {
+        margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line);
+        display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;
+      }
+      .global-params-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      }
+      .global-params-title { font-size: 11px; font-weight: 650; color: var(--muted); margin: 0; }
+      .global-param-add {
+        padding: 3px 8px; border: 1px solid var(--line); border-radius: 5px;
+        background: #fff; color: var(--accent); font-size: 11px;
+      }
+      .global-param-add:hover { border-color: var(--accent); background: var(--accent-soft); }
+      .global-params-empty { margin: 0; font-size: 11px; color: var(--muted); }
+      .global-param-list { display: flex; flex-direction: column; gap: 4px; }
+      .global-param-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+        grid-template-areas: "name name remove" "value type tunable" "error error error";
+        gap: 3px 4px; align-items: center;
+        padding: 4px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcff;
+      }
+      .global-param-row.has-error { border-color: #d9480f; background: #fff7f2; }
+      .global-param-row input[type="text"],
+      .global-param-row select {
+        width: 100%; min-width: 0; margin: 0; padding: 3px 4px;
+        border: 1px solid var(--line); border-radius: 4px;
+        background: #fff; color: var(--ink); font-size: 11px;
+      }
+      .global-param-row input[type="text"]:focus,
+      .global-param-row select:focus {
+        outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft);
+      }
+      .global-param-row.has-error input[type="text"],
+      .global-param-row.has-error select { border-color: #d9480f; }
+      .global-param-name { grid-area: name; }
+      .global-param-value { grid-area: value; }
+      .global-param-type { grid-area: type; }
+      .global-param-tunable-wrap {
+        grid-area: tunable; display: flex; align-items: center; gap: 2px;
+        font-size: 10px; color: var(--muted); white-space: nowrap; cursor: pointer;
+      }
+      .global-param-tunable { margin: 0; accent-color: var(--accent); cursor: pointer; }
+      .global-param-remove {
+        grid-area: remove; padding: 2px 6px; border: 1px solid var(--line);
+        border-radius: 4px; background: #fff; color: var(--muted); font-size: 10px;
+      }
+      .global-param-remove:hover { border-color: #d9480f; color: #b23c00; }
+      .global-param-error {
+        grid-area: error; font-size: 10px; color: #b23c00; line-height: 1.4;
+        word-break: break-all;
+      }
     </style>
   </head>
   <body>

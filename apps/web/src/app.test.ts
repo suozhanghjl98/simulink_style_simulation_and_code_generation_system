@@ -169,7 +169,7 @@ describe('T27 装配层接线', () => {
       expect(q('[data-testid="page-model"]')).not.toBeNull();
       expect(q('[data-testid="editor-canvas"]')).not.toBeNull();
       expect(q('[data-testid="inspector-host"]')).not.toBeNull();
-      expect(q('[data-testid="canvas-hint"]')).not.toBeNull();
+      expect(q('[data-testid="canvas-hint"]')).toBeNull();
       expect(root.querySelectorAll('[data-testid="palette-item"]')).toHaveLength(
         blockRegistry.list().length,
       );
