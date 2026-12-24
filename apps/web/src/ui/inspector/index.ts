@@ -192,12 +192,32 @@ export function createInspector(options: InspectorOptions): Inspector {
   const properties = options.spec.params.properties ?? {};
   if (Object.prototype.hasOwnProperty.call(properties, 'body')) {
     const body = typeof options.params.body === 'string' ? options.params.body : '';
-    bodyEditor = createBodyEditor({
-      blockId: options.blockId,
-      body,
-      dispatch: options.dispatch,
+      bodyEditor = createBodyEditor({
+        blockId: options.blockId,
+        body,
+        ...(typeof options.params.language === 'string'
+          ? { language: options.params.language }
+          : {}),
+        dispatch: options.dispatch,
       ...(options.diagnostics ? { diagnostics: options.diagnostics } : {}),
       onDiagnostics: (diagnostics) => diagnosticsPanel.setDiagnostics(diagnostics),
+      bodySource: typeof options.params.bodySource === 'string' ? options.params.bodySource : undefined,
+      scriptFile: typeof options.params.scriptFile === 'string' ? options.params.scriptFile : undefined,
+      onBodySourceChange: (source) => {
+        options.dispatch({
+          kind: 'set-param',
+          target: 'semantic',
+          payload: { blockId: options.blockId, params: { bodySource: source } },
+        });
+      },
+      onScriptFileChange: (path) => {
+        options.dispatch({
+          kind: 'set-param',
+          target: 'semantic',
+          payload: { blockId: options.blockId, params: { scriptFile: path } },
+        });
+      },
+      ...(options.loadScriptFile ? { loadScriptFile: options.loadScriptFile } : {}),
       document: doc,
     });
     element.appendChild(bodyEditor.element);
@@ -236,6 +256,9 @@ export function createInspector(options: InspectorOptions): Inspector {
       if (bodyEditor) {
         const body = typeof params.body === 'string' ? params.body : '';
         if (bodyEditor.getBody() !== body) bodyEditor.setBody(body);
+        bodyEditor.setSource(typeof params.bodySource === 'string' ? params.bodySource : 'inline');
+        bodyEditor.setScriptFile(typeof params.scriptFile === 'string' ? params.scriptFile : '');
+        bodyEditor.setLanguage(typeof params.language === 'string' ? params.language : undefined);
       }
     },
     setLabel(label) {

@@ -187,7 +187,9 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(COMPUTE_SPEC, { body: '' }).valid).toBe(false);
     expect(validateBlockParams(COMPUTE_SPEC, { body: 'def f(u):\n    return u', x: 10 }).valid).toBe(false);
     expect(COMPUTE_SPEC.ports).toEqual([]);
-    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body', 'language']);
+    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual([
+      'body', 'bodySource', 'scriptFile', 'language',
+    ]);
     expect(COMPUTE_SPEC.params.required).toEqual(['body']);
     expect(COMPUTE_SPEC.params.additionalProperties).toBe(false);
   });
@@ -216,6 +218,27 @@ describe('validateBlockParams：正例、反例与边界值', () => {
       '/body',
       '/language',
     ]);
+  });
+
+  it('Compute 的 bodySource 与 scriptFile：合法枚举、缺省与非法值', () => {
+    const body = 'def f(u):\n    return u';
+    expect(COMPUTE_SPEC.params.properties?.bodySource).toEqual({
+      title: '函数定义来源',
+      description: 'inline 为检查器内联编辑；file 表示函数定义来自外部脚本文件；缺省 inline 保持既有行为',
+      type: 'string',
+      enum: ['inline', 'file'],
+      default: 'inline',
+    });
+    expect(validateBlockParams(COMPUTE_SPEC, { body, bodySource: 'inline' }).valid).toBe(true);
+    expect(
+      validateBlockParams(COMPUTE_SPEC, { body, bodySource: 'file', scriptFile: 'funcs/pi.py' }).valid,
+    ).toBe(true);
+    for (const bodySource of ['FILE', '', 1, null, {}]) {
+      const result = validateBlockParams(COMPUTE_SPEC, { body, bodySource });
+      expect(result.valid, String(bodySource)).toBe(false);
+      expect(result.errors.some((e) => e.path === '/bodySource')).toBe(true);
+    }
+    expect(validateBlockParams(COMPUTE_SPEC, { body, scriptFile: 123 }).valid).toBe(false);
   });
 
   it('Constant 的 value 必填且为有限数值，拒绝额外属性', () => {

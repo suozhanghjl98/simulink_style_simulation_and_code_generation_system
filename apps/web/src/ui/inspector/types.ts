@@ -19,11 +19,26 @@ export interface CompileDiagnosticsRequest {
   language?: string;
 }
 
+/** 语法检查请求：由后端权威解析器判定，前端不自行解析函数体 */
+export interface SyntaxCheckRequest {
+  body: string;
+  language?: string;
+}
+
+/** 语法检查结果：ok 表示无阻断性语法错误 */
+export interface SyntaxCheckResult {
+  ok: boolean;
+  diagnostics: readonly Diagnostic[];
+}
+
 /** 后端权威编译诊断源；T20 用 mock 实现，不 import 编译器或同批其它卡 */
 export interface DiagnosticSource {
-  compile(
+  /** 可选：整模型编译诊断回显 */
+  compile?(
     request: CompileDiagnosticsRequest,
   ): readonly Diagnostic[] | Promise<readonly Diagnostic[]>;
+  /** 可选：单块函数体语法检查（检查器「语法检查」按钮） */
+  checkSyntax?(request: SyntaxCheckRequest): SyntaxCheckResult | Promise<SyntaxCheckResult>;
 }
 
 export interface InspectorOptions {
@@ -52,4 +67,6 @@ export interface InspectorOptions {
   defaultAppearance?: NodeAppearance;
   /** 提供时显示“外观”颜色设置；只回调外部写入 view，不自行改语义 */
   onAppearanceChange?: (appearance: NodeAppearance | undefined) => void;
+  /** 外部脚本文件模式下，从服务端工作区路径载入脚本内容 */
+  loadScriptFile?: (path: string) => Promise<string>;
 }

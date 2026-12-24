@@ -1057,4 +1057,18 @@ describe('模块外观颜色', () => {
     expect(source).toContain('borderColor: colors.border');
     expect(source).toContain('color: colors.text');
   });
+
+  it('func 检查器代码框仅允许纵向拖动、宽度固定且左侧行号与文本行高一致', () => {
+    const html = readFileSync(HTML_PATH, 'utf8');
+    const bodyInput = html.match(/\.inspector-host \[data-testid="body-input"\] \{([^}]*)\}/)?.[1] ?? '';
+    expect(bodyInput).toContain('resize: vertical');
+    expect(bodyInput).not.toMatch(/resize:\s*(both|horizontal|none)/);
+    expect(bodyInput).toContain('white-space: pre');
+    expect(bodyInput).toContain('font: 12px\/18px');
+    const gutter = html.match(/\.inspector-host \.body-line-numbers \{([^}]*)\}/)?.[1] ?? '';
+    expect(gutter).toContain('position: absolute');
+    expect(gutter).toContain('overflow: hidden');
+    expect(gutter).toContain('font: 12px\/18px');
+    expect(html).toContain('.inspector-host .body-line-numbers-inner > div { height: 18px; line-height: 18px; }');
+  });
 });

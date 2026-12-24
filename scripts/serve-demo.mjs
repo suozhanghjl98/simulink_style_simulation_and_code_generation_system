@@ -78,6 +78,7 @@ const { createApiServer } = await import('../services/api/src/server.ts');
 const { DEFAULT_LIBRARY_DIR, seedLibraryStore } = await import('../services/api/src/libraryStore.ts');
 const { stdioProcessSpec } = await import('../runtime/solver/stdio.ts');
 const { semanticHash } = await import('../packages/contracts/src/index.ts');
+const { createSyntaxChecker } = await import('../services/api/src/syntaxCheck.ts');
 
 if (!fs.existsSync(path.join(DIST, 'index.html'))) {
   console.error('[demo] 缺少 apps/web/dist/index.html，请先执行 vite build');
@@ -127,6 +128,8 @@ const server = await createApiServer({
   },
   processSpec: stdioProcessSpec(ROOT),
   libraryDir,
+  syntaxCheck: createSyntaxChecker(),
+  scriptRoot: ROOT,
   host: HOST,
   port: PORT,
   autoLoop: true,

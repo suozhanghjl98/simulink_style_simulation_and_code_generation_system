@@ -110,7 +110,9 @@ describe('createInspector / 诊断定位', () => {
   it('每条诊断由 origin 唯一定位到视图节点/端口，path 用于字段', () => {
     const { adapter, inspector, dispose } = setup();
     expect(inspector.paramPanel.schema).toBe(COMPUTE_SPEC.params);
-    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body', 'language']);
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual([
+      'body', 'bodySource', 'scriptFile', 'language',
+    ]);
     expect(inspector.paramPanel.schema.properties?.language).toMatchObject({
       enum: ['python-subset', 'odepy'],
       default: 'python-subset',
@@ -292,9 +294,35 @@ describe('createInspector / 诊断定位', () => {
     expect(panel.querySelector('#root_outputs')).toBeNull();
     expect(panel.querySelector('#root_inputs__add')).toBeNull();
     expect(panel.querySelector('#root_outputs__add')).toBeNull();
-    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual(['body', 'language']);
+    expect(Object.keys(inspector.paramPanel.schema.properties ?? {})).toEqual([
+      'body', 'bodySource', 'scriptFile', 'language',
+    ]);
     expect(panel.querySelector('#root_language')).not.toBeNull();
     expect(panel.querySelector('#root_body')).not.toBeNull();
+    dispose();
+  });
+
+  it('语法检查随 params.language 分发：odepy 与 python-subset 分别传给权威解析器', async () => {
+    const requests: Array<{ body: string; language?: string }> = [];
+    const { inspector, dispose } = mountOwned({
+      params: { body: COMPUTE_BODY, language: 'odepy' },
+      diagnostics: {
+        checkSyntax: async (req) => {
+          requests.push(req);
+          return { ok: true, diagnostics: [] };
+        },
+      },
+    });
+    const label = inspector.element.querySelector('.body-editor-label') as HTMLElement;
+    expect(label.textContent).toContain('ODEPy');
+
+    await inspector.bodyEditor!.checkSyntax();
+    expect(requests.at(-1)).toEqual({ body: COMPUTE_BODY, language: 'odepy' });
+
+    act(() => inspector.setParams({ body: COMPUTE_BODY, language: 'python-subset' }));
+    expect(label.textContent).toContain('Python');
+    await inspector.bodyEditor!.checkSyntax();
+    expect(requests.at(-1)).toEqual({ body: COMPUTE_BODY, language: 'python-subset' });
     dispose();
   });
 

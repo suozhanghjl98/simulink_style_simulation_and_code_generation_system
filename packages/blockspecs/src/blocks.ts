@@ -197,6 +197,18 @@ export const COMPUTE_SPEC: BlockSpec = {
         type: 'string',
         minLength: 1,
       },
+      bodySource: {
+        title: '函数定义来源',
+        description: 'inline 为检查器内联编辑；file 表示函数定义来自外部脚本文件；缺省 inline 保持既有行为',
+        type: 'string',
+        enum: ['inline', 'file'],
+        default: 'inline',
+      },
+      scriptFile: {
+        title: '外部脚本文件路径',
+        description: 'bodySource=file 时记录外部脚本文件路径（工作区内相对路径或已选文件名）',
+        type: 'string',
+      },
       language: {
         title: '函数体语言',
         description: '选择 Compute 函数体脚本语言；缺省 python-subset 保持既有行为',

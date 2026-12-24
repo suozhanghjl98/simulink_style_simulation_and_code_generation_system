@@ -140,4 +140,130 @@ describe('createBodyEditor', () => {
     expect(editor.highlight.hasAttribute('data-offset')).toBe(false);
     editor.dispose();
   });
+
+  it('左侧行号随行数与滚动同步，setBody 同步行号', () => {
+    const editor = createBodyEditor({ blockId: 'c1', body: 'def f(u):\n    return u', dispatch: () => {} });
+    const gutter = editor.element.querySelector('[data-testid="body-line-numbers"]') as HTMLElement;
+    const inner = gutter.firstElementChild as HTMLElement;
+    expect(inner.children).toHaveLength(2);
+    expect(Array.from(inner.children).map((node) => node.textContent)).toEqual(['1', '2']);
+
+    fireInput(editor, 'def f(u):\n    a = u\n    return a\n');
+    expect(Array.from(inner.children).map((node) => node.textContent)).toEqual(['1', '2', '3', '4']);
+
+    editor.textarea.scrollTop = 36;
+    editor.textarea.dispatchEvent(new Event('scroll'));
+    expect(inner.style.transform).toBe('translateY(-36px)');
+
+    editor.setBody('y = u');
+    expect(Array.from(inner.children).map((node) => node.textContent)).toEqual(['1']);
+    editor.dispose();
+  });
+
+  it('Tab 键不切换焦点，改为在光标处插入四个空格并发 Command', () => {
+    const commands: Command[] = [];
+    const editor = createBodyEditor({ blockId: 'c1', body: 'def f(u):\nreturn u', dispatch: (cmd) => commands.push(cmd) });
+    document.body.appendChild(editor.textarea);
+    editor.textarea.focus();
+    editor.textarea.setSelectionRange(10, 10);
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    editor.textarea.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(editor.textarea);
+    expect(editor.getBody()).toBe('def f(u):\n    return u');
+    expect(editor.textarea.selectionStart).toBe(14);
+    expect(commands).toEqual([
+      { kind: 'set-function-body', target: 'both', payload: { blockId: 'c1', body: 'def f(u):\n    return u' } },
+    ]);
+
+    // 选中文本（return 及尾随空格）时 Tab 以四个空格替换选区
+    editor.textarea.setSelectionRange(14, 21);
+    editor.textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(editor.getBody()).toBe('def f(u):\n        u');
+    editor.dispose();
+    document.body.replaceChildren();
+  });
+
+  it('来源下拉切换内联/外部脚本文件，路径与文件载入写入 body', async () => {
+    const commands: Command[] = [];
+    const sources: Array<'inline' | 'file'> = [];
+    const paths: string[] = [];
+    const editor = createBodyEditor({
+      blockId: 'c1',
+      body: 'def f(u):\n    return u',
+      dispatch: (cmd) => commands.push(cmd),
+      onBodySourceChange: (source) => sources.push(source),
+      onScriptFileChange: (path) => paths.push(path),
+      loadScriptFile: async (path) => {
+        if (path !== 'funcs/pi.py') throw new Error('文件不存在');
+        return 'def f(u):\n    return mul(u, 2)';
+      },
+    });
+    const select = editor.element.querySelector('[data-testid="body-source-select"]') as HTMLSelectElement;
+    const row = editor.element.querySelector('[data-testid="body-file-row"]') as HTMLElement;
+    const fileInput = editor.element.querySelector('[data-testid="body-script-file"]') as HTMLInputElement;
+    const loadButton = editor.element.querySelector('[data-testid="body-script-load"]') as HTMLButtonElement;
+    expect(select.value).toBe('inline');
+    expect(row.hidden).toBe(true);
+    expect(editor.textarea.readOnly).toBe(false);
+
+    select.value = 'file';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(sources).toEqual(['file']);
+    expect(row.hidden).toBe(false);
+    expect(editor.textarea.readOnly).toBe(true);
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    setValue?.call(fileInput, 'funcs/pi.py');
+    fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(paths).toEqual(['funcs/pi.py']);
+
+    loadButton.click();
+    await vi.waitFor(() => expect(editor.getBody()).toBe('def f(u):\n    return mul(u, 2)'));
+    expect(commands).toEqual([
+      { kind: 'set-function-body', target: 'both', payload: { blockId: 'c1', body: 'def f(u):\n    return mul(u, 2)' } },
+    ]);
+    expect(editor.element.querySelector('[data-testid="body-syntax-status"]')?.getAttribute('data-status')).toBe('ok');
+
+    select.value = 'inline';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(sources).toEqual(['file', 'inline']);
+    expect(row.hidden).toBe(true);
+    expect(editor.textarea.readOnly).toBe(false);
+    editor.dispose();
+  });
+
+  it('语法检查按钮调用后端权威检查并展示结果', async () => {
+    let syntaxBody = '';
+    const diagnostics = {
+      compile: () => [],
+      checkSyntax: async ({ body }: { body: string }) => {
+        syntaxBody = body;
+        return body.includes('???')
+          ? {
+              ok: false,
+              diagnostics: [makeDiagnostic('E_BODY_SYNTAX', '意外的符号 "?"', '/params/body', { offset: { start: 10, end: 13 } })],
+            }
+          : { ok: true, diagnostics: [] };
+      },
+    };
+    const editor = createBodyEditor({ blockId: 'c1', body: 'def f(u):\n    return u', dispatch: () => {}, diagnostics });
+    const button = editor.element.querySelector('[data-testid="body-syntax-check"]') as HTMLButtonElement;
+    const status = editor.element.querySelector('[data-testid="body-syntax-status"]') as HTMLElement;
+
+    button.click();
+    await vi.waitFor(() => expect(status.getAttribute('data-status')).toBe('ok'));
+    expect(status.textContent).toBe('语法正确');
+    expect(syntaxBody).toBe('def f(u):\n    return u');
+
+    fireInput(editor, 'def f(u):\n    return ???');
+    await editor.checkSyntax();
+    expect(status.getAttribute('data-status')).toBe('error');
+    expect(status.textContent).toContain('语法错误：1 项');
+    const item = status.querySelector('[data-testid="body-syntax-status-item"]') as HTMLButtonElement;
+    expect(item.textContent).toContain('意外的符号');
+    item.click();
+    expect(editor.highlight.getAttribute('data-offset')).toBe('10:13');
+    editor.dispose();
+  });
 });

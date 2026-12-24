@@ -5,7 +5,9 @@
  * 分层约束：不做数值积分、不做语义计算；编译器与求解器经注入口驱动，
  * 编译请求只提交 semanticHash（cacheKey 由 compilerCacheKey 派生）。
  */
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
+import path from 'node:path';
 import type { Duplex } from 'node:stream';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import { WebSocketServer } from 'ws';
@@ -41,6 +43,7 @@ import type {
   CompileSubmitBody,
   SaveResult,
   SolverRuntimeFactory,
+  SyntaxChecker,
 } from './types';
 
 /** 默认编译执行器：按哈希取语义段，委托注入的 compile 阶段（API 不推导语义） */
@@ -109,6 +112,10 @@ export interface ApiServerOptions {
   autoLoop?: boolean;
   /** 模型库 <id>.json 落盘目录；默认 <ROOT>/data/model-library */
   libraryDir?: string;
+  /** 注入的函数体语法检查器；不注入时 /api/check-syntax 返回 503 */
+  syntaxCheck?: SyntaxChecker;
+  /** 外部脚本文件读取根目录；默认进程工作目录 */
+  scriptRoot?: string;
   host?: string;
   port?: number;
   logger?: boolean;
@@ -141,6 +148,28 @@ export interface ApiServerHandle {
 }
 
 const DEFAULT_CONFIG: SolverConfig = { type: 'fixed-step-euler', h: 0.01, tolerance: 1e-6 };
+const MAX_SCRIPT_FILE_BYTES = 256 * 1024;
+
+export interface ScriptFileResolution {
+  root: string;
+  fullPath: string;
+  relative: string;
+}
+
+/** 把用户提供的相对路径限制在 scriptRoot 内的 .py/.txt 文本文件；拒绝绝对路径与 .. 穿越 */
+export function resolveScriptFilePath(root: string, requested: string): ScriptFileResolution | undefined {
+  const normalized = requested.trim().replace(/\\/g, '/');
+  if (!normalized || normalized.includes('\0')) return undefined;
+  if (path.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) return undefined;
+  if (normalized.split('/').some((segment) => segment === '..')) return undefined;
+  const ext = path.extname(normalized).toLowerCase();
+  if (ext !== '.py' && ext !== '.txt') return undefined;
+  const base = path.resolve(root);
+  const fullPath = path.resolve(base, ...normalized.split('/').filter((segment) => segment.length > 0));
+  const relative = path.relative(base, fullPath);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return undefined;
+  return { root: base, fullPath, relative: relative.split(path.sep).join('/') };
+}
 
 export async function createApiServer(options: ApiServerOptions = {}): Promise<ApiServerHandle> {
   const app = Fastify({ logger: options.logger ?? false });
@@ -250,6 +279,47 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
   // 含斜杠或编码路径穿越的 /api/library/... 一律按非法 ID 400 处理
   app.all('/api/library/*', async (_request, reply) =>
     reply.code(400).send({ error: 'invalid library asset id' }));
+
+  /** 检查器「语法检查」：仅校验入参并转发注入的权威解析器 */
+  app.post<{ Body: unknown }>('/api/check-syntax', async (request, reply) => {
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    if (typeof body.body !== 'string') {
+      return reply.code(400).send({ error: 'body must be a string' });
+    }
+    if (body.language !== undefined && typeof body.language !== 'string') {
+      return reply.code(400).send({ error: 'language must be a string' });
+    }
+    if (!options.syntaxCheck) {
+      return reply.code(503).send({ error: 'syntax check is not configured' });
+    }
+    const result = await options.syntaxCheck({
+      body: body.body,
+      ...(body.language !== undefined ? { language: body.language } : {}),
+    });
+    return result;
+  });
+
+  /** 检查器「外部脚本文件」：从 scriptRoot 内读取 .py/.txt 文本；拒绝绝对路径与穿越 */
+  app.get<{ Querystring: { path?: string } }>('/api/script-file', async (request, reply) => {
+    const requested = request.query.path ?? '';
+    const resolved = resolveScriptFilePath(options.scriptRoot ?? process.cwd(), requested);
+    if (!resolved) {
+      return reply.code(400).send({ error: 'invalid script file path' });
+    }
+    try {
+      const content = await readFile(resolved.fullPath, 'utf8');
+      if (Buffer.byteLength(content, 'utf8') > MAX_SCRIPT_FILE_BYTES) {
+        return reply.code(413).send({ error: 'script file too large' });
+      }
+      return { path: resolved.relative, content };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT' || code === 'EISDIR') {
+        return reply.code(404).send({ error: 'script file not found' });
+      }
+      return reply.code(500).send({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
 
   app.put<{ Params: { id: string }; Body: ModelDocument }>('/models/:id', async (request, reply) => {
     const body = request.body;

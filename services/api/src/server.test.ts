@@ -13,7 +13,8 @@ import {
   type WireMessage,
 } from '@ode/contracts';
 import { MockCompileExecutor, MockSolverRuntime, makeDocument } from './mocks';
-import { createApiServer, type ApiServerHandle } from './server';
+import { createApiServer, resolveScriptFilePath, type ApiServerHandle } from './server';
+import { createSyntaxChecker } from './syntaxCheck';
 
 const config: SolverConfig = { type: 'fixed-step-euler', h: 0.01, tolerance: 1e-9 };
 
@@ -579,5 +580,93 @@ describe('同源模型库 HTTP API', () => {
     expect(list.json().assets).toHaveLength(2);
     expect(list.json().assets[0].validation.ok).toBe(false);
     expect(list.json().assets[1].validation.ok).toBe(true);
+  });
+});
+
+describe('检查器语法检查与脚本文件读取端点', () => {
+  const tempDirs: string[] = [];
+  const newTempDir = (): string => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'ode-inspector-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { force: true, recursive: true });
+    }
+  });
+
+  it('POST /api/check-syntax 转发注入的权威解析器，未注入返回 503', async () => {
+    server = await createApiServer({ libraryDir: newTempDir() });
+    expect((await server.app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: 'def f(u):\n    return u' } })).statusCode).toBe(503);
+    await server.close();
+
+    server = await createApiServer({ libraryDir: newTempDir(), syntaxCheck: createSyntaxChecker() });
+    const app = server.app;
+    const ok = await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: 'def f(u):\n    return add(u, 1)' } });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ ok: true, diagnostics: [] });
+
+    const bad = await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: 'def f(u):\n    return ???' } });
+    expect(bad.statusCode).toBe(200);
+    expect(bad.json().ok).toBe(false);
+    expect(bad.json().diagnostics[0].code).toBe('E_BODY_SYNTAX');
+    expect(bad.json().diagnostics[0].offset).toBeDefined();
+
+    const ode = await app.inject({
+      method: 'POST',
+      url: '/api/check-syntax',
+      payload: { body: 'def f(u: float64) -> float64:\n    return u', language: 'odepy' },
+    });
+    expect(ode.json().ok).toBe(true);
+
+    expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: {} })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: '', language: 1 } })).statusCode).toBe(400);
+  });
+
+  it('demo-odepy 样例函数体仅在 language=odepy 下通过，缺省按 python-subset 报类型注解语法错', async () => {
+    const demo = JSON.parse(
+      readFileSync(fileURLToPath(new URL('../../../examples/demo-odepy.json', import.meta.url)), 'utf8'),
+    ) as { semantic: { blocks: Array<{ params: { body: string; language?: string } }> } };
+    const compute = demo.semantic.blocks.find((b) => typeof b.params.body === 'string');
+    expect(compute).toBeDefined();
+    server = await createApiServer({ libraryDir: newTempDir(), syntaxCheck: createSyntaxChecker() });
+    const app = server.app;
+
+    const ode = await app.inject({
+      method: 'POST',
+      url: '/api/check-syntax',
+      payload: { body: compute!.params.body, language: 'odepy' },
+    });
+    expect(ode.json()).toEqual({ ok: true, diagnostics: [] });
+
+    const missingLanguage = await app.inject({
+      method: 'POST',
+      url: '/api/check-syntax',
+      payload: { body: compute!.params.body },
+    });
+    expect(missingLanguage.json().ok).toBe(false);
+    expect(missingLanguage.json().diagnostics[0].code).toBe('E_BODY_SYNTAX');
+    expect(missingLanguage.json().diagnostics[0].message).toContain('期望 ")"');
+  });
+
+  it('GET /api/script-file 仅读取 scriptRoot 内 .py/.txt，拒绝绝对路径与穿越', async () => {
+    const root = newTempDir();
+    writeFileSync(path.join(root, 'pi.py'), 'def f(u):\n    return mul(u, 2)\n');
+    writeFileSync(path.join(root, 'secret.json'), '{"secret":true}');
+    server = await createApiServer({ libraryDir: newTempDir(), scriptRoot: root });
+    const app = server.app;
+
+    const ok = await app.inject({ method: 'GET', url: '/api/script-file?path=pi.py' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toEqual({ path: 'pi.py', content: 'def f(u):\n    return mul(u, 2)\n' });
+
+    for (const bad of ['../secret.json', 'sub/../../evil.py', '/etc/passwd', 'C:/Windows/win.ini', 'secret.json', 'missing.py', '']) {
+      const res = await app.inject({ method: 'GET', url: `/api/script-file?path=${encodeURIComponent(bad)}` });
+      expect(res.statusCode, bad).toBeGreaterThanOrEqual(400);
+    }
+    expect(resolveScriptFilePath(root, 'funcs/../pi.py')).toBeUndefined();
+    expect(resolveScriptFilePath(root, 'funcs/pi.py')?.relative.replace(/\\/g, '/')).toBe('funcs/pi.py');
   });
 });

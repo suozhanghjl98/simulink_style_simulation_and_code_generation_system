@@ -37,7 +37,9 @@ describe('computePortsFromBody：Python 函数定义 → 输入/输出端口', (
 
   it('COMPUTE_SPEC 不再声明静态端口与 inputs/outputs 参数', () => {
     expect(COMPUTE_SPEC.ports).toEqual([]);
-    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual(['body', 'language']);
+    expect(Object.keys(COMPUTE_SPEC.params.properties ?? {})).toEqual([
+      'body', 'bodySource', 'scriptFile', 'language',
+    ]);
     expect(COMPUTE_SPEC.displayName).toBe('func');
   });
 });

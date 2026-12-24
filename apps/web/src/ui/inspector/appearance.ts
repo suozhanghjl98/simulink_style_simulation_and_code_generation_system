@@ -71,7 +71,7 @@ function dtypeLabel(value: unknown): string | undefined {
 
 /**
  * 由 BlockSpec.params 派生纯外观 uiSchema。
- * - `params.body` 交给受限函数体轻量编辑器，故在表单里仅作外观隐藏（不改 schema）；
+ * - `params.body` / `bodySource` / `scriptFile` 交给受限函数体轻量编辑器，故在表单里仅作外观隐藏（不改 schema）；
  * - dtype 类枚举选项使用 `ui:enumNames` 显示中文标签（浮点 default / 整型 default）；
  * - `oneOf` 中只含单个固定值的分支（如 ts 的 "default"）隐藏其冗余控件。
  */
@@ -102,8 +102,10 @@ export function appearanceUiSchema(spec: BlockSpec): UiSchema {
     }
     if (Object.keys(fieldUi).length > 0) ui[name] = fieldUi;
   }
-  if (Object.prototype.hasOwnProperty.call(properties, 'body')) {
-    ui.body = { 'ui:widget': 'hidden' };
+  for (const field of ['body', 'bodySource', 'scriptFile']) {
+    if (Object.prototype.hasOwnProperty.call(properties, field)) {
+      ui[field] = { 'ui:widget': 'hidden' };
+    }
   }
   return ui;
 }

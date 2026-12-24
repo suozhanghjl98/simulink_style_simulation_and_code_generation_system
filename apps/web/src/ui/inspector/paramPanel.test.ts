@@ -64,8 +64,10 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     }
     expect(appearanceUiSchema(ZOH_SPEC)['ui:order']).toEqual(['ts']);
     const computeUi = appearanceUiSchema(COMPUTE_SPEC);
-    expect(computeUi['ui:order']).toEqual(['body', 'language']);
+    expect(computeUi['ui:order']).toEqual(['body', 'bodySource', 'scriptFile', 'language']);
     expect((computeUi.body as Record<string, unknown>)['ui:widget']).toBe('hidden');
+    expect((computeUi.bodySource as Record<string, unknown>)['ui:widget']).toBe('hidden');
+    expect((computeUi.scriptFile as Record<string, unknown>)['ui:widget']).toBe('hidden');
     expect((computeUi.language as Record<string, unknown> | undefined)?.['ui:widget']).not.toBe(
       'hidden',
     );

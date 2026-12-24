@@ -2282,6 +2282,23 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     const initialParams = isSubsystemBlock
       ? subsystemInspectorParams({ ...snapshot.params }, subsystemDeclarations)
       : pickFormFields({ ...snapshot.params }, formFieldsRef.current);
+    /** 检查器权威请求：语法检查 / 外部脚本文件读取；失败抛出带 body.error 的 Error */
+    const inspectorApiFetch = async <T>(url: string, init?: RequestInit): Promise<T> => {
+      const fetchFn = (globalThis as { fetch?: typeof fetch }).fetch;
+      if (typeof fetchFn !== 'function') throw new Error('当前环境不支持检查器请求');
+      const response = await fetchFn(url, init);
+      if (!response.ok) {
+        let detail = '';
+        try {
+          const payload = (await response.json()) as { error?: unknown };
+          if (typeof payload?.error === 'string') detail = payload.error;
+        } catch {
+          // 忽略响应体解析失败
+        }
+        throw new Error(`HTTP ${String(response.status)}${detail ? `：${detail}` : ''}`);
+      }
+      return (await response.json()) as T;
+    };
     const inspector = createInspector({
       spec: inspectorSpec,
       blockId,
@@ -2333,6 +2350,32 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           payload: { id: blockId, appearance: next ?? null },
           ...scopeField,
         });
+      },
+      diagnostics: {
+        checkSyntax: async (request) => {
+          const payload = await inspectorApiFetch<{ ok: boolean; diagnostics?: Diagnostic[] }>(
+            '/api/check-syntax',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                body: request.body,
+                ...(request.language !== undefined ? { language: request.language } : {}),
+              }),
+            },
+          );
+          return {
+            ok: payload.ok === true,
+            diagnostics: Array.isArray(payload.diagnostics) ? payload.diagnostics : [],
+          };
+        },
+      },
+      loadScriptFile: async (path) => {
+        const payload = await inspectorApiFetch<{ content?: string }>(
+          `/api/script-file?path=${encodeURIComponent(path)}`,
+        );
+        if (typeof payload.content !== 'string') throw new Error('响应未包含脚本内容');
+        return payload.content;
       },
     });
     if (isSubsystemBlock) {

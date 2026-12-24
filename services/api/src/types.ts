@@ -160,3 +160,16 @@ export interface CompileSubmitBody {
 
 /** 代码生成提交体与编译提交体同构：仅语义哈希 */
 export type CodegenSubmitBody = CompileSubmitBody;
+
+/** 单块函数体语法检查（检查器按钮）：API 层仅校验入参并转发注入的权威解析器 */
+export interface SyntaxCheckRequest {
+  body: string;
+  language?: string;
+}
+export interface SyntaxCheckResult {
+  ok: boolean;
+  diagnostics: Diagnostic[];
+}
+export type SyntaxChecker = (
+  request: SyntaxCheckRequest,
+) => SyntaxCheckResult | Promise<SyntaxCheckResult>;
