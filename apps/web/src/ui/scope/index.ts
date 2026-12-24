@@ -29,6 +29,7 @@ export type {
   CurveStyle,
   CurveStylePatch,
   LineDashStyle,
+  MarkerShape,
   PlotPanel,
   PlotPanelPatch,
   PlotTool,

@@ -93,6 +93,7 @@ describe('plotModel 纯函数', () => {
           lineStyle: 'dashed',
           showMarkers: true,
           markerSize: 5,
+          markerShape: 'filled-circle',
         },
         {
           signalId: 'l2',
@@ -101,6 +102,7 @@ describe('plotModel 纯函数', () => {
           lineStyle: 'dotted',
           showMarkers: false,
           markerSize: 4,
+          markerShape: 'filled-circle',
         },
       ],
     });
@@ -117,6 +119,7 @@ describe('plotModel 纯函数', () => {
       lineStyle: 'dashed',
       showMarkers: true,
       markerSize: 5,
+      markerShape: 'filled-circle',
       mode: 'value',
     });
 
@@ -145,6 +148,7 @@ describe('plotModel 纯函数', () => {
           lineStyle: 'solid',
           showMarkers: false,
           markerSize: 4,
+          markerShape: 'filled-circle',
         },
       ],
     });
@@ -172,6 +176,13 @@ describe('plotModel 纯函数', () => {
         scope,
       ),
     ).not.toBe(key);
+    expect(
+      panelStructureKey(
+        { ...base, curves: [{ ...base.curves[0], showMarkers: true, markerShape: 'hollow-square' }] },
+        catalog,
+        scope,
+      ),
+    ).not.toBe(key);
   });
 
   it('buildPanelPlotData：多曲线共用最长 t 列，缺失时间点填 NaN 不插值', () => {
@@ -184,8 +195,8 @@ describe('plotModel 纯函数', () => {
     ]));
     const panel = panelOf({
       curves: [
-        { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4 },
-        { signalId: 'l2', color: '#222222', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4 },
+        { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4, markerShape: 'filled-circle' },
+        { signalId: 'l2', color: '#222222', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4, markerShape: 'filled-circle' },
       ],
     });
     const data = buildPanelPlotData(scope, panel);
@@ -208,8 +219,8 @@ describe('plotModel 纯函数', () => {
     ]));
     const panel = panelOf({
       curves: [
-        { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4 },
-        { signalId: 'l2', color: '#222222', width: 2, lineStyle: 'dashed', showMarkers: true, markerSize: 5 },
+        { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid', showMarkers: false, markerSize: 4, markerShape: 'filled-circle' },
+        { signalId: 'l2', color: '#222222', width: 2, lineStyle: 'dashed', showMarkers: true, markerSize: 5, markerShape: 'filled-circle' },
       ],
     });
     const data = buildPanelPlotData(scope, panel);
@@ -227,7 +238,7 @@ describe('plotModel 纯函数', () => {
     const scope = new ScopeController({ createAdapter: hub.create });
     scope.configure(mockSemantic(defaultProbes()));
     expect(buildPanelPlotData(scope, panelOf())).toEqual([[]]);
-    const curve = { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid' as const, showMarkers: false, markerSize: 4 };
+    const curve = { signalId: 'l1', color: '#111111', width: 1.5, lineStyle: 'solid' as const, showMarkers: false, markerSize: 4, markerShape: 'filled-circle' as const };
     expect(buildPanelPlotData(scope, panelOf({ curves: [curve] }))).toEqual([[]]);
     // 曲线尚未采集数据时也返回空列占位，不抛错
     scope.onFrame(mockFrame(0, [valueSignal('x0', [0], [1])]));

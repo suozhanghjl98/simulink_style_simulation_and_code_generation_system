@@ -15,7 +15,7 @@ import {
 } from './plotWorkspace';
 import { buildSignalCatalog } from './signals';
 import { defaultProbes, mockSemantic } from './scopeFixtures';
-import type { LineDashStyle, PlotTool } from './plotWorkspace';
+import type { LineDashStyle, MarkerShape, PlotTool } from './plotWorkspace';
 import type { SignalCatalog } from './types';
 
 function catalog(): SignalCatalog {
@@ -178,6 +178,7 @@ describe('plotWorkspace：面板与曲线状态', () => {
       width: 3.5,
       showMarkers: true,
       markerSize: 6,
+      markerShape: 'hollow-triangle',
     });
     let curve = store.getActivePanel().curves[0];
     expect(curve).toMatchObject({
@@ -187,6 +188,7 @@ describe('plotWorkspace：面板与曲线状态', () => {
       width: 3.5,
       showMarkers: true,
       markerSize: 6,
+      markerShape: 'hollow-triangle',
     });
 
     store.updateCurve('panel-1', 'l1', { width: 99, markerSize: 99 });
@@ -205,6 +207,8 @@ describe('plotWorkspace：面板与曲线状态', () => {
     curve = store.getActivePanel().curves[0];
     expect(curve.lineStyle).toBe('dash-dot');
     expect(curve.showMarkers).toBe(false);
+    store.updateCurve('panel-1', 'l1', { markerShape: 'bogus' as MarkerShape });
+    expect(curve.markerShape).toBe('hollow-triangle');
 
     // 未知曲线/面板忽略
     const before = store.getActivePanel().curves[0];

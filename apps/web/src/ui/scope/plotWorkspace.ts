@@ -11,6 +11,14 @@ import { probeSeriesId } from './signals';
 
 export type PlotTool = 'box' | 'x' | 'y' | 'pan';
 export type LineDashStyle = 'solid' | 'dashed' | 'dotted' | 'dash-dot';
+export type MarkerShape =
+  | 'filled-circle'
+  | 'hollow-circle'
+  | 'x'
+  | 'filled-triangle'
+  | 'hollow-triangle'
+  | 'filled-square'
+  | 'hollow-square';
 export type AxisRangeMode = 'auto' | 'manual';
 
 export interface AxisRangeConfig {
@@ -26,6 +34,7 @@ export interface CurveStyle {
   lineStyle: LineDashStyle;
   showMarkers: boolean;
   markerSize: number;
+  markerShape: MarkerShape;
 }
 
 export interface PlotPanel {
@@ -68,6 +77,7 @@ export interface CurveStylePatch {
   lineStyle?: LineDashStyle;
   showMarkers?: boolean;
   markerSize?: number;
+  markerShape?: MarkerShape;
 }
 
 export interface PlotWorkspaceStore {
@@ -103,6 +113,15 @@ export const PANEL_MIN_HEIGHT = 160;
 export const PANEL_MAX_HEIGHT = 720;
 
 const LINE_STYLES: readonly LineDashStyle[] = ['solid', 'dashed', 'dotted', 'dash-dot'];
+const MARKER_SHAPES: readonly MarkerShape[] = [
+  'filled-circle',
+  'hollow-circle',
+  'x',
+  'filled-triangle',
+  'hollow-triangle',
+  'filled-square',
+  'hollow-square',
+];
 const TOOLS: readonly PlotTool[] = ['box', 'x', 'y', 'pan'];
 
 function isFiniteNumber(value: unknown): value is number {
@@ -131,6 +150,12 @@ function normalizePanelHeight(value: unknown, fallback: number): number {
 function normalizeLineStyle(value: unknown, fallback: LineDashStyle): LineDashStyle {
   return typeof value === 'string' && (LINE_STYLES as readonly string[]).includes(value)
     ? (value as LineDashStyle)
+    : fallback;
+}
+
+function normalizeMarkerShape(value: unknown, fallback: MarkerShape): MarkerShape {
+  return typeof value === 'string' && (MARKER_SHAPES as readonly string[]).includes(value)
+    ? (value as MarkerShape)
     : fallback;
 }
 
@@ -175,6 +200,7 @@ function createCurveStyle(signalId: string, existing: readonly CurveStyle[]): Cu
     lineStyle: 'solid',
     showMarkers: false,
     markerSize: 4,
+    markerShape: 'filled-circle',
   };
 }
 
@@ -337,6 +363,10 @@ export function createPlotWorkspaceStore(): PlotWorkspaceStore {
             patch.markerSize !== undefined
               ? normalizeMarkerSize(patch.markerSize, current.markerSize)
               : current.markerSize,
+          markerShape:
+            patch.markerShape !== undefined
+              ? normalizeMarkerShape(patch.markerShape, current.markerShape)
+              : current.markerShape,
         };
         const curves = panel.curves.slice();
         curves[index] = updated;

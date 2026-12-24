@@ -349,9 +349,18 @@ describe('T27 装配层接线', () => {
       const widthInput = q<HTMLInputElement>('[data-testid="curve-width-obs_theta"]');
       await setInputValue(widthInput, '3');
       expect(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]')?.disabled).toBe(true);
+      expect(q<HTMLSelectElement>('[data-testid="curve-marker-shape-obs_theta"]')?.disabled).toBe(true);
+      expect(q<HTMLSelectElement>('[data-testid="curve-marker-shape-obs_theta"]')?.value).toBe(
+        'filled-circle',
+      );
       await fireClick(q('[data-testid="curve-markers-obs_theta"]'));
       expect(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]')?.disabled).toBe(false);
+      expect(q<HTMLSelectElement>('[data-testid="curve-marker-shape-obs_theta"]')?.disabled).toBe(false);
       await setInputValue(q<HTMLInputElement>('[data-testid="curve-marker-size-obs_theta"]'), '6');
+      await setSelectValue(
+        q<HTMLSelectElement>('[data-testid="curve-marker-shape-obs_theta"]'),
+        'hollow-square',
+      );
       const curve = app.plotWorkspace.getState().panels[1].curves[0];
       expect(curve).toMatchObject({
         signalId: 'obs_theta',
@@ -360,7 +369,13 @@ describe('T27 装配层接线', () => {
         width: 3,
         showMarkers: true,
         markerSize: 6,
+        markerShape: 'hollow-square',
       });
+      expect(
+        qAll<HTMLOptionElement>('[data-testid="curve-marker-shape-obs_theta"] option').map(
+          (option) => option.textContent,
+        ),
+      ).toEqual(['实心圆点', '空心圆点', 'x', '实心三角', '空心三角', '实心方框', '空心方框']);
 
       // 工具按钮：先选中面板再设置工具，按钮高亮且不影响其它面板
       await fireClick(q('[data-testid="plot-tool-pan-panel-2"]'));

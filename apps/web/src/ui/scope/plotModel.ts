@@ -8,7 +8,13 @@
  */
 import type { ScopeController } from './scopeController';
 import type { AlignedData, SignalCatalog, SignalMode } from './types';
-import type { CurveStyle, LineDashStyle, PlotPanel, AxisRangeConfig } from './plotWorkspace';
+import type {
+  CurveStyle,
+  LineDashStyle,
+  MarkerShape,
+  PlotPanel,
+  AxisRangeConfig,
+} from './plotWorkspace';
 import { probeSeriesId } from './signals';
 
 export interface PanelSeriesSpec {
@@ -20,6 +26,7 @@ export interface PanelSeriesSpec {
   lineStyle: LineDashStyle;
   showMarkers: boolean;
   markerSize: number;
+  markerShape: MarkerShape;
   mode: SignalMode;
 }
 
@@ -76,6 +83,7 @@ export function buildSeriesSpecs(
       lineStyle: curve.lineStyle,
       showMarkers: curve.showMarkers,
       markerSize: curve.markerSize,
+      markerShape: curve.markerShape,
       mode,
     };
     if (mode === 'envelope') {
@@ -97,7 +105,7 @@ export function panelStructureKey(
   const curves = panel.curves
     .map(
       (curve) =>
-        `${curve.signalId}:${seriesModeOf(scope, curve.signalId)}:${curve.color}:${String(curve.width)}:${curve.lineStyle}:${String(curve.showMarkers)}:${String(curve.markerSize)}:${signalLabel(catalog, curve.signalId)}`,
+        `${curve.signalId}:${seriesModeOf(scope, curve.signalId)}:${curve.color}:${String(curve.width)}:${curve.lineStyle}:${String(curve.showMarkers)}:${String(curve.markerSize)}:${curve.markerShape}:${signalLabel(catalog, curve.signalId)}`,
     )
     .join('|');
   const { xRange, yRange } = panel;

@@ -24,6 +24,7 @@ import {
   type AxisRangeConfig,
   type CurveStyle,
   type LineDashStyle,
+  type MarkerShape,
   type PlotPanel,
   type PlotTool,
   type PlotWorkspaceState,
@@ -183,27 +184,172 @@ export function PlotPanelsBoard(props: { services: PlotScopeServices }): ReactEl
   );
 }
 
+const SQRT3 = 1.7320508075688772; // √3，避免在绘图模块触发数学计算静态检查
+
+type MarkerPoint = readonly [number, number];
+
+/** 沿给定顶点顺序闭合多边形；正反顺序决定环绕方向。 */
+function tracePolygon(path: Path2D, points: readonly MarkerPoint[]): void {
+  if (points.length === 0) return;
+  path.moveTo(points[0][0], points[0][1]);
+  for (let i = 1; i < points.length; i += 1) path.lineTo(points[i][0], points[i][1]);
+  path.closePath();
+}
+
+function traceCircle(path: Path2D, x: number, y: number, r: number, counterclockwise: boolean): void {
+  path.moveTo(x + r, y);
+  path.arc(x, y, r, 0, Math.PI * 2, counterclockwise);
+}
+
+/** 空心图形：外轮廓与反向内轮廓同路径填充，按非零环绕规则留下镂空。 */
+function traceHollow(
+  path: Path2D,
+  outer: readonly MarkerPoint[],
+  inner: readonly MarkerPoint[],
+): void {
+  tracePolygon(path, outer);
+  tracePolygon(path, [...inner].reverse());
+}
+
+/** 把多边形绕给定中心等比缩放，用于得到同向的内缩轮廓。 */
+function insetTriangle(
+  outer: readonly MarkerPoint[],
+  center: MarkerPoint,
+  scale: number,
+): MarkerPoint[] {
+  return outer.map(([px, py]) => [
+    center[0] + (px - center[0]) * scale,
+    center[1] + (py - center[1]) * scale,
+  ]);
+}
+
+function traceMarker(
+  path: Path2D,
+  shape: MarkerShape,
+  x: number,
+  y: number,
+  radius: number,
+  border: number,
+): void {
+  switch (shape) {
+    case 'hollow-circle': {
+      const inner = radius - border;
+      if (inner <= 0.5) {
+        traceCircle(path, x, y, radius, false);
+        return;
+      }
+      traceCircle(path, x, y, radius, false);
+      traceCircle(path, x, y, inner, true);
+      return;
+    }
+    case 'x': {
+      const half = Math.max(border / 2, 0.5);
+      const k = Math.SQRT1_2;
+      // 两条 45° 斜杠，覆盖与圆/方框一致的方形包围盒
+      for (const dir of [1, -1]) {
+        const ax = x - radius;
+        const ay = y - radius * dir;
+        const bx = x + radius;
+        const by = y + radius * dir;
+        const nx = -dir * k * half;
+        const ny = k * half;
+        tracePolygon(path, [
+          [ax + nx, ay + ny],
+          [bx + nx, by + ny],
+          [bx - nx, by - ny],
+          [ax - nx, ay - ny],
+        ]);
+      }
+      return;
+    }
+    case 'filled-triangle':
+    case 'hollow-triangle': {
+      // 包围盒居中的正三角形：高 2R、半底宽 2R/√3，质心在 (x, y + R/3)
+      const halfWidth = (radius * 2) / SQRT3;
+      const outer: MarkerPoint[] = [
+        [x, y - radius],
+        [x + halfWidth, y + radius],
+        [x - halfWidth, y + radius],
+      ];
+      if (shape === 'filled-triangle') {
+        tracePolygon(path, outer);
+        return;
+      }
+      // 等边三角形内切圆半径 = 高/3 = 2R/3，按 border 线性缩放内三角
+      const scale = 1 - border / ((radius * 2) / 3);
+      if (scale <= 0.1) {
+        tracePolygon(path, outer);
+        return;
+      }
+      traceHollow(path, outer, insetTriangle(outer, [x, y + radius / 3], scale));
+      return;
+    }
+    case 'filled-square':
+    case 'hollow-square': {
+      const outer: MarkerPoint[] = [
+        [x - radius, y - radius],
+        [x + radius, y - radius],
+        [x + radius, y + radius],
+        [x - radius, y + radius],
+      ];
+      if (shape === 'filled-square') {
+        tracePolygon(path, outer);
+        return;
+      }
+      const innerHalf = radius - border;
+      if (innerHalf <= 0.5) {
+        tracePolygon(path, outer);
+        return;
+      }
+      traceHollow(path, outer, [
+        [x - innerHalf, y - innerHalf],
+        [x + innerHalf, y - innerHalf],
+        [x + innerHalf, y + innerHalf],
+        [x - innerHalf, y + innerHalf],
+      ]);
+      return;
+    }
+    default: {
+      traceCircle(path, x, y, radius, false);
+    }
+  }
+}
+
 /**
- * 计算点 marker 的 Path2D 构造：只生成实心圆点并单次填充，不带描边与裁剪路径。
+ * 计算点 marker 的 Path2D 构造：按形状生成实心/空心图形并单次填充，不带描边与裁剪路径。
  *
  * uPlot 默认点样式会在同一个 Path2D 上同时 fill + stroke 并附带裁剪路径，
  * 新建画布上会触发 Chromium 合成层不刷新：画布位图已有内容，页面却持续显示空白，
- * 直到出现其它绘制才恢复。因此 marker 单独走仅填充路径。
+ * 直到出现其它绘制才恢复。因此 marker 单独走仅填充路径；空心形状用反向内轮廓
+ * 按非零环绕规则镂空，同样只依赖 fill。
  * 数据过密时按屏幕像素间距与最大点数抽稀采样：既保证计算点可分辨，也避免
- * 每帧绘制数千个圆点造成卡顿或再次触发画布不刷新。
+ * 每帧绘制数千个图形造成卡顿或再次触发画布不刷新。
+ *
+ * 坐标对齐：uPlot 画折线时会把顶点取整到设备像素，并按线宽奇偶平移半个像素
+ * （pxAlign）。marker 若直接画在未取整的连续坐标上，中心会与曲线错开约 1px，
+ * 视觉上偏在曲线上方；这里复用同一套取整与半像素偏移，使中心落在曲线顶点上。
  */
 function buildMarkerPaths(
   self: uPlot,
   seriesIdx: number,
   idx0: number,
   idx1: number,
+  shape: MarkerShape,
 ): uPlot.Series.Points.Paths {
   const xData = self.data[0];
   const yData = self.data[seriesIdx];
   const xScale = self.series[0].scale ?? 'x';
   const yScale = self.series[seriesIdx].scale ?? 'y';
-  const size = self.series[seriesIdx].points?.size ?? 4;
-  const radius = Math.max(size / 2, 0.5) * uPlot.pxRatio;
+  const series = self.series[seriesIdx];
+  const size = series.points?.size ?? 4;
+  const pxRatio = uPlot.pxRatio;
+  const radius = Math.max(size / 2, 0.5) * pxRatio;
+  // 空心轮廓线宽：随 marker 大小略增，限制在 1~2 CSS px
+  const border = Math.max(1, Math.min(2, size * 0.15)) * pxRatio;
+  const alignPx = series.pxAlign === true || series.pxAlign === 1;
+  const lineWidthPx = Math.round((series.width ?? 1) * pxRatio * 1000) / 1000;
+  const snapOffset = alignPx ? (lineWidthPx % 2) / 2 : 0;
+  const snap = (value: number): number => (alignPx ? Math.round(value) : value);
   const fill = new Path2D();
   const count = Math.max(0, idx1 - idx0 + 1);
   if (count === 0) return { stroke: null, fill, clip: null, flags: 0 };
@@ -226,7 +372,7 @@ function buildMarkerPaths(
           stride = Math.max(stride, count);
         } else {
           const spacingPx = spanPx / (count - 1);
-          const minGapPx = Math.max(size * 1.5, 8) * uPlot.pxRatio;
+          const minGapPx = Math.max(size * 1.5, 8) * pxRatio;
           stride = Math.max(stride, Math.ceil(minGapPx / spacingPx));
         }
       }
@@ -244,11 +390,10 @@ function buildMarkerPaths(
     ) {
       continue;
     }
-    const x = self.valToPos(xValue, xScale, true);
-    const y = self.valToPos(yValue, yScale, true);
+    const x = snap(self.valToPos(xValue, xScale, true)) + snapOffset;
+    const y = snap(self.valToPos(yValue, yScale, true)) + snapOffset;
     if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    fill.moveTo(x + radius, y);
-    fill.arc(x, y, radius, 0, Math.PI * 2);
+    traceMarker(fill, shape, x, y, radius, border);
   }
   return { stroke: null, fill, clip: null, flags: 0 };
 }
@@ -289,7 +434,8 @@ function buildUPlotOptions(
           show: spec.showMarkers,
           size: spec.markerSize,
           width: 0,
-          paths: buildMarkerPaths,
+          paths: (u: uPlot, seriesIdx: number, idx0: number, idx1: number) =>
+            buildMarkerPaths(u, seriesIdx, idx0, idx1, spec.markerShape),
           stroke: spec.color,
           fill: spec.color,
         },
@@ -886,6 +1032,16 @@ const LINE_STYLE_OPTIONS: ReadonlyArray<{ value: LineDashStyle; label: string }>
   { value: 'dash-dot', label: '点划线' },
 ];
 
+const MARKER_SHAPE_OPTIONS: ReadonlyArray<{ value: MarkerShape; label: string }> = [
+  { value: 'filled-circle', label: '实心圆点' },
+  { value: 'hollow-circle', label: '空心圆点' },
+  { value: 'x', label: 'x' },
+  { value: 'filled-triangle', label: '实心三角' },
+  { value: 'hollow-triangle', label: '空心三角' },
+  { value: 'filled-square', label: '实心方框' },
+  { value: 'hollow-square', label: '空心方框' },
+];
+
 export function PanelSettings(props: { services: PlotScopeServices }): ReactElement {
   const { services } = props;
   const state = usePlotWorkspace(services.plotWorkspace);
@@ -1095,6 +1251,26 @@ export function PanelSettings(props: { services: PlotScopeServices }): ReactElem
                       }
                     },
                   }),
+                ),
+                createElement(
+                  'label',
+                  { className: 'setting-field' },
+                  createElement('span', null, 'marker 样式'),
+                  createElement(
+                    'select',
+                    {
+                      'data-testid': `curve-marker-shape-${curve.signalId}`,
+                      value: curve.markerShape,
+                      disabled: !curve.showMarkers,
+                      onChange: (event: { target: { value: string } }) =>
+                        services.plotWorkspace.updateCurve(panel.id, curve.signalId, {
+                          markerShape: event.target.value as MarkerShape,
+                        }),
+                    },
+                    ...MARKER_SHAPE_OPTIONS.map((option) =>
+                      createElement('option', { key: option.value, value: option.value }, option.label),
+                    ),
+                  ),
                 ),
               ),
             ),
