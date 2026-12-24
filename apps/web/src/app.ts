@@ -23,12 +23,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import type {
   BlockRegistry,
   BlockSpec,
+  CanvasEdge,
+  CanvasNode,
   CodegenConfig,
   Command,
   Diagnostic,
   JsonSchema,
   Line,
   ModelDocument,
+  PortSpec,
   Semantic,
   SemanticBlock,
   SolverConfig,
@@ -52,10 +55,11 @@ import {
   GRID_STEP_X,
   GRID_STEP_Y,
   THIN_NODE_HEIGHT,
+  isCanvasMoveFeasible,
+  isRoutingFeasible,
   isThinBlockType,
   nodePortAnchors,
   quantizeToGrid,
-  thinNodeRect,
   type DuplicatePlan,
   type EditorAdapterHandle,
 } from './adapter';
@@ -1144,82 +1148,192 @@ export function createAppServices(
     };
     const tag = nextSplitTag(document);
 
-    // 沿各原连线折线路径的 1/3 与 2/3 处放置薄型 Goto/From；碰撞时按最近空闲网格位避让
+    // 直接移除被拆分的相关连线，改用「端点相邻」的短连线结构：
+    // Goto 塞在源输出端口右侧相邻，每条 From 塞在各自目标输入端口左侧相邻；
+    // 新连线只是紧贴端点的短接，不再沿原折线穿过其它连线通道。
+    // 落点候选仍以与拖动同口径的 isCanvasMoveFeasible 校验，
+    // 保证拆分后画布严格可路由，不会让全局移动门禁锁死所有模块。
     const canvas = adapter.getCanvas();
     const size = defaultNodeSize('Goto');
-    const occupied: RectLike[] = canvas.nodes.map((node) => ({
-      x: node.x,
-      y: node.y,
-      w: node.w ?? DEFAULT_NODE_WIDTH,
-      h: node.h ?? DEFAULT_NODE_HEIGHT,
-    }));
     const sourceNode = canvas.nodes.find((node) => node.id === line.from.block);
-    const sourceAnchor = sourceNode ? nodePortAnchors(sourceNode)[line.from.port] : undefined;
-    const start: [number, number] = sourceNode
-      ? [sourceNode.x + (sourceAnchor?.x ?? (sourceNode.w ?? DEFAULT_NODE_WIDTH) / 2),
-         sourceNode.y + (sourceAnchor?.y ?? (sourceNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
-      : [0, 0];
-    const pathPointAt = (
-      targetLine: (typeof coSourceLines)[number],
-      ratio: number,
-    ): { x: number; y: number } => {
-      const canvasEdge = canvas.edges.find((item) => item.id === targetLine.id);
+    const sourceRel = sourceNode ? nodePortAnchors(sourceNode)[line.from.port] : undefined;
+    const sourceAnchor = {
+      x: sourceNode ? sourceNode.x + (sourceRel?.x ?? (sourceNode.w ?? DEFAULT_NODE_WIDTH)) : 0,
+      y: sourceNode
+        ? sourceNode.y + (sourceRel?.y ?? (sourceNode.h ?? DEFAULT_NODE_HEIGHT) / 2)
+        : 0,
+    };
+    const targetAnchorOf = (targetLine: (typeof coSourceLines)[number]) => {
       const targetNode = canvas.nodes.find((node) => node.id === targetLine.to.block);
-      const targetAnchor = targetNode
-        ? nodePortAnchors(targetNode)[targetLine.to.port]
-        : undefined;
-      const end: [number, number] = targetNode
-        ? [targetNode.x + (targetAnchor?.x ?? (targetNode.w ?? DEFAULT_NODE_WIDTH) / 2),
-           targetNode.y + (targetAnchor?.y ?? (targetNode.h ?? DEFAULT_NODE_HEIGHT) / 2)]
-        : [400, 0];
-      const path: Array<[number, number]> = [start, ...(canvasEdge?.points ?? []), end];
-      const segmentLengths: number[] = [];
-      let totalLength = 0;
-      for (let i = 1; i < path.length; i += 1) {
-        const length = Math.hypot(path[i]![0] - path[i - 1]![0], path[i]![1] - path[i - 1]![1]);
-        segmentLengths.push(length);
-        totalLength += length;
-      }
-      let remaining = totalLength * ratio;
-      for (let i = 0; i < segmentLengths.length; i += 1) {
-        const length = segmentLengths[i]!;
-        if (remaining <= length || i === segmentLengths.length - 1) {
-          const t = length > 0 ? Math.min(1, remaining / length) : 0;
-          return {
-            x: path[i]![0] + (path[i + 1]![0] - path[i]![0]) * t,
-            y: path[i]![1] + (path[i + 1]![1] - path[i]![1]) * t,
-          };
-        }
-        remaining -= length;
-      }
-      return { x: start[0], y: start[1] };
+      const rel = targetNode ? nodePortAnchors(targetNode)[targetLine.to.port] : undefined;
+      return {
+        x: targetNode ? targetNode.x + (rel?.x ?? 0) : 400,
+        y: targetNode
+          ? targetNode.y + (rel?.y ?? (targetNode.h ?? DEFAULT_NODE_HEIGHT) / 2)
+          : 0,
+      };
     };
-    const placeThin = (targetLine: (typeof coSourceLines)[number], ratio: number) => {
-      const point = pathPointAt(targetLine, ratio);
-      const desired = thinNodeRect({
-        x: point.x - size.w / 2,
-        y: point.y - size.h / 2,
-        w: size.w,
-        h: size.h,
-      });
-      const slot = nearestFreeSlot(
-        { x: desired.x, y: desired.y },
-        size.w,
-        size.h,
-        occupied,
-        () => ({ x: desired.x, y: desired.y }),
-        true,
-      );
-      const rect = { x: slot.x, y: slot.y, w: size.w, h: size.h };
-      occupied.push(rect);
-      return rect;
-    };
-    const gotoNode = placeThin(line, 1 / 3);
     const items = coSourceLines.map((targetLine) => ({
       edgeId: targetLine.id,
       fromId: nextBlockIdIn('From'),
       outputLineId: nextLineId('line'),
-      fromNode: placeThin(targetLine, 2 / 3),
+    }));
+    const inputLineId = nextLineId('line');
+
+    // 端点相邻落点候选：从端口右侧（Goto）/左侧（From）起，按纵向偏移与水平间距逐格扩展
+    const adjacentCandidates = (
+      anchor: { x: number; y: number },
+      side: 'right' | 'left',
+    ): Array<RectLike & { score: number }> => {
+      const centerY = quantizeToGrid(anchor.y, GRID_SIZE);
+      const out: Array<RectLike & { score: number }> = [];
+      const seen = new Set<string>();
+      for (let dy = -8; dy <= 8; dy += 1) {
+        for (let gap = 2; gap <= 10; gap += 1) {
+          const rawX = side === 'right'
+            ? anchor.x + gap * GRID_SIZE
+            : anchor.x - gap * GRID_SIZE - size.w;
+          const x = Math.max(0, rawX);
+          const y = centerY + dy * GRID_SIZE - size.h / 2;
+          if (y < 0) continue;
+          const key = `${x},${y}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            x, y, w: size.w, h: size.h, thin: true,
+            score: Math.abs(dy) + (gap - 2) * 0.5,
+          });
+        }
+      }
+      out.sort((a, b) => a.score - b.score || a.x - b.x || a.y - b.y);
+      return out;
+    };
+
+    const splitEdgeIds = new Set(coSourceLines.map((item) => item.id));
+    const baseEdges: CanvasEdge[] = canvas.edges.filter((edge) => !splitEdgeIds.has(edge.id));
+    const gotoPorts: PortSpec[] = registry.get('Goto')?.ports ?? [];
+    const fromPorts: PortSpec[] = registry.get('From')?.ports ?? [];
+    const thinNodeOf = (id: string, rect: RectLike, ports: PortSpec[]): CanvasNode => ({
+      id,
+      x: rect.x,
+      y: rect.y,
+      w: rect.w,
+      h: rect.h,
+      ports,
+      data: { thin: true },
+    });
+    const inputEdge: CanvasEdge = {
+      id: inputLineId,
+      source: line.from.block,
+      sourceHandle: line.from.port,
+      target: gotoId,
+      targetHandle: gotoPort,
+      ...(line.signal !== undefined ? { signal: line.signal } : {}),
+    };
+    const outputEdges: CanvasEdge[] = items.map((item, index) => ({
+      id: item.outputLineId,
+      source: item.fromId,
+      sourceHandle: fromPort,
+      target: coSourceLines[index]!.to.block,
+      targetHandle: coSourceLines[index]!.to.port,
+      ...(coSourceLines[index]!.signal !== undefined
+        ? { signal: coSourceLines[index]!.signal }
+        : {}),
+    }));
+    const anchors = [sourceAnchor, ...coSourceLines.map((item) => targetAnchorOf(item))];
+    const candidateSets: RectLike[][] = [
+      adjacentCandidates(sourceAnchor, 'right'),
+      ...coSourceLines.map((item) => adjacentCandidates(targetAnchorOf(item), 'left')),
+    ];
+    // 相邻候选均不可行时，退而搜索画布内离端点最近的其它空闲格点
+    const broadCandidates = (anchor: { x: number; y: number }): Array<RectLike & { score: number }> => {
+      const centerY = quantizeToGrid(anchor.y, GRID_SIZE);
+      const out: Array<RectLike & { score: number }> = [];
+      const seen = new Set<string>();
+      for (const set of candidateSets) for (const rect of set) seen.add(`${rect.x},${rect.y}`);
+      for (let dy = -12; dy <= 12; dy += 1) {
+        for (let dx = -12; dx <= 12; dx += 1) {
+          const x = Math.max(0, quantizeToGrid(anchor.x + dx * GRID_SIZE - size.w / 2, GRID_SIZE));
+          const y = centerY + dy * GRID_SIZE - size.h / 2;
+          if (y < 0) continue;
+          const key = `${x},${y}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            x, y, w: size.w, h: size.h, thin: true,
+            score: Math.hypot(dx, dy),
+          });
+        }
+      }
+      out.sort((a, b) => a.score - b.score || a.x - b.x || a.y - b.y);
+      return out;
+    };
+    const chosen: RectLike[] = [];
+    const searchPlacement = (
+      sets: RectLike[][],
+      budgetLimit: number,
+    ): boolean => {
+      let budget = budgetLimit;
+      const visit = (depth: number, nodes: CanvasNode[], edges: CanvasEdge[]): boolean => {
+        if (budget <= 0) return false;
+        if (depth === sets.length) return true;
+        const id = depth === 0 ? gotoId : items[depth - 1]!.fromId;
+        const ports = depth === 0 ? gotoPorts : fromPorts;
+        const newEdge = depth === 0 ? inputEdge : outputEdges[depth - 1]!;
+        for (const rect of sets[depth]!) {
+          if (budget <= 0) return false;
+          const node = thinNodeOf(id, rect, ports);
+          budget -= 1;
+          const candidateNodes = [...nodes, node];
+          const candidateEdges = [...edges, newEdge];
+          if (
+            !isCanvasMoveFeasible(
+              { nodes: candidateNodes, edges: candidateEdges },
+              [{ id: node.id, x: node.x, y: node.y, w: node.w, h: node.h }],
+            )
+          ) continue;
+          chosen.push(rect);
+          if (visit(depth + 1, candidateNodes, candidateEdges)) return true;
+          chosen.pop();
+        }
+        return false;
+      };
+      chosen.length = 0;
+      return visit(0, canvas.nodes, baseEdges);
+    };
+    const baselineFeasible = isRoutingFeasible(canvas.nodes, canvas.edges, { grid: GRID_SIZE });
+    const found = baselineFeasible
+      ? searchPlacement(candidateSets, 2000) ||
+        searchPlacement(
+          candidateSets.map((set, index) => [...set, ...broadCandidates(anchors[index]!)]),
+          3000,
+        )
+      : (() => {
+          // 拆分前画布已不可路由（例如同一输入端口多驱动）：保持最近空闲落点，
+          // 不因既有布局问题阻断拆分。
+          const occupied: RectLike[] = canvas.nodes.map((node) => ({
+            x: node.x,
+            y: node.y,
+            w: node.w ?? DEFAULT_NODE_WIDTH,
+            h: node.h ?? DEFAULT_NODE_HEIGHT,
+            ...(node.data?.thin === true ? { thin: true } : {}),
+          }));
+          for (const set of candidateSets) {
+            const rect = set.find((item) => isSlotFree(item.x, item.y, item.w, item.h, occupied, true))
+              ?? set[0]!;
+            chosen.push(rect);
+            occupied.push(rect);
+          }
+          return true;
+        })();
+    if (!found) {
+      showNotice('当前布局无可用的 Goto/From 落点，请先调整模块位置后再拆分');
+      return false;
+    }
+    const gotoNode = chosen[0]!;
+    const itemsWithNodes = items.map((item, index) => ({
+      ...item,
+      fromNode: chosen[index + 1]!,
     }));
 
     store.dispatch({
@@ -1230,13 +1344,13 @@ export function createAppServices(
         tag,
         gotoPort,
         fromPort,
-        inputLineId: nextLineId('line'),
+        inputLineId,
         gotoNode,
-        items,
+        items: itemsWithNodes,
       },
       ...(projection.definitionId !== undefined ? { scope: projection.definitionId } : {}),
     });
-    syncSelection([gotoId, ...items.map((item) => item.fromId)]);
+    syncSelection([gotoId, ...itemsWithNodes.map((item) => item.fromId)]);
     clearNotice();
     return true;
   };

@@ -7,7 +7,15 @@ import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeDiagnostic, type Command, type DiagnosticOrigin, type ModelDocument } from '@ode/contracts';
 import { blockRegistry, validateBlockParams } from '../../../packages/blockspecs/src/index';
-import { buildCanvasModel, createEditorAdapter, foldEvent, type EditorAdapterHandle } from './adapter';
+import {
+  buildCanvasModel,
+  createEditorAdapter,
+  foldEvent,
+  isCanvasMoveFeasible,
+  isRoutingFeasible,
+  GRID_SIZE,
+  type EditorAdapterHandle,
+} from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
 import { PALETTE_DND_MIME } from './ui/palette';
@@ -2772,6 +2780,97 @@ describe('选中信号线拆分为 local Goto/From', () => {
 
       await act(async () => { app.undo(); });
       expect(JSON.stringify(app.store.getDocument())).toBe(before);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('批量拆分后画布保持严格可路由，所有模块不会被全局移动门禁锁死', async () => {
+    const raw = readFileSync(resolve(process.cwd(), 'examples/demo-model.json'), 'utf8');
+    const doc = JSON.parse(raw) as ModelDocument;
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      const beforeCanvas = buildCanvasModel(doc.semantic, doc.view, blockRegistry);
+      await act(async () => {
+        selectionStore.getState().setSelection([], ['L0']);
+      });
+      await fireClick(q('[data-testid="split-edge-button"]'));
+      const after = app.store.getDocument();
+      expect(after.semantic.blocks.filter((block) => block.type === 'Goto')).toHaveLength(1);
+      expect(after.semantic.blocks.filter((block) => block.type === 'From')).toHaveLength(2);
+      const canvas = buildCanvasModel(after.semantic, after.view, blockRegistry);
+      // Goto 紧邻源输出端口右侧，每个 From 紧邻各自目标输入端口左侧（受画布左界约束时贴边）
+      const gotoNode = after.view?.nodes?.find((node) => node.id === 'Goto-1');
+      expect(gotoNode).toBeDefined();
+      expect(gotoNode!.x).toBeGreaterThan(40 + 160);
+      expect(gotoNode!.x - (40 + 160)).toBeLessThanOrEqual(4 * GRID_SIZE);
+      expect(Math.abs(gotoNode!.y + (gotoNode!.h ?? 30) / 2 - 240)).toBeLessThanOrEqual(3 * GRID_SIZE);
+      for (const [fromId, inputX, inputY] of [['From-1', 260, 240], ['From-2', 40, 360]] as const) {
+        const fromNode = after.view?.nodes?.find((node) => node.id === fromId);
+        expect(fromNode).toBeDefined();
+        const fromW = fromNode!.w ?? 120;
+        expect(fromNode!.x + fromW).toBeLessThanOrEqual(Math.max(inputX, fromW));
+        expect(inputX - (fromNode!.x + fromW)).toBeLessThanOrEqual(4 * GRID_SIZE);
+        expect(Math.abs(fromNode!.y + (fromNode!.h ?? 30) / 2 - inputY)).toBeLessThanOrEqual(3 * GRID_SIZE);
+      }
+      // 拆分前可移动的模块在拆分后仍可移动（全局路由可行性门禁不得锁死画布）
+      for (const node of beforeCanvas.nodes) {
+        const expected = isCanvasMoveFeasible(beforeCanvas, [{ id: node.id, x: node.x + 20 }]);
+        expect(isCanvasMoveFeasible(canvas, [{ id: node.id, x: node.x + 20 }])).toBe(expected);
+      }
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('密集扇出（源与多目标之间仅 60px 通道）仍可拆分且保持严格可路由', async () => {
+    const base = emptyModelDocument();
+    const targets = [0, 1, 2, 3, 4].map((i) => ({
+      id: `t${String(i)}`,
+      type: 'Compute' as const,
+      params: { body: 'def f(u):\n    return u + 1' },
+    }));
+    const lines = targets.map((target, i) => ({
+      id: `F${String(i)}`,
+      from: { block: 's', port: 'y' },
+      to: { block: target.id, port: 'u' },
+      signal: `sig${String(i)}`,
+    }));
+    const initial: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [{ id: 's', type: 'Constant', params: { value: 1 } }, ...targets],
+        lines,
+      },
+      view: {
+        nodes: [
+          // Constant 为薄型节点：高 30、纵向中心落在格线上
+          { id: 's', x: 40, y: 225, w: 120, h: 30 },
+          ...targets.map((target, i) => ({ id: target.id, x: 260, y: i * 140, w: 160, h: 80 })),
+        ],
+        edges: lines.map((line) => ({ id: line.id })),
+      },
+    };
+    const beforeCanvas = buildCanvasModel(initial.semantic, initial.view, blockRegistry);
+    expect(beforeCanvas.nodes.every((node) =>
+      isCanvasMoveFeasible(beforeCanvas, [{ id: node.id, x: node.x + 20 }]))).toBe(true);
+    const { app, q, dispose } = await mountApp({ store: createAppStore(initial) });
+    try {
+      await act(async () => {
+        selectionStore.getState().setSelection([], ['F0']);
+      });
+      await fireClick(q('[data-testid="split-edge-button"]'));
+      const after = app.store.getDocument();
+      expect(after.semantic.blocks.filter((block) => block.type === 'Goto')).toHaveLength(1);
+      expect(after.semantic.blocks.filter((block) => block.type === 'From')).toHaveLength(5);
+      const canvas = buildCanvasModel(after.semantic, after.view, blockRegistry);
+      expect(isRoutingFeasible(canvas.nodes, canvas.edges, { grid: GRID_SIZE })).toBe(true);
+      // 原有模块仍可移动，不被全局移动门禁锁死
+      for (const node of beforeCanvas.nodes) {
+        const expected = isCanvasMoveFeasible(beforeCanvas, [{ id: node.id, x: node.x + 20 }]);
+        expect(isCanvasMoveFeasible(canvas, [{ id: node.id, x: node.x + 20 }])).toBe(expected);
+      }
     } finally {
       await dispose();
     }

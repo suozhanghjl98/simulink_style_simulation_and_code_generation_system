@@ -21,6 +21,8 @@ export {
   nextLineId,
 } from './events';
 export { buildDuplicatePlan } from './duplicatePlan';
+export { isCanvasMoveFeasible } from './xyflow';
+export { isRoutingFeasible } from './routing';
 export type {
   DuplicatePlan,
   DuplicatePlanBlock,
