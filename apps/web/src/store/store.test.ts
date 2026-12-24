@@ -719,6 +719,49 @@ describe('视图命令：set-label 与 connect upsert', () => {
     expect(store.getSemanticHash()).toBe(hash0);
   });
 
+  it('set-appearance 只写 view、规范化颜色、清除恢复缺省，undo/redo 恢复，target=semantic 被拒绝', () => {
+    const store = createAppStore(mockDocument());
+    const hash0 = store.getSemanticHash();
+    const before = structuredClone(store.getDocument());
+
+    store.dispatch({
+      kind: 'set-appearance',
+      target: 'view',
+      payload: { id: 'b1', appearance: { background: '#ABCDEF', border: '#123', text: 'bad' } },
+    });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')).toEqual({
+      id: 'b1',
+      x: 10,
+      y: 20,
+      appearance: { background: '#abcdef', border: '#112233' },
+    });
+    expect(store.getSemanticHash()).toBe(hash0);
+    expect(store.getHistory().undo[0].patches.every((p) => p.path[0] === 'view')).toBe(true);
+
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')!.appearance).toEqual({
+      background: '#abcdef',
+      border: '#112233',
+    });
+
+    // 传 null / 空对象清除自定义外观；非法节点无操作
+    store.dispatch({ kind: 'set-appearance', target: 'view', payload: { id: 'b1', appearance: null } });
+    expect(store.getView()!.nodes!.find((n) => n.id === 'b1')!.appearance).toBeUndefined();
+    const historyLength = store.getHistory().undo.length;
+    store.dispatch({ kind: 'set-appearance', target: 'view', payload: { id: 'ghost', appearance: {} } });
+    expect(store.getHistory().undo).toHaveLength(historyLength);
+
+    expect(() =>
+      store.dispatch({
+        kind: 'set-appearance',
+        target: 'semantic',
+        payload: { id: 'b1', appearance: { background: '#ffffff' } },
+      }),
+    ).toThrow(/illegally writes/);
+  });
+
   it('set-label 的 target 只能为 view/both：semantic 被拒绝且不提交', () => {
     const store = createAppStore(mockDocument());
     const before = structuredClone(store.getDocument());

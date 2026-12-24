@@ -805,8 +805,24 @@ function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undef
         const kb = lineKey(b);
         return ka < kb ? -1 : ka > kb ? 1 : 0;
       });
+    let parameters: Record<string, import('@ode/contracts').LocalParameterDecl> | undefined;
+    if (isRecord(def.parameters)) {
+      const paramKeys = Object.keys(def.parameters).sort(compareText);
+      if (paramKeys.length > 0) {
+        parameters = {};
+        for (const paramKey of paramKeys) {
+          const entry = def.parameters[paramKey];
+          if (!isRecord(entry)) continue;
+          parameters[paramKey] = {
+            type: String(entry.type) as import('@ode/contracts').LocalParameterDecl['type'],
+            ...(typeof entry.default === 'number' ? { default: entry.default } : {}),
+          };
+        }
+      }
+    }
     out[key] = {
       ...(typeof def.name === 'string' ? { name: def.name } : {}),
+      ...(parameters ? { parameters } : {}),
       blocks,
       lines,
     };

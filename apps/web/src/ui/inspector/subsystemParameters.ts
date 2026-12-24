@@ -1,0 +1,139 @@
+/**
+ * 子模块检查器的局部参数表单辅助（纯函数）。
+ *
+ * 局部参数的类型由子模块定义内部固定（SubsystemDef.parameters），
+ * 实例检查器只按声明类型生成输入控件并编辑块参数 params.parameterValues：
+ *  - 数值/整型按类型给出整数约束与取值范围提示；
+ *  - bool 以 0/1 数值选择呈现（与语义层数值存储一致）；
+ *  - 定义提供 default 时预填缺省值；无缺省值的参数必填。
+ */
+import type {
+  DtypeChoice,
+  JsonSchema,
+  LocalParameterDecl,
+  SemanticConfig,
+} from '@ode/contracts';
+import { DTYPE_CHOICE_LABELS } from '@ode/contracts';
+
+/** 前端只做控件约束展示（与编译期类型范围同口径；不引入编译器实现） */
+const INT_RANGE_BY_TYPE: Readonly<Record<string, readonly [number, number]>> = {
+  int8: [-128, 127],
+  int16: [-32768, 32767],
+  int32: [-2147483648, 2147483647],
+  uint8: [0, 255],
+  uint16: [0, 65535],
+  uint32: [0, 4294967295],
+};
+const FLOAT32_MAX_VALUE = 3.4028234663852886e38;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function resolveLocalType(
+  choice: DtypeChoice,
+  config: SemanticConfig | undefined,
+): string | undefined {
+  if (choice === 'defaultFloat') return config?.codegen?.defaultFloat ?? 'float64';
+  if (choice === 'defaultInt') return config?.codegen?.defaultInt ?? 'int32';
+  if (choice === 'bool' || choice === 'float32' || choice === 'float64') return choice;
+  if (Object.prototype.hasOwnProperty.call(INT_RANGE_BY_TYPE, choice)) return choice;
+  return undefined;
+}
+
+function typeLabel(choice: DtypeChoice): string {
+  return DTYPE_CHOICE_LABELS[choice] ?? String(choice);
+}
+
+/** 定义局部参数表 → params.parameterValues 的 JSON Schema；无声明时返回 undefined */
+export function subsystemParameterValuesSchema(
+  declarations: Record<string, LocalParameterDecl> | undefined,
+  config: SemanticConfig | undefined,
+): JsonSchema | undefined {
+  if (!declarations) return undefined;
+  const names = Object.keys(declarations).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (names.length === 0) return undefined;
+  const properties: Record<string, JsonSchema> = {};
+  const required: string[] = [];
+  for (const name of names) {
+    const decl = declarations[name];
+    if (!decl || typeof decl !== 'object') continue;
+    const declaredType = decl.type as DtypeChoice;
+    const resolved = resolveLocalType(declaredType, config) ?? 'float64';
+    const hasDefault = typeof decl.default === 'number' && Number.isFinite(decl.default);
+    const title = `${name} · ${typeLabel(declaredType)}`;
+    let prop: JsonSchema;
+    if (resolved === 'bool') {
+      prop = {
+        title,
+        type: 'number',
+        enum: [0, 1],
+        ...(hasDefault ? { default: decl.default } : {}),
+      };
+    } else if (resolved === 'float32' || resolved === 'float64') {
+      prop = {
+        title,
+        type: 'number',
+        ...(resolved === 'float32' ? { maximum: FLOAT32_MAX_VALUE } : {}),
+        ...(hasDefault ? { default: decl.default } : {}),
+      };
+    } else {
+      const range = INT_RANGE_BY_TYPE[resolved];
+      prop = {
+        title,
+        type: 'integer',
+        ...(range ? { minimum: range[0], maximum: range[1] } : {}),
+        ...(hasDefault ? { default: decl.default } : {}),
+      };
+    }
+    properties[name] = prop;
+    if (!hasDefault) required.push(name);
+  }
+  if (Object.keys(properties).length === 0) return undefined;
+  return {
+    $schema: 'http://json-schema.org/draft-07/schema#',
+    title: '局部参数',
+    type: 'object',
+    properties,
+    required,
+    additionalProperties: false,
+  };
+}
+
+/**
+ * 块参数 → 检查器表单初值：补入定义缺省值（未显式给定的参数才补），
+ * 仅保留 parameterValues 字段以匹配局部参数表单 Schema。
+ */
+export function subsystemInspectorParams(
+  blockParams: Record<string, unknown>,
+  declarations: Record<string, LocalParameterDecl> | undefined,
+): Record<string, unknown> {
+  if (!declarations) return {};
+  const names = Object.keys(declarations);
+  if (names.length === 0) return {};
+  const raw = isRecord(blockParams.parameterValues) ? blockParams.parameterValues : {};
+  const parameterValues: Record<string, unknown> = { ...raw };
+  for (const name of names) {
+    const decl = declarations[name];
+    if (!decl) continue;
+    if (
+      parameterValues[name] === undefined &&
+      typeof decl.default === 'number' &&
+      Number.isFinite(decl.default)
+    ) {
+      parameterValues[name] = decl.default;
+    }
+  }
+  return { parameterValues };
+}
+
+/** 定义局部参数表签名：用于检查器在定义参数变更时重建 */
+export function subsystemParametersSignature(
+  declarations: Record<string, LocalParameterDecl> | undefined,
+): string {
+  if (!declarations) return '';
+  return Object.keys(declarations)
+    .sort()
+    .map((name) => `${name}:${String(declarations[name]?.type)}:${String(declarations[name]?.default ?? '')}`)
+    .join('|');
+}

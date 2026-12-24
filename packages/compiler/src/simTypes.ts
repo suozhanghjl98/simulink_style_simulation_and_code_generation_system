@@ -72,6 +72,8 @@ interface FlatMeta {
   inputDecls: InputDecl[];
   outputDecls: OutputDecl[];
   parameters: Map<string, ResolvedParameter>;
+  /** 子模块局部参数实例化后的命名空间常量键 → 声明类型（严格类型锚点） */
+  localParameterTypes: Map<string, DataType>;
 }
 
 function collectMeta(flat: FlattenedModel, defaults: DefaultTypes): FlatMeta {
@@ -81,6 +83,7 @@ function collectMeta(flat: FlattenedModel, defaults: DefaultTypes): FlatMeta {
   const constants: ConstantMeta[] = [];
   const convertTo = new Map<string, DataType>();
   const typeSpecType = new Map<string, DataType>();
+  const localParameterTypes = new Map<string, DataType>();
   for (const node of flat.nodes ?? []) {
     const params = (node.params ?? {}) as Record<string, unknown>;
     if (node.type === 'UnitDelay') {
@@ -110,6 +113,12 @@ function collectMeta(flat: FlattenedModel, defaults: DefaultTypes): FlatMeta {
       const type = validDtype(params.type);
       if (type !== undefined) typeSpecType.set(node.id, type);
     }
+    if (node.type === 'Compute' && params.__localParamTypes && typeof params.__localParamTypes === 'object') {
+      for (const [key, rawType] of Object.entries(params.__localParamTypes as Record<string, unknown>)) {
+        const type = validDtype(rawType);
+        if (type !== undefined) localParameterTypes.set(key, type);
+      }
+    }
   }
   return {
     unitDelayByEndpoint,
@@ -120,6 +129,7 @@ function collectMeta(flat: FlattenedModel, defaults: DefaultTypes): FlatMeta {
     inputDecls: [...(flat.boundaries?.inputs ?? [])],
     outputDecls: [...(flat.outputs ?? []), ...(flat.boundaries?.outputs ?? [])],
     parameters: new Map(Object.entries(flat.parameters ?? {})),
+    localParameterTypes,
   };
 }
 
@@ -371,12 +381,22 @@ export function inferPlanTypes(
       const name = raw.startsWith('const.') ? raw.slice('const.'.length) : raw.slice('constant:'.length);
       const param = meta.parameters.get(name);
       if (param !== undefined) return literalValue(param.value, param.type);
+      const localType = meta.localParameterTypes.get(name);
+      if (localType !== undefined) {
+        const localValue = plan.constants?.[name];
+        return literalValue(typeof localValue === 'number' && Number.isFinite(localValue) ? localValue : 0, localType);
+      }
       const value = plan.constants?.[name];
       return literalValue(typeof value === 'number' && Number.isFinite(value) ? value : 0);
     }
     if (Object.prototype.hasOwnProperty.call(plan.constants ?? {}, raw)) {
       const param = meta.parameters.get(raw);
       if (param !== undefined) return literalValue(param.value, param.type);
+      const localType = meta.localParameterTypes.get(raw);
+      if (localType !== undefined) {
+        const localValue = (plan.constants as Record<string, number>)[raw]!;
+        return literalValue(Number.isFinite(localValue) ? localValue : 0, localType);
+      }
       const value = (plan.constants as Record<string, number>)[raw]!;
       return literalValue(Number.isFinite(value) ? value : 0);
     }
@@ -563,6 +583,13 @@ export function hasTypedAnchors(flat: FlattenedModel): boolean {
     const params = (node.params ?? {}) as Record<string, unknown>;
     if (node.type === 'Convert' || node.type === 'TypeSpec') return true;
     if (params.dtype !== undefined) return true;
+    if (
+      params.__localParamTypes &&
+      typeof params.__localParamTypes === 'object' &&
+      Object.keys(params.__localParamTypes as Record<string, unknown>).length > 0
+    ) {
+      return true;
+    }
   }
   for (const decl of flat.boundaries?.inputs ?? []) if (decl.dtype !== undefined) return true;
   for (const decl of flat.outputs ?? []) if (decl.dtype !== undefined) return true;

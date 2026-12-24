@@ -8,4 +8,11 @@ export {
   type ParameterRowDraft,
   type GlobalParamsPanelProps,
   type GlobalParamsStore,
+  type ParamsTunableFilter,
 } from './GlobalParamsPanel';
+export {
+  SubsystemParamsPanel,
+  localParametersFromRows,
+  type SubsystemParamsPanelProps,
+  type LocalParameterRowDraft,
+} from './SubsystemParamsPanel';

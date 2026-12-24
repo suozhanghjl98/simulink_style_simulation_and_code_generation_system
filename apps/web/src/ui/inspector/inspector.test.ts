@@ -291,6 +291,55 @@ describe('createInspector / 诊断定位', () => {
     dispose();
   });
 
+  it('外观颜色设置：显示按类型默认色，取色回调只输出自定义字段，恢复默认清空并回写', () => {
+    const values: Array<Record<string, string> | undefined> = [];
+    const { inspector, dispose } = mountOwned({
+      defaultAppearance: { background: '#eaf3ff', border: '#4b83d6', text: '#24324c' },
+      onAppearanceChange: (next) => values.push(next as Record<string, string> | undefined),
+    });
+    const section = inspector.element.querySelector('[data-testid="block-appearance"]');
+    expect(section).not.toBeNull();
+    const background = section!.querySelector(
+      '[data-testid="block-appearance-background"]',
+    ) as HTMLInputElement;
+    const border = section!.querySelector(
+      '[data-testid="block-appearance-border"]',
+    ) as HTMLInputElement;
+    const reset = section!.querySelector(
+      '[data-testid="block-appearance-reset"]',
+    ) as HTMLButtonElement;
+    expect(background.type).toBe('color');
+    expect(background.value).toBe('#eaf3ff');
+    expect(border.value).toBe('#4b83d6');
+    expect(reset.disabled).toBe(true);
+
+    act(() => {
+      background.value = '#112233';
+      background.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(values.at(-1)).toEqual({ background: '#112233' });
+    expect(reset.disabled).toBe(false);
+
+    act(() => {
+      border.value = '#445566';
+      border.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(values.at(-1)).toEqual({ background: '#112233', border: '#445566' });
+
+    // 选回默认色只移除该自定义字段
+    act(() => {
+      background.value = '#eaf3ff';
+      background.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(values.at(-1)).toEqual({ border: '#445566' });
+
+    act(() => reset.click());
+    expect(values.at(-1)).toBeUndefined();
+    expect(background.value).toBe('#eaf3ff');
+    expect(reset.disabled).toBe(true);
+    dispose();
+  });
+
   it('静态纪律：inspector 目录不引入编译器/画布实现，无前端语义推导入口', () => {
     const dir = join(process.cwd(), 'apps/web/src/ui/inspector');
     const sources = readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'));

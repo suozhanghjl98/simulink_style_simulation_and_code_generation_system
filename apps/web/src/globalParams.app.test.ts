@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
- * 建模页全局参数面板与信号变量存储块的应用级接线测试：
- * 面板挂载在建模页左栏块库下方，随 store 订阅刷新，编辑走 set-parameters 与撤销/重做/加载。
+ * 全局参数面板与信号变量存储块的应用级接线测试：
+ * 全局参数已迁至建模分组下的独立子页（#/params），建模页左栏块库不再内嵌参数面板；
+ * 块库仍显示变量存储分组与 Signal Write / Signal Read。
  */
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -89,20 +90,19 @@ async function unmount(mounted: Mounted): Promise<void> {
   await mounted.dispose();
 }
 
-describe('建模页全局参数面板与信号存储块', () => {
-  it('面板位于建模页左栏块库下方；块库显示变量存储分组与 Signal Write / Signal Read', async () => {
+describe('建模页块库与独立全局参数页', () => {
+  it('建模页左栏块库不再内嵌全局参数面板；块库显示变量存储分组与 Signal Write / Signal Read', async () => {
     const mounted = await mountApp(makeDocument());
-    const { q, qAll } = mounted;
+    const { app, q, qAll } = mounted;
     try {
-      const panel = q('[data-testid="global-params-panel"]');
-      expect(panel).not.toBeNull();
-      expect(panel?.closest('[data-testid="page-model"]')).not.toBeNull();
-      // 与块库同处左侧第一个 panel（不新增网格列）
-      const leftPanel = q('[data-testid="block-palette"]')?.closest('section.panel');
-      expect(leftPanel).not.toBeNull();
-      expect(leftPanel?.contains(panel as Node)).toBe(true);
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
       expect(q('[data-testid="page-model"]')?.children).toHaveLength(3);
-      expect(q('[data-testid="global-params-empty"]')).not.toBeNull();
+      // 块库左栏只剩块库与（子模块作用域下的）子系统参数，全局参数面板已迁出
+      expect(q('[data-testid="global-params-panel"]')).toBeNull();
+      expect(q('[data-testid="global-params-empty"]')).toBeNull();
+      expect(q('[data-testid="block-palette"]')?.closest('[data-testid="palette-panel"]')).not.toBeNull();
+      expect(q('[data-testid="subnav-params"]')?.textContent).toBe('全局参数');
+      expect(q('[data-testid="subnav-signals"]')?.textContent).toBe('信号表');
 
       const storageGroup = q('section[data-group="变量存储"]');
       expect(storageGroup).not.toBeNull();
@@ -127,6 +127,13 @@ describe('建模页全局参数面板与信号存储块', () => {
           qAll('[data-block-type="SignalRead"] [data-port-name]'),
         ).map((el) => el.getAttribute('data-port-name')),
       ).toEqual(['y']);
+
+      // 全局参数改由建模分组子页承载
+      await act(async () => {
+        app.route.set('params');
+      });
+      expect(q('[data-testid="page-params"] [data-testid="global-params-panel"]')).not.toBeNull();
+      expect(q('[data-testid="global-params-empty"]')).not.toBeNull();
     } finally {
       await unmount(mounted);
     }
@@ -141,6 +148,9 @@ describe('建模页全局参数面板与信号存储块', () => {
     );
     const { app, q, qAll } = mounted;
     try {
+      await act(async () => {
+        app.route.set('params');
+      });
       const rowNames = (): Array<string | null> =>
         qAll('[data-testid="global-param-row"]').map((row) => row.getAttribute('data-param-name'));
       expect(rowNames()).toEqual(['alpha', 'zeta']);
@@ -171,8 +181,10 @@ describe('建模页全局参数面板与信号存储块', () => {
           ?.textContent,
       ).toContain('有限数值');
 
-      // 工具条撤销：store 与面板同步回旧值；非法编辑状态被外部同步覆盖
-      await click(q('[data-testid="undo-button"]'));
+      // 撤销：store 与面板同步回旧值；非法编辑状态被外部同步覆盖
+      await act(async () => {
+        app.store.undo();
+      });
       expect(app.store.getSemantic().parameters?.alpha).toEqual({ value: 2, type: 'int32' });
       expect(rowNames()).toEqual(['alpha', 'zeta']);
       expect(
@@ -180,7 +192,9 @@ describe('建模页全局参数面板与信号存储块', () => {
           '[data-testid="global-param-row"][data-param-name="alpha"] [data-testid="global-param-value"]',
         )?.value,
       ).toBe('2');
-      await click(q('[data-testid="redo-button"]'));
+      await act(async () => {
+        app.store.redo();
+      });
       expect(app.store.getSemantic().parameters?.alpha?.value).toBe(4.5);
       expect(
         q<HTMLInputElement>(
@@ -212,11 +226,19 @@ describe('建模页全局参数面板与信号存储块', () => {
     const mounted = await mountApp(makeDocument({ old: { value: 1, type: 'int32' } }));
     const { app, qAll } = mounted;
     try {
+      await act(async () => {
+        app.route.set('params');
+      });
       expect(
         qAll('[data-testid="global-param-row"]').map((row) => row.getAttribute('data-param-name')),
       ).toEqual(['old']);
       await act(async () => {
         app.loadProject(makeDocument({ fresh: { value: 3.5, type: 'float64' } }));
+      });
+      // loadProject 会回到建模页；重新进入参数子页查看新文档的参数
+      expect(app.route.get()).toBe('model');
+      await act(async () => {
+        app.route.set('params');
       });
       expect(
         qAll('[data-testid="global-param-row"]').map((row) => row.getAttribute('data-param-name')),
@@ -226,6 +248,9 @@ describe('建模页全局参数面板与信号存储块', () => {
       ).toBe('3.5');
       await act(async () => {
         app.loadProject(makeDocument());
+      });
+      await act(async () => {
+        app.route.set('params');
       });
       expect(qAll('[data-testid="global-param-row"]')).toHaveLength(0);
     } finally {

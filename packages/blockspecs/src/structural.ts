@@ -63,6 +63,12 @@ export const SUBSYSTEM_SPEC: BlockSpec = {
         type: 'string',
         minLength: 1,
       },
+      parameterValues: {
+        title: '局部参数值',
+        description: '按定义声明的局部参数名 → 数值；类型由定义内部固定，缺省值由定义提供',
+        type: 'object',
+        additionalProperties: { type: 'number' },
+      },
     },
     required: ['definition'],
     additionalProperties: false,

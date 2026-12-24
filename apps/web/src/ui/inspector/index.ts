@@ -4,7 +4,7 @@
  * 依赖关系全部由注入提供：EditorAdapter（定位 mock）、CommandSink（store mock）、
  * DiagnosticSource（后端权威诊断 mock）；不 import 同批其它卡的任何实现。
  */
-import type { Diagnostic } from '@ode/contracts';
+import type { Diagnostic, NodeAppearance } from '@ode/contracts';
 import { createBodyEditor, type BodyEditor } from './bodyEditor';
 import { createDiagnosticsPanel, type DiagnosticsPanel } from './diagnosticsPanel';
 import { focusDiagnostic, type DiagnosticLocation } from './diagnosticLocator';
@@ -29,6 +29,8 @@ export interface Inspector {
   setLabel(label: string): void;
   /** 外部回写端口标签可见性开关；同值 no-op */
   setPortLabelsVisible(visible: boolean): void;
+  /** 外部回写模块外观自定义颜色（撤销/重做或切换模块）；同值 no-op */
+  setAppearance(appearance: NodeAppearance | undefined): void;
   /** 后端权威编译诊断回显入口 */
   showDiagnostics(diagnostics: readonly Diagnostic[]): void;
   /** 诊断列表点击后的统一定位（含 offset 字符区间高亮） */
@@ -89,6 +91,89 @@ export function createInspector(options: InspectorOptions): Inspector {
     portLabelsField.appendChild(input);
     element.appendChild(portLabelsField);
     portLabelsInput = input;
+  }
+
+  // 模块外观颜色设置：只回调外部写入 view，不自行改语义
+  type AppearanceKey = 'background' | 'border' | 'text';
+  const appearanceFields: ReadonlyArray<{ key: AppearanceKey; label: string; testId: string }> = [
+    { key: 'background', label: '填充色', testId: 'block-appearance-background' },
+    { key: 'border', label: '边框色', testId: 'block-appearance-border' },
+    { key: 'text', label: '文字色', testId: 'block-appearance-text' },
+  ];
+  const cloneAppearance = (value: NodeAppearance | undefined): NodeAppearance => ({
+    ...(typeof value?.background === 'string' ? { background: value.background } : {}),
+    ...(typeof value?.border === 'string' ? { border: value.border } : {}),
+    ...(typeof value?.text === 'string' ? { text: value.text } : {}),
+  });
+  const hasAppearance = (value: NodeAppearance): boolean =>
+    value.background !== undefined || value.border !== undefined || value.text !== undefined;
+  const defaultAppearanceColor = (key: AppearanceKey): string => {
+    const value = options.defaultAppearance?.[key];
+    return typeof value === 'string' && value.length > 0 ? value : '#ffffff';
+  };
+  let currentAppearance: NodeAppearance = cloneAppearance(options.appearance);
+  const appearanceInputs: Partial<Record<AppearanceKey, HTMLInputElement>> = {};
+  let resetAppearanceButton: HTMLButtonElement | undefined;
+  const syncAppearanceInputs = (): void => {
+    for (const field of appearanceFields) {
+      const input = appearanceInputs[field.key];
+      if (!input) continue;
+      const next = currentAppearance[field.key] ?? defaultAppearanceColor(field.key);
+      if (input.value !== next) input.value = next;
+    }
+    if (resetAppearanceButton) resetAppearanceButton.disabled = !hasAppearance(currentAppearance);
+  };
+  if (options.onAppearanceChange) {
+    const onAppearanceChange = options.onAppearanceChange;
+    const section = doc.createElement('div');
+    section.setAttribute('data-testid', 'block-appearance');
+    section.className = 'inspector-appearance';
+    const title = doc.createElement('p');
+    title.className = 'inspector-appearance-title';
+    title.textContent = '外观';
+    section.appendChild(title);
+    const row = doc.createElement('div');
+    row.className = 'inspector-appearance-row';
+    for (const field of appearanceFields) {
+      const label = doc.createElement('label');
+      label.className = 'inspector-appearance-field';
+      label.textContent = field.label;
+      const input = doc.createElement('input');
+      input.type = 'color';
+      input.setAttribute('data-testid', field.testId);
+      input.setAttribute('name', `appearance-${field.key}`);
+      input.value = currentAppearance[field.key] ?? defaultAppearanceColor(field.key);
+      input.addEventListener('change', () => {
+        const next: NodeAppearance = { ...currentAppearance };
+        const value = input.value.toLowerCase();
+        if (value === defaultAppearanceColor(field.key).toLowerCase()) {
+          delete next[field.key];
+        } else {
+          next[field.key] = value;
+        }
+        currentAppearance = hasAppearance(next) ? next : {};
+        syncAppearanceInputs();
+        onAppearanceChange(hasAppearance(currentAppearance) ? { ...currentAppearance } : undefined);
+      });
+      label.appendChild(input);
+      row.appendChild(label);
+      appearanceInputs[field.key] = input;
+    }
+    section.appendChild(row);
+    const reset = doc.createElement('button');
+    reset.type = 'button';
+    reset.className = 'inspector-appearance-reset';
+    reset.setAttribute('data-testid', 'block-appearance-reset');
+    reset.textContent = '恢复默认';
+    reset.addEventListener('click', () => {
+      currentAppearance = {};
+      syncAppearanceInputs();
+      onAppearanceChange(undefined);
+    });
+    section.appendChild(reset);
+    resetAppearanceButton = reset;
+    syncAppearanceInputs();
+    element.appendChild(section);
   }
 
   const paramPanel = createParamPanel({
@@ -157,6 +242,16 @@ export function createInspector(options: InspectorOptions): Inspector {
       if (!portLabelsInput) return;
       if (portLabelsInput.checked === visible) return;
       portLabelsInput.checked = visible;
+    },
+    setAppearance(appearance) {
+      const next = cloneAppearance(appearance);
+      const same =
+        next.background === currentAppearance.background &&
+        next.border === currentAppearance.border &&
+        next.text === currentAppearance.text;
+      if (same) return;
+      currentAppearance = next;
+      syncAppearanceInputs();
     },
     showDiagnostics(diagnostics) {
       diagnosticsPanel.setDiagnostics(diagnostics);

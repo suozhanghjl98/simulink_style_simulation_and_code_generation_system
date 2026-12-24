@@ -16,6 +16,7 @@ import type {
   BlockRegistry,
   CanvasNode,
   ModelDocument,
+  NodeAppearance,
   Semantic,
   SemanticBlock,
   View,
@@ -32,6 +33,7 @@ import {
   thinNodeRect,
 } from './geometry';
 import { buildCanvasModel } from './selector';
+import { sanitizeNodeAppearance } from './nodeAppearance';
 
 export interface DuplicatePlanNode {
   x: number;
@@ -43,6 +45,7 @@ export interface DuplicatePlanNode {
   icon?: string;
   collapsed?: boolean;
   portLabelsVisible?: boolean;
+  appearance?: NodeAppearance;
 }
 
 export interface DuplicatePlanBlock {
@@ -103,6 +106,7 @@ interface PlannedItem {
   icon?: string;
   collapsed?: boolean;
   portLabelsVisible?: boolean;
+  appearance?: NodeAppearance;
 }
 
 function finite(value: unknown): value is number {
@@ -281,6 +285,7 @@ interface SourceGeometry {
   icon?: string;
   collapsed?: boolean;
   portLabelsVisible?: boolean;
+  appearance?: NodeAppearance;
 }
 
 /**
@@ -323,6 +328,8 @@ function sourceGeometry(
   const collapsed = typeof collapsedRaw === 'boolean' ? collapsedRaw : undefined;
   const portLabelsVisible =
     typeof viewNode?.portLabelsVisible === 'boolean' ? viewNode.portLabelsVisible : undefined;
+  const appearance =
+    sanitizeNodeAppearance(viewNode?.appearance) ?? sanitizeNodeAppearance(canvasData.appearance);
 
   return {
     originX,
@@ -335,6 +342,7 @@ function sourceGeometry(
     ...(icon !== undefined && icon.length > 0 ? { icon } : {}),
     ...(collapsed !== undefined ? { collapsed } : {}),
     ...(portLabelsVisible !== undefined ? { portLabelsVisible } : {}),
+    ...(appearance !== undefined ? { appearance } : {}),
   };
 }
 
@@ -426,6 +434,7 @@ export function buildDuplicatePlan(input: DuplicatePlanInput): DuplicatePlan | u
         ...(item.icon !== undefined ? { icon: item.icon } : {}),
         ...(item.collapsed !== undefined ? { collapsed: item.collapsed } : {}),
         ...(item.portLabelsVisible !== undefined ? { portLabelsVisible: item.portLabelsVisible } : {}),
+        ...(item.appearance !== undefined ? { appearance: item.appearance } : {}),
       },
     };
   });

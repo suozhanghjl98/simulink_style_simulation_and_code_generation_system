@@ -14,11 +14,19 @@ import type {
   Line,
   NormalizedSemantic,
   PortRef,
+  ResolvedParameter,
   SemanticBlock,
   SubsystemDef,
 } from '@ode/contracts';
 import { EXTENDED_DIAGNOSTIC_CODES } from '../../contracts/src/constants';
 import { makeDiagnostic } from '../../contracts/src/diagnostics';
+import { resolveDefaultTypes } from './typeRules';
+import {
+  resolveInstanceParameterValues,
+  resolveLocalParameterDeclarations,
+  type ResolvedLocalParameterDecl,
+} from './localParams';
+import { resolveBlockParameterRefs, type ScopedParameter } from './resolveParams';
 import {
   INPORT_OUTPUT_PORT,
   OUTPORT_INPUT_PORT,
@@ -42,6 +50,14 @@ interface InstanceMeta {
 interface LabelMeta {
   instanceId: string;
   name: string;
+}
+
+interface LocalScope {
+  /** 局部参数名 → 已解析元数据（tunable=false） */
+  params: Record<string, ResolvedParameter>;
+  /** 局部参数名 → 该实例的命名空间常量键（并入展开后 constants 表） */
+  keys: Record<string, string>;
+  values: Record<string, number>;
 }
 
 const SEP = '\u0000';
@@ -90,6 +106,65 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     return { ok: true, diagnostics, expanded: { ...normalized } };
   }
 
+  const defaults = resolveDefaultTypes(normalized.config?.codegen);
+  const globalParams: Record<string, ResolvedParameter> = normalized.resolvedParameters
+    ? { ...normalized.resolvedParameters }
+    : {};
+  const baseConstants: Record<string, number> = {
+    ...(isRecord(normalized.boundaries?.constants) ? (normalized.boundaries.constants as Record<string, number>) : {}),
+    ...(isRecord(normalized.constants) ? (normalized.constants as Record<string, number>) : {}),
+  };
+  const localConstants: Record<string, number> = {};
+  const usedConstantKeys = new Set<string>(Object.keys(baseConstants));
+  let localKeySeq = 0;
+  const nextLocalKey = (instancePrefix: string, name: string): string => {
+    const sanitizedPrefix = instancePrefix.replace(/[^A-Za-z0-9_]/g, '_');
+    const base = `__lp_${sanitizedPrefix}${name}`;
+    let key = base;
+    while (usedConstantKeys.has(key)) {
+      localKeySeq += 1;
+      key = `${base}_${String(localKeySeq)}`;
+    }
+    usedConstantKeys.add(key);
+    return key;
+  };
+  const declCache = new Map<string, Record<string, ResolvedLocalParameterDecl>>();
+  const getDeclarations = (defId: string, def: SubsystemDef): Record<string, ResolvedLocalParameterDecl> => {
+    const cached = declCache.get(defId);
+    if (cached) return cached;
+    const result = resolveLocalParameterDeclarations(
+      def.parameters,
+      defaults,
+      `/semantic/subsystems/${escapePointer(defId)}/parameters`,
+    );
+    diagnostics.push(...result.diagnostics);
+    declCache.set(defId, result.declarations);
+    return result.declarations;
+  };
+  const resolveScopeLocals = (
+    def: SubsystemDef,
+    defId: string,
+    rawValues: unknown,
+    valuesPath: string,
+    blockId: string,
+    instancePrefix: string,
+  ): LocalScope | undefined => {
+    const decls = getDeclarations(defId, def);
+    const result = resolveInstanceParameterValues(decls, rawValues, valuesPath, blockId);
+    diagnostics.push(...result.diagnostics);
+    if (!result.ok) return undefined;
+    const keys: Record<string, string> = {};
+    const values: Record<string, number> = {};
+    for (const name of Object.keys(result.values).sort(compareText)) {
+      const value = result.values[name]!;
+      const key = nextLocalKey(instancePrefix, name);
+      keys[name] = key;
+      values[name] = value;
+      localConstants[key] = value;
+    }
+    return { params: { ...result.resolved }, keys, values };
+  };
+
   const leafBlocks = new Map<string, SemanticBlock>();
   const instances = new Map<string, InstanceMeta>();
   const inportLabels = new Map<string, LabelMeta>();
@@ -105,9 +180,13 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     prefix: string,
     instanceId: string | undefined,
     stack: readonly string[],
+    defBasePath: string,
+    locals: LocalScope | undefined,
   ): void => {
     const idMap = new Map<string, string>();
-    for (const block of Array.isArray(blocks) ? blocks : []) {
+    const blockList = Array.isArray(blocks) ? blocks : [];
+    for (let blockIndex = 0; blockIndex < blockList.length; blockIndex += 1) {
+      const block = blockList[blockIndex];
       if (!block || typeof block !== 'object') continue;
       const oldId = String(block.id ?? '');
       if (!oldId) continue;
@@ -140,13 +219,30 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
           );
           continue;
         }
+        const childLocals = resolveScopeLocals(
+          def,
+          defId,
+          params.parameterValues,
+          `${defBasePath}/blocks/${blockIndex}/params/parameterValues`,
+          newId,
+          `${newId}/`,
+        );
+        if (childLocals === undefined) continue;
         const meta: InstanceMeta = {
           defId,
           inputLabels: new Map<string, string>(),
           outputLabels: new Map<string, string>(),
         };
         instances.set(newId, meta);
-        inlineScope(def.blocks ?? [], def.lines ?? [], `${newId}/`, newId, [...stack, defId]);
+        inlineScope(
+          def.blocks ?? [],
+          def.lines ?? [],
+          `${newId}/`,
+          newId,
+          [...stack, defId],
+          `/semantic/subsystems/${escapePointer(defId)}`,
+          childLocals,
+        );
         continue;
       }
       if (type === 'Inport' || type === 'Outport') {
@@ -161,7 +257,41 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
         continue;
       }
       if (!leafBlocks.has(newId)) {
-        leafBlocks.set(newId, scopedBlock(block, newId, prefix));
+        let resolvedBlock = scopedBlock(block, newId, prefix);
+        if (instanceId !== undefined) {
+          // 定义内块：按当前实例作用域（全局 + 局部，局部优先）解析参数引用
+          const effective: Record<string, ScopedParameter> = {};
+          for (const [name, param] of Object.entries(globalParams)) effective[name] = param;
+          if (locals) {
+            for (const [name, param] of Object.entries(locals.params)) {
+              effective[name] = { ...param, local: true };
+            }
+          }
+          resolvedBlock = resolveBlockParameterRefs(
+            resolvedBlock,
+            `${defBasePath}/blocks/${blockIndex}/params`,
+            effective,
+            defaults,
+            diagnostics,
+          );
+          if (resolvedBlock.type === 'Compute' && locals && Object.keys(locals.keys).length > 0) {
+            const existing = isRecord(resolvedBlock.params) ? resolvedBlock.params : {};
+            const localTypes: Record<string, string> = {};
+            for (const [name, key] of Object.entries(locals.keys)) {
+              const param = locals.params[name];
+              if (param) localTypes[key] = param.type;
+            }
+            resolvedBlock = {
+              ...resolvedBlock,
+              params: {
+                ...existing,
+                __localParams: { ...locals.keys },
+                ...(Object.keys(localTypes).length > 0 ? { __localParamTypes: localTypes } : {}),
+              },
+            };
+          }
+        }
+        leafBlocks.set(newId, resolvedBlock);
       }
     }
 
@@ -179,7 +309,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     }
   };
 
-  inlineScope(normalized.blocks ?? [], normalized.lines ?? [], '', undefined, []);
+  inlineScope(normalized.blocks ?? [], normalized.lines ?? [], '', undefined, [], '/semantic', undefined);
 
   if (diagnostics.length > 0) {
     return { ok: false, diagnostics };
@@ -327,12 +457,18 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
   });
 
   const blocks = [...leafBlocks.values()].sort((a, b) => compareText(a.id, b.id));
+  const hasLocalConstants = Object.keys(localConstants).length > 0;
+  const mergedConstants = hasLocalConstants
+    ? { ...baseConstants, ...localConstants }
+    : normalized.constants;
   const expanded: NormalizedSemantic = {
     blocks,
     lines,
-    boundaries: normalized.boundaries,
+    boundaries: hasLocalConstants
+      ? { ...normalized.boundaries, constants: mergedConstants as Record<string, number> }
+      : normalized.boundaries,
     config: normalized.config,
-    constants: normalized.constants,
+    constants: mergedConstants,
     outputs: normalized.outputs,
     blockOrder: blocks.map((block) => block.id),
     lineOrder: lines.map((line) => line.id),

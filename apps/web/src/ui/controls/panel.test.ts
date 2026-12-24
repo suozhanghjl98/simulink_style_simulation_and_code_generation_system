@@ -37,7 +37,7 @@ describe('createRunControlPanel', () => {
     document.body.replaceChildren();
   });
 
-  it('六个按钮与 cmd 一一对应，状态回显 ack.seq', async () => {
+  it('五个按钮与 cmd 一一对应，状态回显 ack.seq', async () => {
     const diagnostics: Diagnostic[] = [];
     const panel = createRunControlPanel(controller, {
       onDiagnostic: (d) => diagnostics.push(d),
@@ -45,7 +45,6 @@ describe('createRunControlPanel', () => {
     document.body.appendChild(panel.element);
     const buttons = Array.from(panel.element.querySelectorAll('button[data-cmd]'));
     expect(buttons.map((b) => b.getAttribute('data-cmd'))).toEqual([
-      'compile',
       'run',
       'pause',
       'resume',
@@ -53,20 +52,19 @@ describe('createRunControlPanel', () => {
       'stop',
       'set_param',
     ]);
-    for (const button of buttons.slice(0, 6)) click(button);
-    await vi.waitFor(() => expect(server.commands.length).toBe(6), {
+    for (const button of buttons.slice(0, 5)) click(button);
+    await vi.waitFor(() => expect(server.commands.length).toBe(5), {
       interval: 2,
       timeout: 3000,
     });
     expect(server.commands.map((e) => e.message.cmd)).toEqual([
-      'compile',
       'run',
       'pause',
       'resume',
       'single-frame',
       'stop',
     ]);
-    await vi.waitFor(() => expect(panel.status.textContent).toContain('ack.seq=6'), {
+    await vi.waitFor(() => expect(panel.status.textContent).toContain('ack.seq=5'), {
       interval: 2,
       timeout: 3000,
     });

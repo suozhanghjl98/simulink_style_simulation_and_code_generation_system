@@ -17,10 +17,9 @@ export interface RunControlPanel {
   dispose(): void;
 }
 
-type Action = 'compile' | 'run' | 'pause' | 'resume' | 'singleFrame' | 'stop';
+type Action = 'run' | 'pause' | 'resume' | 'singleFrame' | 'stop';
 
 const BUTTONS: ReadonlyArray<{ action: Action; cmd: string; label: string }> = [
-  { action: 'compile', cmd: 'compile', label: '编译' },
   { action: 'run', cmd: 'run', label: '运行' },
   { action: 'pause', cmd: 'pause', label: '暂停' },
   { action: 'resume', cmd: 'resume', label: '继续' },
@@ -41,8 +40,8 @@ export interface RunControlPanelOptions {
   onError?: (error: Error) => void;
   /** 控制动作 ack 后的通知（装配层据此在作业切换时重置显示层状态） */
   onAction?: (cmd: string, ack: AckResult) => void;
-  /** 发送 compile / run 前先把前端模型同步到后端（保存语义/视图） */
-  beforeAction?: (action: 'compile' | 'run') => Promise<void> | void;
+  /** 发送 run 前先把前端模型同步到后端（保存语义/视图）；编译由仿真页「编译与诊断」面板触发 */
+  beforeAction?: (action: 'run') => Promise<void> | void;
   /** 求解器配置初值；缺省取 odeN/默认容差 */
   initialSolver?: Partial<SolverConfig>;
   /** 求解器类型 / 容差 / 步长变化回调（合法性已在面板内校验） */
@@ -292,7 +291,7 @@ export function createRunControlPanel(
             options.onError?.(err);
           });
       };
-      if (action === 'compile' || action === 'run') {
+      if (action === 'run') {
         let prepared: Promise<void> | void;
         try {
           prepared = options.beforeAction?.(action);

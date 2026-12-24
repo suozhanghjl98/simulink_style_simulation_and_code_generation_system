@@ -33,8 +33,15 @@ import {
 import {
   resolveDefaultTypes,
   resolveDtypeChoice,
+  valueFits,
   type DefaultTypes,
 } from '../../../packages/compiler/src/typeRules';
+import {
+  resolveInstanceParameterValues,
+  resolveLocalParameterDeclarations,
+  rewriteIRConstants,
+  type ResolvedLocalParameterDecl,
+} from '../../../packages/compiler/src/localParams';
 import { isDataType } from './types';
 
 export const SUBSYSTEM_MAX_DEPTH = 16;
@@ -91,6 +98,8 @@ export interface ComponentGraph {
   constants: Record<string, number>;
   /** 已解析具体类型的全局参数表（name → ResolvedParameter） */
   parameters: Record<string, ResolvedParameter>;
+  /** 实例局部参数的命名空间常量键 → 声明类型（严格类型锚点；值已并入 constants） */
+  localParameterTypes: Record<string, DataType>;
   /** 嵌套子模块接口标签的类型断言（signal 必须为 dtype） */
   labelConstraints: LabelConstraint[];
   warnings: Diagnostic[];
@@ -102,6 +111,12 @@ export interface ExtractResult {
   graph?: ComponentGraph;
 }
 
+interface LocalScope {
+  resolved: Record<string, ResolvedParameter>;
+  keys: Record<string, string>;
+  values: Record<string, number>;
+}
+
 interface RawBlock {
   id: string;
   type: string;
@@ -110,6 +125,7 @@ interface RawBlock {
   defId: string;
   index: number;
   paramRefs?: Record<string, string>;
+  localParams?: LocalScope;
 }
 
 interface LabelInfo {
@@ -331,7 +347,70 @@ export function extractComponentGraph(
     );
   };
 
-  const inlineDef = (def: SubsystemDef, defId: string, prefix: string): void => {
+  const localParameterTypes: Record<string, DataType> = {};
+  const usedConstantKeys = new Set<string>(Object.keys(constants));
+  let localKeySeq = 0;
+  const nextLocalKey = (instancePrefix: string, name: string): string => {
+    const sanitizedPrefix = instancePrefix.replace(/[^A-Za-z0-9_]/g, '_');
+    const base = `__lp_${sanitizedPrefix}${name}`;
+    let key = base;
+    while (usedConstantKeys.has(key)) {
+      localKeySeq += 1;
+      key = `${base}_${String(localKeySeq)}`;
+    }
+    usedConstantKeys.add(key);
+    return key;
+  };
+  const declCache = new Map<string, Record<string, ResolvedLocalParameterDecl>>();
+  const pushLocalDiagnostics = (list: readonly Diagnostic[]): void => {
+    for (const d of list) {
+      diagnostics.push(d);
+      if (d.severity === 'error') failed = true;
+    }
+  };
+  const getLocalDecls = (def: SubsystemDef, defId: string): Record<string, ResolvedLocalParameterDecl> => {
+    const cached = declCache.get(defId);
+    if (cached) return cached;
+    const result = resolveLocalParameterDeclarations(
+      def.parameters,
+      defaults,
+      `/semantic/subsystems/${escapePointer(defId)}/parameters`,
+    );
+    pushLocalDiagnostics(result.diagnostics);
+    declCache.set(defId, result.declarations);
+    return result.declarations;
+  };
+  const resolveScopeLocals = (
+    def: SubsystemDef,
+    defId: string,
+    rawValues: unknown,
+    valuesPath: string,
+    blockId: string,
+    instancePrefix: string,
+  ): LocalScope | undefined => {
+    const decls = getLocalDecls(def, defId);
+    const result = resolveInstanceParameterValues(decls, rawValues, valuesPath, blockId);
+    pushLocalDiagnostics(result.diagnostics);
+    if (!result.ok) return undefined;
+    const keys: Record<string, string> = {};
+    const values: Record<string, number> = {};
+    for (const name of Object.keys(result.values).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      const value = result.values[name]!;
+      const key = nextLocalKey(instancePrefix, name);
+      keys[name] = key;
+      values[name] = value;
+      constants[key] = value;
+      localParameterTypes[key] = result.resolved[name]!.type;
+    }
+    return { resolved: { ...result.resolved }, keys, values };
+  };
+
+  const inlineDef = (
+    def: SubsystemDef,
+    defId: string,
+    prefix: string,
+    locals?: LocalScope,
+  ): void => {
     if (stack.length >= SUBSYSTEM_MAX_DEPTH) {
       diag(
         EXTENDED_DIAGNOSTIC_CODES.E_SUBSYSTEM,
@@ -376,7 +455,16 @@ export function extractComponentGraph(
           continue;
         }
         const subPrefix = `${newId}/`;
-        inlineDef(subDef, subDefId, subPrefix);
+        const childLocals = resolveScopeLocals(
+          subDef,
+          subDefId,
+          params.parameterValues,
+          `${path}/params/parameterValues`,
+          newId,
+          subPrefix,
+        );
+        if (childLocals === undefined) continue;
+        inlineDef(subDef, subDefId, subPrefix, childLocals);
         const inputLabels = new Map<string, string>();
         const outputLabels = new Map<string, string>();
         for (const subBlock of subDef.blocks ?? []) {
@@ -419,7 +507,7 @@ export function extractComponentGraph(
       if (type === 'Goto' || type === 'From') {
         const rawTag = typeof params.tag === 'string' ? params.tag : '';
         if (prefix !== '' && rawTag.trim() !== '') params.tag = `${prefix}${rawTag}`;
-        rawBlocks.set(newId, { id: newId, type, params, path, defId, index });
+        rawBlocks.set(newId, { id: newId, type, params, path, defId, index, ...(locals ? { localParams: locals } : {}) });
         continue;
       }
       if (
@@ -439,7 +527,7 @@ export function extractComponentGraph(
         );
         continue;
       }
-      rawBlocks.set(newId, { id: newId, type, params, path, defId, index });
+      rawBlocks.set(newId, { id: newId, type, params, path, defId, index, ...(locals ? { localParams: locals } : {}) });
     }
 
     const mapEndpoint = (
@@ -505,9 +593,20 @@ export function extractComponentGraph(
     stack.pop();
   };
 
-  inlineDef(options.def, options.defId, '');
+  const rootIndex = (semantic.blocks ?? []).findIndex((b) => b && String(b.id) === options.targetId);
+  const rootBlock = rootIndex >= 0 ? semantic.blocks[rootIndex] : undefined;
+  const rootParams = rootBlock && isRecord(rootBlock.params) ? rootBlock.params : {};
+  const rootLocals = resolveScopeLocals(
+    options.def,
+    options.defId,
+    rootParams.parameterValues,
+    `/semantic/blocks/${rootIndex >= 0 ? rootIndex : 0}/params/parameterValues`,
+    options.targetId,
+    '',
+  );
+  if (rootLocals !== undefined) inlineDef(options.def, options.defId, '', rootLocals);
 
-  // ---- 全局参数引用解析：Constant.value / UnitDelay.x0,ts / SignalWrite.x0 ----
+  // ---- 参数引用解析：全局参数（进参数结构体）与局部参数（每实例内联常量） ----
   const PARAM_KEYS_BY_TYPE: Readonly<Record<string, readonly string[]>> = {
     Constant: ['value'],
     UnitDelay: ['x0', 'ts'],
@@ -568,6 +667,43 @@ export function extractComponentGraph(
         continue;
       }
       if (key === 'ts' && rawValue === 'default') continue;
+      // 局部参数优先于同名全局参数；按实例值内联为数值常量（不进入 model_params）
+      if (
+        raw.localParams &&
+        typeof rawValue === 'string' &&
+        Object.prototype.hasOwnProperty.call(raw.localParams.resolved, rawValue)
+      ) {
+        const localParam = raw.localParams.resolved[rawValue]!;
+        params[key] = localParam.value;
+        if (raw.type === 'Constant' && key === 'value') {
+          const explicit = raw.params.dtype;
+          if (explicit === undefined) {
+            raw.params.dtype = localParam.type;
+          } else {
+            const resolved = resolveDtypeChoice(explicit, defaults);
+            if (resolved !== undefined && resolved !== localParam.type) {
+              diag(
+                EXTENDED_DIAGNOSTIC_CODES.E_TYPE_CONFLICT,
+                `Constant 块 ${raw.id} 的 dtype=${String(explicit)} 与局部参数 "${rawValue}" 类型 ${localParam.type} 不一致（跨类型需插入 Convert 块）`,
+                `${raw.path}/params/dtype`,
+                raw.id,
+              );
+            }
+          }
+        }
+        if (raw.type === 'SignalWrite' && key === 'x0' && typeof raw.params.dtype === 'string') {
+          const resolved = resolveDtypeChoice(raw.params.dtype, defaults);
+          if (resolved !== undefined && !valueFits(localParam.value, resolved)) {
+            diag(
+              EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
+              `Signal Write 块 ${raw.id} 的初值 ${String(localParam.value)} 不能表示为 ${resolved}`,
+              `${raw.path}/params/x0`,
+              raw.id,
+            );
+          }
+        }
+        continue;
+      }
       const lookup = lookupParamValue(rawValue, parameters);
       if (lookup === undefined) continue;
       if (lookup.kind === 'literal') {
@@ -676,13 +812,24 @@ export function extractComponentGraph(
         prepared.set(raw.id, { inputPorts, outputPorts });
         continue;
       }
+      const localScope = raw.localParams;
+      const parseConstants: Record<string, number> = localScope
+        ? { ...constants, ...localScope.values }
+        : constants;
       parsed = parseBody(bodyText, {
         blockId: raw.id,
-        constants,
+        constants: parseConstants,
         inputs: [],
         tunableNames: [],
         registry,
       });
+      if (localScope && Object.keys(localScope.keys).length > 0) {
+        parsed = {
+          ...parsed,
+          statements: rewriteIRConstants(parsed.statements, localScope.keys),
+          constantsUsed: [...new Set(parsed.constantsUsed.map((name) => localScope.keys[name] ?? name))],
+        };
+      }
       for (const violation of parsed.violations) {
         diag(
           violation.code,
@@ -1054,6 +1201,7 @@ export function extractComponentGraph(
       blocks,
       constants,
       parameters,
+      localParameterTypes,
       labelConstraints,
       warnings,
     },

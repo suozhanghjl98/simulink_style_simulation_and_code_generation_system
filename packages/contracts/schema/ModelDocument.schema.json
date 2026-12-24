@@ -318,6 +318,16 @@
       },
       "additionalProperties": false
     },
+    "LocalParameterDecl": {
+      "type": "object",
+      "description": "子模块局部参数声明：类型由定义内部固定，可带缺省值；实例只能给定数值",
+      "required": ["type"],
+      "properties": {
+        "type": { "$ref": "#/definitions/DtypeChoice" },
+        "default": { "type": "number" }
+      },
+      "additionalProperties": false
+    },
     "SemanticConfig": {
       "type": "object",
       "required": [
@@ -520,6 +530,28 @@
         "portLabelsVisible": {
           "type": "boolean",
           "description": "是否显示输入/输出端口名文字；缺省时仅 Compute 类模块显示"
+        },
+        "appearance": {
+          "type": "object",
+          "description": "模块外观自定义颜色；缺省字段按块类型默认配色",
+          "additionalProperties": false,
+          "properties": {
+            "background": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "填充/背景色"
+            },
+            "border": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "边框色"
+            },
+            "text": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "文字色"
+            }
+          }
         }
       }
     },
@@ -574,6 +606,13 @@
         "name": {
           "type": "string",
           "description": "子模块显示名称（可选）"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "局部参数声明表：name → { type, default? }；作用域限于该定义内部",
+          "additionalProperties": {
+            "$ref": "#/definitions/LocalParameterDecl"
+          }
         },
         "blocks": {
           "type": "array",

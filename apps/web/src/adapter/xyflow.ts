@@ -41,7 +41,7 @@ import {
   type ReactFlowProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { CanvasEdge, CanvasModel, CanvasNode, PortSpec } from '@ode/contracts';
+import type { CanvasEdge, CanvasModel, CanvasNode, NodeAppearance, PortSpec } from '@ode/contracts';
 import {
   COMPACT_NODE_HEIGHT,
   DEFAULT_NODE_HEIGHT,
@@ -58,6 +58,7 @@ import {
 } from './geometry';
 import type { Point, Rect } from './geometry';
 import { isRoutingFeasible, sameSignalJunctionPoints } from './routing';
+import { resolveNodeAppearance } from './nodeAppearance';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 
 export interface FlowNodeData extends Record<string, unknown> {
@@ -86,8 +87,10 @@ export interface FlowNodeData extends Record<string, unknown> {
   dragInvalid?: boolean;
   /** 是否显示输入/输出端口名文字（缺省仅 Compute 显示） */
   portLabelsVisible?: boolean;
-  /** 是否薄型节点（Goto / From / Inport / Outport）：高 1.5 格、中心落在格线上 */
+  /** 是否薄型节点（Goto / From / Inport / Outport / Constant / SignalWrite / SignalRead）：高 1.5 格、中心落在格线上 */
   thin?: boolean;
+  /** 外观自定义颜色：缺省字段回退到块类型默认配色 */
+  appearance?: NodeAppearance;
   /** 右键拖动复制预览副本（不写入文档；仅本地 ghost 渲染） */
   ghost?: boolean;
 }
@@ -156,6 +159,8 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
   const compact = thin || flow.height <= COMPACT_NODE_HEIGHT;
   // Goto / From 五边形背景（尖角在左/右边界中点，端口三角尖端恰好落在尖角处）
   const shapePoints = thinShapePoints(flow.blockType, flow.width, flow.height);
+  // 外观配色：自定义颜色优先，缺省按块类型默认配色
+  const colors = resolveNodeAppearance(flow.blockType, flow.appearance);
   // 中心主符号：派生符号（常量值 / `[tag]` / 接口名 / 源模式）优先，否则沿用类型显示名；
   // 用 `??` 保留空串（tag/端口名为空时显示空串而非回退类型名）
   const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;
@@ -174,6 +179,11 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
         height: flow.height,
         position: 'relative',
         boxSizing: 'border-box',
+        color: colors.text,
+        // Goto / From 容器透明，填充与描边交给内联 SVG 五边形
+        ...(shapePoints === undefined
+          ? { backgroundColor: colors.background, borderColor: colors.border }
+          : {}),
       },
       'data-block-type': flow.blockType,
       ...(compact ? { 'data-compact': 'true' } : {}),
@@ -210,8 +220,8 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
             },
             createElement('polygon', {
               points: shapePoints,
-              fill: '#f3f0ff',
-              stroke: '#7c5cd6',
+              fill: colors.background,
+              stroke: colors.border,
               strokeWidth: 1,
             }),
           ),
@@ -398,6 +408,7 @@ export function toFlowNodes(
         ...(data.style !== undefined ? { style: data.style } : {}),
         ...(data.icon !== undefined ? { icon: data.icon } : {}),
         ...(data.collapsed !== undefined ? { collapsed: data.collapsed } : {}),
+        ...(data.appearance !== undefined ? { appearance: data.appearance } : {}),
         portLabelsVisible:
           typeof data.portLabelsVisible === 'boolean'
             ? data.portLabelsVisible

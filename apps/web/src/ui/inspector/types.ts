@@ -5,7 +5,7 @@
  * BlockSpec.params；编译诊断一律来自后端权威结果（用 mock 注入），
  * 前端不做任何函数体解析、类型推导、拓扑检查或参数语义推导。
  */
-import type { BlockSpec, Command, Diagnostic, EditorAdapter } from '@ode/contracts';
+import type { BlockSpec, Command, Diagnostic, EditorAdapter, NodeAppearance } from '@ode/contracts';
 import type { UiSchema } from '@rjsf/utils';
 
 /** 交互事件一律折成纯语义 Command，由外部（store.dispatch）落地 */
@@ -44,4 +44,10 @@ export interface InspectorOptions {
   portLabelsVisible?: boolean;
   /** 提供时显示“显示输入/输出标签”开关；不自行写语义，只回调外部 */
   onPortLabelsChange?: (visible: boolean) => void;
+  /** 当前模块外观自定义颜色（缺省字段回退到 defaultAppearance） */
+  appearance?: NodeAppearance;
+  /** 当前模块按类型决定的默认配色（用于取色器初始值与“恢复默认”判定） */
+  defaultAppearance?: NodeAppearance;
+  /** 提供时显示“外观”颜色设置；只回调外部写入 view，不自行改语义 */
+  onAppearanceChange?: (appearance: NodeAppearance | undefined) => void;
 }

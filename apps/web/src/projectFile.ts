@@ -80,6 +80,19 @@ export function parseProject(text: string): ParseProjectResult {
       if (def.name !== undefined && typeof def.name !== 'string') {
         return { ok: false, error: `子模块定义 semantic.subsystems[${defId}].name 必须是字符串` };
       }
+      if (def.parameters !== undefined) {
+        if (!isRecord(def.parameters)) {
+          return { ok: false, error: `子模块定义 semantic.subsystems[${defId}].parameters 必须是对象` };
+        }
+        for (const [paramName, entry] of Object.entries(def.parameters)) {
+          if (!isRecord(entry)) {
+            return {
+              ok: false,
+              error: `子模块局部参数 semantic.subsystems[${defId}].parameters[${paramName}] 必须是对象`,
+            };
+          }
+        }
+      }
     }
   }
   // 可选全局参数表：最小结构校验（参数名与数值/类型的语义诊断由编译器权威给出）

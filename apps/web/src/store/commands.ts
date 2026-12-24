@@ -30,6 +30,7 @@ import {
 } from '../../../../packages/blockspecs/src/blockPorts';
 import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
 import { defaultNodeSize } from '../adapter/geometry';
+import { sanitizeNodeAppearance } from '../adapter/nodeAppearance';
 
 export type CommandRecipe = (draft: Draft<ModelDocument>) => void;
 
@@ -81,11 +82,15 @@ const BOTH_ONLY_KINDS = new Set([
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
 export function assertKindTarget(cmd: Command): void {
   const viewOnly =
-    cmd.kind === 'move-node' || cmd.kind === 'set-label' || cmd.kind === 'set-port-labels';
+    cmd.kind === 'move-node' ||
+    cmd.kind === 'set-label' ||
+    cmd.kind === 'set-port-labels' ||
+    cmd.kind === 'set-appearance';
   const semanticOnly =
-    cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-probe' ||
+    cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-signal' ||
+    cmd.kind === 'set-probe' ||
     cmd.kind === 'set-solver-config' || cmd.kind === 'set-port-label' ||
-    cmd.kind === 'set-parameters';
+    cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
@@ -466,6 +471,9 @@ function cloneDefinitionTree(
     }));
     result.defs[toDefId] = {
       ...(typeof source.name === 'string' ? { name: source.name } : {}),
+      ...(source.parameters && typeof source.parameters === 'object'
+        ? { parameters: cloneValue(source.parameters) }
+        : {}),
       blocks,
       lines,
     };
@@ -701,6 +709,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(typeof node.portLabelsVisible === 'boolean'
               ? { portLabelsVisible: node.portLabelsVisible }
               : {}),
+            ...(sanitizeNodeAppearance(node.appearance) !== undefined
+              ? { appearance: sanitizeNodeAppearance(node.appearance)! }
+              : {}),
           });
         }
         break;
@@ -803,6 +814,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
             ...(typeof node.portLabelsVisible === 'boolean'
               ? { portLabelsVisible: node.portLabelsVisible }
+              : {}),
+            ...(sanitizeNodeAppearance(node.appearance) !== undefined
+              ? { appearance: sanitizeNodeAppearance(node.appearance)! }
               : {}),
           });
         }
@@ -948,6 +962,21 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         node.portLabelsVisible = visible;
         break;
       }
+      case 'set-appearance': {
+        if (!view) break;
+        const id = stringField(payload, 'id', 'nodeId') ?? '';
+        const nodes = scope.view().nodes;
+        if (!nodes) break;
+        const node = nodes.find((item) => item.id === id);
+        if (!node) break;
+        const appearance = sanitizeNodeAppearance(payload.appearance);
+        if (appearance) {
+          node.appearance = appearance;
+        } else {
+          delete node.appearance;
+        }
+        break;
+      }
       case 'disconnect': {
         const id = stringField(payload, 'id', 'lineId', 'edgeId') ?? '';
         if (sem) {
@@ -986,6 +1015,54 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         }
         break;
       }
+      case 'set-signal': {
+        // 信号表编辑：写端 SignalWrite 块（name/dtype/x0）作为唯一语义来源；
+        // 改名时同一原子命令内同步所有同名 SignalRead 块，保证一步撤销且不产生断链中间态。
+        // 写端/读端可位于根作用域或任意子模块定义，按块 ID 定位，不依赖 cmd.scope。
+        if (!sem) break;
+        const blockId = stringField(payload, 'blockId', 'id') ?? '';
+        if (blockId === '') break;
+        const scopes = allScopes(draft);
+        let write: BlockDraft | undefined;
+        for (const scopeItem of scopes) {
+          const found = scopeItem.blocks.find(
+            (candidate) => candidate.id === blockId && candidate.type === 'SignalWrite',
+          );
+          if (found) {
+            write = found;
+            break;
+          }
+        }
+        if (!write) break;
+        const writeParams = writableRecord(write.params);
+        const prevName = asString(writeParams.name)?.trim() ?? '';
+        const nextNameRaw = asString(payload.name);
+        if (nextNameRaw !== undefined && nextNameRaw.trim() !== '') {
+          writeParams.name = nextNameRaw.trim();
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, 'dtype')) {
+          const dtype = asString(payload.dtype);
+          if (dtype === undefined || dtype === '') delete writeParams.dtype;
+          else writeParams.dtype = dtype;
+        }
+        if (Object.prototype.hasOwnProperty.call(payload, 'x0')) {
+          const x0 = payload.x0;
+          if (typeof x0 === 'number' && Number.isFinite(x0)) writeParams.x0 = x0;
+          else if (typeof x0 === 'string' && x0.trim() !== '') writeParams.x0 = x0.trim();
+          else delete writeParams.x0;
+        }
+        const nextName = asString(writeParams.name)?.trim() ?? '';
+        if (prevName !== '' && nextName !== '' && prevName !== nextName) {
+          for (const scopeItem of scopes) {
+            for (const block of scopeItem.blocks) {
+              if (block.type !== 'SignalRead') continue;
+              const readParams = writableRecord(block.params);
+              if (asString(readParams.name)?.trim() === prevName) readParams.name = nextName;
+            }
+          }
+        }
+        break;
+      }
       case 'set-parameters': {
         // 全局参数表整表替换（新增/编辑/删除行统一为一条可撤销命令）：
         // 深拷贝 payload 防止与外部对象共享引用；空表删除字段保持模型干净，undo 由 patches 恢复。
@@ -998,6 +1075,25 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           }
         } else {
           semantic.parameters = next;
+        }
+        break;
+      }
+      case 'set-subsystem-parameters': {
+        // 子模块定义局部参数声明表整表替换（作用域=定义 ID；空表删除字段）
+        if (!sem) break;
+        const defId = typeof cmd.scope === 'string' && cmd.scope.length > 0
+          ? cmd.scope
+          : (stringField(payload, 'definitionId') ?? '');
+        const defs = (draft.semantic as Rec).subsystems;
+        if (!isRecordLike(defs)) break;
+        const def = (defs as Record<string, unknown>)[defId];
+        if (!isRecordLike(def)) break;
+        const next = cloneValue(recordField(payload, 'parameters') ?? {});
+        const defRec = writableRecord(def);
+        if (Object.keys(next).length === 0) {
+          if (Object.prototype.hasOwnProperty.call(defRec, 'parameters')) delete defRec.parameters;
+        } else {
+          defRec.parameters = next;
         }
         break;
       }
@@ -1270,6 +1366,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             ...(typeof oldNode?.portLabelsVisible === 'boolean'
               ? { portLabelsVisible: oldNode.portLabelsVisible }
               : {}),
+            ...(sanitizeNodeAppearance(oldNode?.appearance) !== undefined
+              ? { appearance: sanitizeNodeAppearance(oldNode?.appearance)! }
+              : {}),
           };
           innerNodes.push(innerNode);
         }
@@ -1373,6 +1472,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
           ...(typeof node.portLabelsVisible === 'boolean'
             ? { portLabelsVisible: node.portLabelsVisible }
+            : {}),
+          ...(sanitizeNodeAppearance(node.appearance) !== undefined
+            ? { appearance: sanitizeNodeAppearance(node.appearance)! }
             : {}),
         });
         break;

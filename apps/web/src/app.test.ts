@@ -177,10 +177,15 @@ describe('T27 装配层接线', () => {
       expect(q('[data-testid="scope-host"]')).toBeNull();
       expect(app.adapter.isMounted()).toBe(true);
 
-      // 仿真操作页：运行控制 / 配置摘要
+      // 仿真操作页：运行控制 / 编译与诊断 / 配置摘要
       await act(async () => { app.route.set('run'); });
       expect(q('[data-testid="page-run"]')).not.toBeNull();
       expect(q('[data-testid="controls-host"] [data-testid="run-controls"]')).not.toBeNull();
+      expect(q('[data-testid="compile-panel"] [data-testid="compile-model-button"]')).not.toBeNull();
+      expect(q('[data-testid="compile-status"]')?.textContent).toBe('待编译');
+      expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 0');
+      expect(q('[data-testid="model-diagnostics"]')).not.toBeNull();
+      expect(q('[data-testid="model-diagnostic-list"]')?.textContent).toContain('暂无诊断');
       expect(q('[data-testid="model-summary"]')).not.toBeNull();
       expect(q('[data-testid="page-model"]')).toBeNull();
       expect(q('[data-testid="editor-canvas"]')).toBeNull();
@@ -550,7 +555,7 @@ afterEach(() => {
 });
 
 describe('P0 建模页工具条与快捷键', () => {
-  it('工具条初始禁用态、状态文本与全局诊断面板始终存在', async () => {
+  it('工具条初始禁用态；编译与诊断入口不在建模页', async () => {
     const { q, dispose } = await mountApp();
     try {
       expect(q('[data-testid="canvas-toolbar"]')).not.toBeNull();
@@ -558,11 +563,10 @@ describe('P0 建模页工具条与快捷键', () => {
       expect((q('[data-testid="redo-button"]') as HTMLButtonElement).disabled).toBe(true);
       expect((q('[data-testid="delete-selected-button"]') as HTMLButtonElement).disabled).toBe(true);
       expect((q('[data-testid="duplicate-button"]') as HTMLButtonElement).disabled).toBe(true);
-      expect((q('[data-testid="compile-model-button"]') as HTMLButtonElement).disabled).toBe(false);
-      expect(q('[data-testid="compile-status"]')?.textContent).toBe('待编译');
-      expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 0');
-      expect(q('[data-testid="model-diagnostics"]')).not.toBeNull();
-      expect(q('[data-testid="model-diagnostic-list"]')?.textContent).toContain('暂无诊断');
+      expect(q('[data-testid="compile-model-button"]')).toBeNull();
+      expect(q('[data-testid="compile-status"]')).toBeNull();
+      expect(q('[data-testid="diagnostic-count"]')).toBeNull();
+      expect(q('[data-testid="model-diagnostics"]')).toBeNull();
     } finally {
       await dispose();
     }
@@ -770,7 +774,7 @@ describe('P0 新增/复制模块语义', () => {
     }
   });
 
-  it('Constant / Goto / From 插入：schema 默认参数、Constant 120×40、薄型 120×30（中心落格线），校验通过，复制保持尺寸', async () => {
+  it('Constant / Goto / From 插入：schema 默认参数、Constant 薄型 120×30、Goto/From 薄型 120×30（中心落格线），校验通过，复制保持尺寸', async () => {
     const { app, dispose } = await mountApp();
     try {
       const constant = blockRegistry.get('Constant')!;
@@ -800,10 +804,11 @@ describe('P0 新增/复制模块语义', () => {
       expect(validateBlockParams(from, blockOf(fid).params).valid).toBe(true);
       const nodeOf = (id: string) =>
         app.store.getDocument().view?.nodes?.find((node) => node.id === id)!;
-      // Constant 仍为紧凑 120×40，四角网格对齐
-      expect({ w: nodeOf(cid).w, h: nodeOf(cid).h }).toEqual({ w: 120, h: 40 });
+      // Constant 改为 120×30 薄型：x 网格对齐，纵向中心落在格线（落点中心 60 → y=45）
+      expect({ w: nodeOf(cid).w, h: nodeOf(cid).h }).toEqual({ w: 120, h: 30 });
+      expect(nodeOf(cid)).toMatchObject({ x: 40, y: 45, w: 120, h: 30 });
       expect(nodeOf(cid).x % 20).toBe(0);
-      expect(nodeOf(cid).y % 20).toBe(0);
+      expect((nodeOf(cid).y + 15) % 20).toBe(0);
       // Goto / From 薄型 120×30：x 网格对齐，纵向中心落在格线（30 高时 y ≡ 5 mod 20）
       for (const id of [gid, fid]) {
         const node = nodeOf(id);
@@ -815,10 +820,10 @@ describe('P0 新增/复制模块语义', () => {
       expect(nodeOf(gid)).toMatchObject({ x: 500, y: 45, w: 120, h: 30 });
       expect(nodeOf(fid)).toMatchObject({ x: 40, y: 205, w: 120, h: 30 });
 
-      // 复制紧凑块：保持 120×40，落点按紧凑宽度避让（40 + 120 + 20 = 180）
+      // 复制薄型 Constant：保持 120×30，落点按薄型宽度避让（40 + 120 + 20 = 180）
       const dupId = app.duplicateBlock(cid)!;
       expect(dupId).toBe('Constant-2');
-      expect(nodeOf(dupId)).toMatchObject({ x: 180, y: 40, w: 120, h: 40 });
+      expect(nodeOf(dupId)).toMatchObject({ x: 180, y: 45, w: 120, h: 30 });
       expect(blockOf(dupId).params).toEqual({ value: 1 });
 
       // 复制薄型块：继承 120×30 且纵向中心仍在格线上，不因网格量化变回 40 高
@@ -833,7 +838,7 @@ describe('P0 新增/复制模块语义', () => {
       });
       const added = app.store.getDocument().semantic.blocks.find((block) => block.id === 'Constant-3')!;
       expect(added.params).toEqual({ value: 1 });
-      expect({ w: nodeOf('Constant-3').w, h: nodeOf('Constant-3').h }).toEqual({ w: 120, h: 40 });
+      expect({ w: nodeOf('Constant-3').w, h: nodeOf('Constant-3').h }).toEqual({ w: 120, h: 30 });
     } finally {
       await dispose();
     }
@@ -1137,6 +1142,51 @@ describe('P0 删除选中连线与检查器装配', () => {
     }
   });
 
+  it('检查器外观颜色：默认色按模块类型显示，改色走 set-appearance 只写 view 且可撤销', async () => {
+    const base = emptyModelDocument();
+    const initial: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [{ id: 'Integrator-1', type: 'Integrator', params: { x0: 0 } }],
+      },
+      view: {
+        nodes: [{ id: 'Integrator-1', x: 40, y: 40 }],
+        edges: [],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(initial) });
+    try {
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'select', ids: ['Integrator-1'] });
+      });
+      const background = q('[data-testid="block-appearance-background"]') as HTMLInputElement;
+      expect(background).not.toBeNull();
+      expect(background.value).toBe('#eaf3ff');
+      await act(async () => {
+        background.value = '#ff0000';
+        background.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(
+        app.store.getView()?.nodes?.find((node) => node.id === 'Integrator-1')?.appearance,
+      ).toEqual({ background: '#ff0000' });
+      expect(app.store.getHistory().undo.at(-1)?.cmd.kind).toBe('set-appearance');
+      expect(app.store.getHistory().undo.at(-1)?.cmd.target).toBe('view');
+
+      await act(async () => {
+        app.undo();
+      });
+      expect(
+        app.store.getView()?.nodes?.find((node) => node.id === 'Integrator-1')?.appearance,
+      ).toBeUndefined();
+      expect((q('[data-testid="block-appearance-background"]') as HTMLInputElement).value).toBe(
+        '#eaf3ff',
+      );
+    } finally {
+      await dispose();
+    }
+  });
+
   it('参数/显示名称外部回写不重建检查器：DOM 引用、焦点与光标保持；显示名称走 set-label 只写 view', async () => {
     const base = emptyModelDocument();
     const initial: ModelDocument = {
@@ -1238,7 +1288,9 @@ describe('P0 编译状态、全局诊断与定位', () => {
         resolveCompile = resolve;
       });
       const spy = vi.spyOn(app.controller, 'compile').mockReturnValue(pending);
+      await act(async () => { app.route.set('run'); });
       const compileButton = q('[data-testid="compile-model-button"]') as HTMLButtonElement;
+      expect(compileButton).not.toBeNull();
       await act(async () => {
         compileButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
@@ -1295,6 +1347,7 @@ describe('P0 编译状态、全局诊断与定位', () => {
       expect(q('[data-testid="compile-status"]')?.textContent).toBe('编译失败');
       expect(app.modelUi.getState().diagnostics).toEqual([fallback]);
       expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 1');
+      await act(async () => { app.route.set('model'); });
     } finally {
       await dispose();
     }
@@ -1347,6 +1400,7 @@ describe('P0 编译状态、全局诊断与定位', () => {
   it('诊断列表点击：聚焦目标块、激活条目、字段/字符区间高亮；切页保留；无法定位时 notice 且不抛错', async () => {
     const { app, q, qAll, dispose } = await mountApp();
     try {
+      await act(async () => { app.route.set('model'); });
       const compute = blockRegistry.get('Compute')!;
       const body = 'def f(u):\n    state = 3\n';
       await act(async () => {
@@ -1380,20 +1434,25 @@ describe('P0 编译状态、全局诊断与定位', () => {
       await act(async () => {
         app.modelUi.setState({ compile: 'failed', diagnostics: [diagA, diagB] });
       });
+      // 建模页不再展示编译诊断；列表在仿真操作页「编译与诊断」面板
+      expect(q('[data-testid="diagnostic-count"]')).toBeNull();
+      expect(q('[data-testid="model-diagnostics"]')).toBeNull();
+      await act(async () => {
+        app.route.set('run');
+      });
       expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 2');
       let items = qAll('[data-testid="model-diagnostic-item"]');
       expect(items).toHaveLength(2);
       expect(items[0].getAttribute('data-active')).toBeNull();
       expect(q('[data-testid="model-diagnostics"]')?.getAttribute('data-compile-status')).toBe('failed');
 
+      // 从仿真页点击诊断：切回建模页并聚焦目标块
       await fireClick(items[0]);
+      expect(app.route.get()).toBe('model');
+      expect(q('[data-testid="page-model"]')).not.toBeNull();
       expect(app.modelUi.getState().activeDiagnostic).toEqual(diagA);
       expect(selectionStore.getState().selectedIds).toEqual(['Compute-1']);
       expect(app.adapter.getFocus().id).toBe('Compute-1');
-      items = qAll('[data-testid="model-diagnostic-item"]');
-      expect(items).toHaveLength(2);
-      expect(items[0].getAttribute('data-active')).toBe('true');
-      expect(items[1].getAttribute('data-active')).toBeNull();
 
       let inspector = q('[data-testid="inspector"]')!;
       expect(inspector.getAttribute('data-block-id')).toBe('Compute-1');
@@ -1407,17 +1466,18 @@ describe('P0 编译状态、全局诊断与定位', () => {
         ).value,
       ).toBe(body);
 
-      // 切页再回建模页：诊断列表、激活项与高亮保留
+      // 切回仿真页：诊断列表与激活项保留；再回建模页高亮仍在
       await act(async () => {
-        app.route.set('results');
-      });
-      expect(q('[data-testid="model-diagnostics"]')).toBeNull();
-      await act(async () => {
-        app.route.set('model');
+        app.route.set('run');
       });
       expect(qAll('[data-testid="model-diagnostic-item"]')).toHaveLength(2);
       expect(q('[data-testid="model-diagnostic-item"]')?.getAttribute('data-active')).toBe('true');
+      await act(async () => {
+        app.route.set('model');
+      });
+      expect(q('[data-testid="model-diagnostics"]')).toBeNull();
       expect(q('[data-testid="inspector"]')?.getAttribute('data-block-id')).toBe('Compute-1');
+      expect(q('[data-testid="param-panel"]')?.getAttribute('data-highlight-field')).toBe('body');
 
       // 语义修改清空诊断并移除高亮
       await act(async () => {
@@ -1429,11 +1489,15 @@ describe('P0 编译状态、全局诊断与定位', () => {
       });
       expect(app.modelUi.getState().diagnostics).toEqual([]);
       expect(app.modelUi.getState().activeDiagnostic).toBeUndefined();
-      expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 0');
       expect(q('[data-testid="param-panel"]')?.getAttribute('data-highlight-field')).toBeNull();
       expect(q('mark[data-testid="body-offset-highlight"]')).toBeNull();
+      await act(async () => {
+        app.route.set('run');
+      });
+      expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 0');
+      expect(qAll('[data-testid="model-diagnostic-item"]')).toHaveLength(0);
 
-      // 无法定位：不抛错、notice 提示、条目仍激活
+      // 无法定位：从仿真页点击仍切回建模页，不抛错、notice 提示、不改变当前选中
       const ghost = makeDiagnostic('E_PARAM', '目标不存在', '/semantic/blocks/ghost/params/body', {
         origin: { blockId: 'ghost' },
       });
@@ -1441,9 +1505,9 @@ describe('P0 编译状态、全局诊断与定位', () => {
         app.modelUi.setState({ compile: 'failed', diagnostics: [ghost] });
       });
       await fireClick(q('[data-testid="model-diagnostic-item"]'));
+      expect(app.route.get()).toBe('model');
       expect(app.modelUi.getState().activeDiagnostic).toEqual(ghost);
       expect(q('[data-testid="canvas-notice"]')?.textContent).toBe('无法定位到视图节点');
-      expect(q('[data-testid="model-diagnostic-item"]')?.getAttribute('data-active')).toBe('true');
       expect(selectionStore.getState().selectedIds).toEqual(['Compute-1']);
       inspector = q('[data-testid="inspector"]')!;
       expect(inspector.getAttribute('data-block-id')).toBe('Compute-1');
@@ -1658,7 +1722,7 @@ describe('工程保存与加载', () => {
       expect(app.store.needsCompile()).toBe(true);
       expect(app.modelUi.getState().compile).toBe('dirty');
       expect(app.modelUi.getState().diagnostics).toEqual([]);
-      expect(q('[data-testid="compile-status"]')?.textContent).toBe('待编译');
+      expect(q('[data-testid="compile-status"]')).toBeNull();
       expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已加载');
       expect(q('[data-testid="block-count"]')?.textContent).toContain('块 3 / 线 2');
 
@@ -1776,12 +1840,13 @@ describe('薄型节点几何契约（Goto / From / Inport / Outport）', () => {
     expect(moved).toHaveLength(1);
     expect(moved[0]).toMatchObject({ kind: 'move-node', target: 'view' });
     // g1: 中心按当前高度 40 计算 round((93+20)/20)*20=120 → y=120-15=105，h 覆盖为 30
-    // f1: 仅 x 变化，y 不输出；c1 普通块仍按网格量化 y=58→60
+    // f1: 仅 x 变化，y 不输出
+    // c1: Constant 已归入薄型，当前高度 40 计算 round((58+20)/20)*20=80 → y=80-15=65，h 覆盖为 30
     expect(moved[0].payload).toEqual({
       nodes: [
         { id: 'g1', x: 140, y: 105, h: 30 },
         { id: 'f1', x: 240, h: 30 },
-        { id: 'c1', x: 40, y: 60 },
+        { id: 'c1', x: 40, y: 65, h: 30 },
       ],
     });
 

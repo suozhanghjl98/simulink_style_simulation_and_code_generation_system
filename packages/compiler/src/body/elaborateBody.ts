@@ -26,6 +26,7 @@ import { analyzeFlow } from './flow';
 import { emitOpNodes, DEFAULT_BODY_PERIOD } from './nodes';
 import { normalizeStatements, parseBody, type ParsedBody, type StatementRange } from './parser';
 import type { StaticContext } from './staticEval';
+import { rewriteIRConstants } from '../localParams';
 
 const TEXT_BODY_KEYS = ['body', 'functionBody', 'code', 'source'] as const;
 
@@ -167,6 +168,19 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
     const source = findBodySource(params);
     const path = `/semantic/blocks/${(flattened.nodes ?? []).indexOf(node)}/params/${source?.key ?? 'body'}`;
 
+    // 子模块局部参数：展开阶段为每个实例注入 __localParams（局部名 → 命名空间常量键）
+    const localKeyMap: Record<string, string> = {};
+    const parseConstants: Record<string, number> = { ...constants };
+    const rawLocal = params.__localParams;
+    if (rawLocal && typeof rawLocal === 'object' && !Array.isArray(rawLocal)) {
+      for (const [name, key] of Object.entries(rawLocal as Record<string, unknown>)) {
+        if (typeof key === 'string' && typeof constants[key] === 'number') {
+          localKeyMap[name] = key;
+          parseConstants[name] = constants[key]!;
+        }
+      }
+    }
+
     let parsed: ParsedBody;
     if (!source) {
       // 未携带函数体的 Compute 块：空 IR，不产生诊断，交由后续图构造阶段处理
@@ -185,7 +199,7 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
       // 结构化 IR 输入沿用节点/边表推导的端口
       const ctx = {
         blockId,
-        constants,
+        constants: parseConstants,
         inputs: legacyInputs,
         outputs: legacyOutputs,
         tunableNames,
@@ -194,8 +208,15 @@ export const elaborateBody: ElaborateBodyStage = (flattened, registry) => {
       parsed = normalizeStatements(source.structured, ctx);
     } else {
       // 文本函数定义：输入/输出端口由 def 参数与 return 值派生
-      const ctx = { blockId, constants, inputs: [], tunableNames, registry };
+      const ctx = { blockId, constants: parseConstants, inputs: [], tunableNames, registry };
       parsed = parseBody(source.text ?? '', ctx);
+    }
+    if (Object.keys(localKeyMap).length > 0) {
+      parsed = {
+        ...parsed,
+        statements: rewriteIRConstants(parsed.statements, localKeyMap),
+        constantsUsed: [...new Set(parsed.constantsUsed.map((name) => localKeyMap[name] ?? name))],
+      };
     }
     const inputs = parsed.inputs;
     const outputs = parsed.outputs;

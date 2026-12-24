@@ -13,6 +13,7 @@ import type {
   CanvasModel,
   CanvasNode,
   ModelDocument,
+  NodeAppearance,
   PortSpec,
   Semantic,
   SemanticBlock,
@@ -32,6 +33,7 @@ import {
 } from './geometry';
 import type { Point } from './geometry';
 import { routeOrthogonalEdges } from './routing';
+import { sanitizeNodeAppearance } from './nodeAppearance';
 import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
 import type { RoutingOptions } from './routing';
 
@@ -65,8 +67,10 @@ export interface CanvasNodeData extends Record<string, unknown> {
   collapsed?: boolean;
   /** 输入/输出端口名文字是否可见（已按 view 设置或类型默认值解析） */
   portLabelsVisible: boolean;
-  /** 是否薄型节点（Goto / From / Inport / Outport）：高 1.5 格、中心落在格线上 */
+  /** 是否薄型节点（Goto / From / Inport / Outport / Constant / SignalWrite / SignalRead）：高 1.5 格、中心落在格线上 */
   thin?: boolean;
+  /** 外观自定义颜色（仅含显式覆盖字段；缺省回退块类型默认配色） */
+  appearance?: NodeAppearance;
   width: number;
   height: number;
 }
@@ -97,6 +101,7 @@ function trimmedText(value: unknown): string {
  * 画布中心符号派生（纯显示数据，不引入端口名清单与几何/颜色字段）：
  * - constant 类别（Constant）：显示参数 value 的数值字符串，非法时回退 'C'；无 detail；
  * - alias 类别（Goto / From）：显示 `[tag]`（tag 为空时为空串），不显示类型名；无 detail；
+ * - 信号读写块（SignalWrite / SignalRead）：显示变量名 params.name（去首尾空白，空时为空串），不显示类型名；
  * - 子模块接口标签（Inport / Outport）：显示接口端口名 params.name（去首尾空白），空时为 ''；
  * - compute 类别且端口派生为「0 输入 + 有输出」：无输入源模式，显示 '~' 与小字 '源'；
  * - 其余块不派生，沿用 typeLabel（displayName）/ blockType 既有外观。
@@ -114,11 +119,17 @@ function deriveBlockSymbol(
     if (typeof value === 'number' && Number.isFinite(value)) {
       return { symbol: String(value) };
     }
+    const text = trimmedText(value);
+    if (text.length > 0) return { symbol: text };
     return { symbol: 'C' };
   }
   if (blockType === 'Goto' || blockType === 'From') {
     const tag = trimmedText(params.tag);
     return { symbol: tag.length > 0 ? `[${tag}]` : '' };
+  }
+  if (blockType === 'SignalWrite' || blockType === 'SignalRead') {
+    // 信号变量块居中显示变量标识符（params.name），空时保持空串不显示类型名
+    return { symbol: trimmedText(params.name) };
   }
   if (blockType === 'Inport' || blockType === 'Outport') {
     return { symbol: trimmedText(params.name) };
@@ -204,6 +215,7 @@ export function buildCanvasModel(
     const spec = registry?.get(String(block.type));
     const params = (block.params ?? {}) as Readonly<Record<string, unknown>>;
     const symbolFields = deriveBlockSymbol(String(block.type), spec, params, ports);
+    const appearance = sanitizeNodeAppearance(viewNode?.appearance);
     const data: CanvasNodeData = {
       type: String(block.type),
       ...(spec?.displayName !== undefined ? { typeLabel: spec.displayName } : {}),
@@ -221,6 +233,7 @@ export function buildCanvasModel(
         typeof viewNode?.portLabelsVisible === 'boolean'
           ? viewNode.portLabelsVisible
           : defaultPortLabelsVisible(String(block.type), spec),
+      ...(appearance !== undefined ? { appearance } : {}),
       ...(thin ? { thin: true } : {}),
     };
     return {

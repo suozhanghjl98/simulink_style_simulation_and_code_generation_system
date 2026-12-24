@@ -1,0 +1,372 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_demo_local_params",
+  "name": "子模块局部参数演示（一阶递推：两实例不同 gain / steps）",
+  "semantic": {
+    "parameters": {
+      "gain": {
+        "value": 100,
+        "type": "float64"
+      }
+    },
+    "blocks": [
+      {
+        "id": "src",
+        "type": "Constant",
+        "params": {
+          "value": 1
+        }
+      },
+      {
+        "id": "g_scale",
+        "type": "Compute",
+        "params": {
+          "body": "def f(u):\n    return mul(u, gain)"
+        }
+      },
+      {
+        "id": "sub_a",
+        "type": "Subsystem",
+        "params": {
+          "definition": "def_iter",
+          "parameterValues": {
+            "steps": 2
+          }
+        }
+      },
+      {
+        "id": "sub_b",
+        "type": "Subsystem",
+        "params": {
+          "definition": "def_iter",
+          "parameterValues": {
+            "gain": 0.4,
+            "steps": 2
+          }
+        }
+      },
+      {
+        "id": "obs_g",
+        "type": "Observer",
+        "params": {
+          "name": "根作用域全局 gain=100",
+          "group": "对照"
+        }
+      },
+      {
+        "id": "obs_a",
+        "type": "Observer",
+        "params": {
+          "name": "A：gain=0.8(默认)·steps=2",
+          "group": "子模块"
+        }
+      },
+      {
+        "id": "obs_b",
+        "type": "Observer",
+        "params": {
+          "name": "B：gain=0.4·steps=2",
+          "group": "子模块"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "l1",
+        "from": {
+          "block": "src",
+          "port": "y"
+        },
+        "to": {
+          "block": "g_scale",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l2",
+        "from": {
+          "block": "src",
+          "port": "y"
+        },
+        "to": {
+          "block": "sub_a",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l3",
+        "from": {
+          "block": "src",
+          "port": "y"
+        },
+        "to": {
+          "block": "sub_b",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l4",
+        "from": {
+          "block": "g_scale",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_g",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l5",
+        "from": {
+          "block": "sub_a",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_a",
+          "port": "u"
+        }
+      },
+      {
+        "id": "l6",
+        "from": {
+          "block": "sub_b",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_b",
+          "port": "u"
+        }
+      }
+    ],
+    "boundaries": {
+      "inputs": [],
+      "constants": {},
+      "outputs": []
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "h": 0.1,
+        "stop": 1.0
+      }
+    },
+    "subsystems": {
+      "def_iter": {
+        "name": "一阶递推单元",
+        "parameters": {
+          "gain": {
+            "type": "float64",
+            "default": 0.8
+          },
+          "steps": {
+            "type": "int32"
+          },
+          "x0": {
+            "type": "float64",
+            "default": 1
+          }
+        },
+        "blocks": [
+          {
+            "id": "in_u",
+            "type": "Inport",
+            "params": {
+              "name": "u"
+            }
+          },
+          {
+            "id": "calc",
+            "type": "Compute",
+            "params": {
+              "body": "def f(u, y_prev):\n    s = gain ** steps\n    return add(mul(y_prev, s), u)"
+            }
+          },
+          {
+            "id": "d1",
+            "type": "UnitDelay",
+            "params": {
+              "ts": "default",
+              "x0": "x0"
+            }
+          },
+          {
+            "id": "out_y",
+            "type": "Outport",
+            "params": {
+              "name": "y"
+            }
+          }
+        ],
+        "lines": [
+          {
+            "id": "m1",
+            "from": {
+              "block": "in_u",
+              "port": "y"
+            },
+            "to": {
+              "block": "calc",
+              "port": "u"
+            }
+          },
+          {
+            "id": "m2",
+            "from": {
+              "block": "d1",
+              "port": "y"
+            },
+            "to": {
+              "block": "calc",
+              "port": "y_prev"
+            }
+          },
+          {
+            "id": "m3",
+            "from": {
+              "block": "calc",
+              "port": "y"
+            },
+            "to": {
+              "block": "d1",
+              "port": "u"
+            }
+          },
+          {
+            "id": "m4",
+            "from": {
+              "block": "calc",
+              "port": "y"
+            },
+            "to": {
+              "block": "out_y",
+              "port": "u"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "src",
+        "x": 20,
+        "y": 170,
+        "w": 120,
+        "h": 40,
+        "label": "驱动 u = 1",
+        "icon": "C"
+      },
+      {
+        "id": "g_scale",
+        "x": 240,
+        "y": 40,
+        "w": 200,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "根作用域：u · gain（=100）",
+        "icon": "f",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "sub_a",
+        "x": 240,
+        "y": 170,
+        "w": 220,
+        "h": 110,
+        "style": "ode-subsystem",
+        "label": "子模块 A（steps=2）",
+        "icon": "A",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "sub_b",
+        "x": 240,
+        "y": 330,
+        "w": 220,
+        "h": 110,
+        "style": "ode-subsystem",
+        "label": "子模块 B（gain=0.4, steps=2）",
+        "icon": "B",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "obs_g",
+        "x": 540,
+        "y": 40,
+        "w": 240,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测：全局 gain",
+        "icon": "g"
+      },
+      {
+        "id": "obs_a",
+        "x": 540,
+        "y": 185,
+        "w": 240,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测：子模块 A",
+        "icon": "a"
+      },
+      {
+        "id": "obs_b",
+        "x": 540,
+        "y": 345,
+        "w": 240,
+        "h": 80,
+        "style": "ode-observer",
+        "label": "观测：子模块 B",
+        "icon": "b"
+      }
+    ],
+    "edges": [],
+    "subsystems": {
+      "def_iter": {
+        "nodes": [
+          {
+            "id": "in_u",
+            "x": 20,
+            "y": 130,
+            "w": 120,
+            "h": 30,
+            "label": "输入 u",
+            "portLabelsVisible": true
+          },
+          {
+            "id": "calc",
+            "x": 200,
+            "y": 40,
+            "w": 280,
+            "h": 110,
+            "style": "ode-compute",
+            "label": "y[k] = gain^steps · y[k−1] + u",
+            "icon": "f",
+            "portLabelsVisible": true
+          },
+          {
+            "id": "d1",
+            "x": 220,
+            "y": 230,
+            "w": 170,
+            "h": 80,
+            "style": "ode-unitdelay",
+            "label": "y[k−1]（x0 = 局部参数）",
+            "icon": "1/z"
+          },
+          {
+            "id": "out_y",
+            "x": 560,
+            "y": 70,
+            "w": 120,
+            "h": 30,
+            "label": "输出 y",
+            "portLabelsVisible": true
+          }
+        ],
+        "edges": []
+      }
+    }
+  }
+}

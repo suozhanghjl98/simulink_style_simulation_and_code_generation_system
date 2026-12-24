@@ -15,10 +15,18 @@ export const DEFAULT_NODE_HEIGHT = 80;
 /** 紧凑节点（常量 / 无输入源模式）默认尺寸：2 个网格单位高、6 个网格单位宽 */
 export const COMPACT_NODE_WIDTH = 120;
 export const COMPACT_NODE_HEIGHT = 40;
-/** 薄型紧凑节点（Goto / From / 子模块 Inport / Outport）绘制高度：1.5 个网格单位（30px） */
+/** 薄型紧凑节点（Goto / From / 子模块 Inport / Outport / Constant / Signal Write / Signal Read）绘制高度：1.5 个网格单位（30px） */
 export const THIN_NODE_HEIGHT = GRID_SIZE * 1.5;
 /** 薄型节点类型：纵向中心落在格线上，绘制高度 1.5 格，路由不设净距带 */
-const THIN_NODE_TYPES: readonly string[] = Object.freeze(['Goto', 'From', 'Inport', 'Outport']);
+const THIN_NODE_TYPES: readonly string[] = Object.freeze([
+  'Goto',
+  'From',
+  'Inport',
+  'Outport',
+  'Constant',
+  'SignalWrite',
+  'SignalRead',
+]);
 export const GRID_COLUMNS = 4;
 export const GRID_STEP_X = DEFAULT_NODE_WIDTH + GRID_SIZE * 4;
 export const GRID_STEP_Y = DEFAULT_NODE_HEIGHT + GRID_SIZE * 3;
@@ -162,8 +170,9 @@ function isSourceCompute(params: Readonly<Record<string, unknown>> | undefined):
 
 /**
  * 默认节点尺寸（纯函数，不依赖 store / registry）：按块类型与参数派生并量化到网格。
- * - Goto / From / Inport / Outport：薄型尺寸 120×30（1.5 个网格单位高，纵向中心落在格线上）；
- * - Constant 与无输入源模式 Compute：紧凑尺寸 120×40（2 个网格单位高）；
+ * - 薄型节点（Goto / From / Inport / Outport / Constant / SignalWrite / SignalRead）：
+ *   薄型尺寸 120×30（1.5 个网格单位高，纵向中心落在格线上）；
+ * - 无输入源模式 Compute：紧凑尺寸 120×40（2 个网格单位高）；
  * - 其余块（Integrator / ZOH / UnitDelay / 有输入 Compute / Observer / Subsystem 等）：保持 160×80。
  * 显式 view 尺寸仍优先于这里的默认值（薄型节点的高度固定为 1.5 格）。
  */
@@ -175,8 +184,7 @@ export function defaultNodeSize(
   const step = gridStep(grid);
   const type = String(blockType ?? '');
   const thin = isThinBlockType(type);
-  const compact =
-    type === 'Constant' || (type === 'Compute' && isSourceCompute(params));
+  const compact = type === 'Compute' && isSourceCompute(params);
   const fallbackH = thin
     ? THIN_NODE_HEIGHT * (step / GRID_SIZE)
     : compact

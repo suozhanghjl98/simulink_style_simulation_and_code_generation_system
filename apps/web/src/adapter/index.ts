@@ -59,3 +59,11 @@ export {
   thinNodeRect,
 } from './geometry';
 export type { Point, Rect } from './geometry';
+export {
+  DEFAULT_NODE_APPEARANCE,
+  defaultNodeAppearance,
+  normalizeNodeColor,
+  resolveNodeAppearance,
+  sanitizeNodeAppearance,
+} from './nodeAppearance';
+export type { ResolvedNodeAppearance } from './nodeAppearance';

@@ -105,9 +105,22 @@ export interface Semantic {
  * 接口由定义内的 Inport / Outport 标签块（params.name）派生：
  * Inport 固定输出端口 y，Outport 固定输入端口 u。
  */
+export interface LocalParameterDecl {
+  /** 局部参数类型：由子模块定义内部固定声明（支持与全局参数相同的 DtypeChoice） */
+  type: DtypeChoice;
+  /** 缺省值（可选）；实例未给定时使用；无缺省值则实例必须给定 */
+  default?: number;
+}
+
 export interface SubsystemDef {
   /** 显示名称（可选；缺省回退实例 ID） */
   name?: string;
+  /**
+   * 局部参数声明表：name → { type, default? }。
+   * 仅在所属子模块定义内部可见（可遮蔽同名全局参数）；类型由定义固定，
+   * 实例只能通过 Subsystem 块的 params.parameterValues 给定数值。
+   */
+  parameters?: Record<string, LocalParameterDecl>;
   blocks: SemanticBlock[];
   lines: Line[];
 }
@@ -228,6 +241,16 @@ export interface View {
   subsystems?: Record<string, View>;
 }
 
+/** 模块外观自定义颜色（缺省字段回退到按块类型决定的默认配色） */
+export interface NodeAppearance {
+  /** 填充/背景色，形如 #rrggbb */
+  background?: string;
+  /** 边框色，形如 #rrggbb */
+  border?: string;
+  /** 文字色，形如 #rrggbb */
+  text?: string;
+}
+
 export interface ViewNode {
   id: string;
   x: number;
@@ -240,6 +263,8 @@ export interface ViewNode {
   collapsed?: boolean;
   /** 是否显示输入/输出端口名文字；缺省时仅 Compute 类模块显示，其余隐藏 */
   portLabelsVisible?: boolean;
+  /** 外观自定义颜色；缺省按块类型默认配色，不参与语义哈希 */
+  appearance?: NodeAppearance;
 }
 
 export interface ViewEdge {

@@ -26,8 +26,19 @@ export interface GlobalParamsStore {
   dispatch(cmd: Command): void;
 }
 
+/** 可调性筛选：全部 / 仅运行时可调 / 仅编译期固定 */
+export type ParamsTunableFilter = 'all' | 'tunable' | 'fixed';
+
 export interface GlobalParamsPanelProps {
   store: GlobalParamsStore;
+  /** sidebar：建模页左栏紧凑卡片；page：全局参数页全宽表格 */
+  variant?: 'sidebar' | 'page';
+  /** 仅 page 变体使用：按参数名子串筛选（不区分大小写） */
+  query?: string;
+  /** 仅 page 变体使用：按可调标记筛选 */
+  tunableFilter?: ParamsTunableFilter;
+  /** page 变体新增成功后回调（便于页面清空筛选，让新行可见） */
+  onRowAdded?: () => void;
 }
 
 /** 参数名标识符格式（与后端参数校验同口径；保留字由后端诊断） */
@@ -171,7 +182,8 @@ function nextDefaultName(rows: readonly ParameterRowDraft[]): string {
 
 /** 全局参数编辑面板（连接 store：订阅 semantic.parameters，派发 set-parameters） */
 export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
-  const { store } = props;
+  const { store, variant = 'sidebar', query = '', tunableFilter = 'all', onRowAdded } = props;
+  const isPage = variant === 'page';
   const parameters = useSyncExternalStore(
     useCallback((onStoreChange: () => void) => store.subscribe(onStoreChange), [store]),
     () => store.getDocument().semantic.parameters,
@@ -234,6 +246,7 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
     applyRows(
       [...rows, row].sort((a, b) => compareNames(a.name.trim(), b.name.trim())),
     );
+    onRowAdded?.();
   };
 
   const onRemove = (key: string): void => {
@@ -256,17 +269,31 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
     applyRows(rows.map((row) => (row.key === key ? { ...row, tunable: checked } : row)));
   };
 
+  // 筛选只影响展示：编辑/删除始终作用于完整 rows，隐藏行不会被误删
+  const visibleRows = isPage
+    ? rows.filter((row) => {
+        const normalizedQuery = query.trim().toLowerCase();
+        if (normalizedQuery !== '' && !row.name.trim().toLowerCase().includes(normalizedQuery)) {
+          return false;
+        }
+        if (tunableFilter === 'tunable' && !row.tunable) return false;
+        if (tunableFilter === 'fixed' && row.tunable) return false;
+        return true;
+      })
+    : rows;
+
   return createElement(
     'section',
     {
-      className: 'global-params-panel',
+      className: `global-params-panel${isPage ? ' global-params-panel--page' : ''}`,
       'data-testid': 'global-params-panel',
+      'data-variant': variant,
       'aria-label': '全局参数',
     },
     createElement(
       'div',
       { className: 'global-params-head' },
-      createElement('h3', { className: 'global-params-title' }, '全局参数'),
+      createElement('h3', { className: 'global-params-title' }, isPage ? '参数表' : '全局参数'),
       createElement(
         'button',
         {
@@ -285,10 +312,43 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
           { className: 'global-params-empty', 'data-testid': 'global-params-empty' },
           '暂无全局参数',
         )
-      : createElement(
-          'div',
-          { className: 'global-param-list', role: 'group', 'aria-label': '全局参数表' },
-          ...rows.map((row) => {
+      : visibleRows.length === 0
+        ? createElement(
+            'p',
+            {
+              className: 'global-params-no-match',
+              'data-testid': 'global-params-no-match',
+              role: 'status',
+            },
+            '没有匹配的参数，请调整搜索词或筛选条件',
+          )
+        : [
+            ...(isPage
+              ? [
+                  createElement(
+                    'div',
+                    {
+                      key: 'table-head',
+                      className: 'global-param-table-head',
+                      'aria-hidden': true,
+                    },
+                    createElement('span', null, '参数名'),
+                    createElement('span', null, '值'),
+                    createElement('span', null, '类型'),
+                    createElement('span', null, '可调'),
+                    createElement('span', null, '操作'),
+                  ),
+                ]
+              : []),
+            createElement(
+              'div',
+              {
+                key: 'table-body',
+                className: 'global-param-list',
+                role: 'group',
+                'aria-label': '全局参数表',
+              },
+              ...visibleRows.map((row) => {
             const hasError = row.error !== undefined;
             return createElement(
               'div',
@@ -386,6 +446,7 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
                 : []),
             );
           }),
-        ),
+            ),
+          ],
   );
 }

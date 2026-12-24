@@ -26,6 +26,7 @@ import type {
   BlockSpec,
   Command,
   Diagnostic,
+  JsonSchema,
   Line,
   ModelDocument,
   Semantic,
@@ -38,6 +39,7 @@ import {
   buildCanvasModel,
   buildDuplicatePlan,
   createEditorAdapter,
+  defaultNodeAppearance,
   defaultPortLabelsVisible,
   defaultNodeSize,
   DEFAULT_NODE_HEIGHT,
@@ -55,7 +57,15 @@ import {
   type DuplicatePlan,
   type EditorAdapterHandle,
 } from './adapter';
-import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
+import {
+  createRouteStore,
+  isModelGroupRoute,
+  MODEL_GROUP_TABS,
+  primaryRouteOf,
+  ROUTE_LINKS,
+  type PageRoute,
+  type RouteStore,
+} from './route';
 import {
   createScopeStore,
   getAppStore,
@@ -68,9 +78,14 @@ import {
   type SelectionState,
 } from './store';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
-import { GlobalParamsPanel } from './ui/params';
+import { SubsystemParamsPanel } from './ui/params';
 import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
+import {
+  subsystemInspectorParams,
+  subsystemParametersSignature,
+  subsystemParameterValuesSchema,
+} from './ui/inspector/subsystemParameters';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
 import {
   PanelSettings,
@@ -88,6 +103,8 @@ import {
   type RunControlPanel,
 } from './ui/controls';
 import { parseProject, serializeProject, suggestProjectFilename } from './projectFile';
+import { ParamsPage } from './pages/ParamsPage';
+import { SignalsPage } from './pages/SignalsPage';
 
 /** 注入点全部可选，便于替换注册表 / store / 画布适配层 / 通道地址。 */
 export interface AppOptions {
@@ -144,6 +161,8 @@ export interface AppServices {
   deleteSelection(): void;
   compileModel(): Promise<AckResult>;
   selectDiagnostic(diagnostic: Diagnostic): void;
+  /** 画布挂载后应用挂起的诊断定位（从仿真操作页点击诊断跳转建模页时使用） */
+  applyPendingDiagnosticFocus(): void;
   undo(): void;
   redo(): void;
   clearNotice(): void;
@@ -544,6 +563,8 @@ export function createAppServices(
   }
   const modelUi = createModelUiStore();
   const navigation = createScopeStore();
+  /** 诊断列表在仿真页：点击后先切回建模页，待画布挂载再定位（见 applyPendingDiagnosticFocus） */
+  let pendingDiagnosticFocus: Diagnostic | undefined;
 
   /* --------------------------- 短暂提示（notice） --------------------------- */
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -820,8 +841,8 @@ export function createAppServices(
     stopTime: store.getDocument().semantic.config?.solver?.stop,
     initialSolver: store.getDocument().semantic.config?.solver,
     onSolverConfigChange: updateSolverConfig,
-    beforeAction: async (action) => {
-      if (action === 'compile' || action === 'run') await syncModel();
+    beforeAction: async () => {
+      await syncModel();
     },
     onDiagnostic: (diagnostic) => {
       // 非编译诊断（停止时间非法 / set_param 拒绝等）只作短暂提示；
@@ -831,7 +852,6 @@ export function createAppServices(
     // 新的运行作业会从 t=0 重新计时；先清掉上一作业的滚动窗口，避免 x 列非单调
     onAction: (cmd, ack) => {
       if (cmd === 'run' && ack.ok) scope.reset();
-      if (cmd === 'compile') void applyCompileAck(ack);
     },
   });
 
@@ -1133,6 +1153,21 @@ export function createAppServices(
     return true;
   };
 
+  /** 在建模页画布上定位并聚焦诊断目标（需适配器已挂载且作用域已同步） */
+  const focusDiagnosticOnCanvas = (diagnostic: Diagnostic): void => {
+    const origin = diagnostic.origin ?? {};
+    const targetId = origin.blockId ?? origin.nodeId ?? origin.lineId;
+    const target = targetId ? adapter.locate(targetId) : undefined;
+    if (!target) {
+      modelUi.setState({ activeDiagnostic: diagnostic });
+      showNotice('无法定位到视图节点');
+      return;
+    }
+    clearNoticeTimer();
+    modelUi.setState({ activeDiagnostic: diagnostic, notice: undefined });
+    adapter.focus(origin);
+  };
+
   return {
     registry,
     store,
@@ -1193,15 +1228,26 @@ export function createAppServices(
           navigation.getState().setStack(located);
         }
       }
-      const target = targetId ? adapter.locate(targetId) : undefined;
-      if (!target) {
-        modelUi.setState({ activeDiagnostic: diagnostic });
-        showNotice('无法定位到视图节点');
+      if (!adapter.isMounted()) {
+        // 诊断列表位于仿真操作页：记录激活项并切回建模页，画布挂载后再聚焦
+        pendingDiagnosticFocus = diagnostic;
+        modelUi.setState({ activeDiagnostic: diagnostic, notice: undefined });
+        route.set('model');
         return;
       }
-      clearNoticeTimer();
-      modelUi.setState({ activeDiagnostic: diagnostic, notice: undefined });
-      adapter.focus(origin);
+      focusDiagnosticOnCanvas(diagnostic);
+    },
+    applyPendingDiagnosticFocus() {
+      const pending = pendingDiagnosticFocus;
+      if (!pending || !adapter.isMounted()) return;
+      pendingDiagnosticFocus = undefined;
+      // 挂载时适配器默认停在根作用域；按当前导航栈同步后再定位
+      const scopeId = currentScopeId();
+      if (adapter.getScope?.() !== scopeId) {
+        adapter.setScope?.(scopeId);
+        adapter.render(store.getDocument());
+      }
+      focusDiagnosticOnCanvas(pending);
     },
     undo() {
       clearNotice();
@@ -1347,6 +1393,7 @@ function CanvasHost(props: { services: AppServices }): ReactElement {
     services.adapter.mount(host, services.store, services.registry);
     services.resubscribeAdapterNotice();
     services.adapter.render(services.store.getDocument());
+    services.applyPendingDiagnosticFocus();
     return () => services.adapter.destroy();
   }, [services]);
   return createElement('div', {
@@ -1425,20 +1472,18 @@ function ScopeAddressBar(props: { services: AppServices }): ReactElement {
   );
 }
 
-/** 建模页工具条：撤销/重做/删除选中连线/复制模块/编译 + 状态与诊断计数 */
+/** 建模页工具条：撤销/重做/删除选中连线/复制模块/子模块打包与解包（编译与诊断在仿真页） */
 function ModelToolbar(props: { services: AppServices }): ReactElement {
   const { services } = props;
-  // 订阅文档、选中态与编译 UI 状态，确保按钮 disabled/状态文本随变化刷新
+  // 订阅文档与选中态，确保按钮 disabled 随变化刷新
   const currentDocument = useCurrentDocument(services.store);
   const selection = useSelectionState();
   const scope = useScopeState(services);
-  const ui = useModelUi(services);
   const history = services.store.getHistory();
   const canUndo = history.undo.length > 0;
   const canRedo = history.redo.length > 0;
   const canDelete = selection.selectedEdgeIds.length > 0 || selection.selectedIds.length > 0;
   const selectedBlockId = selection.selectedIds[0];
-  const compiling = ui.compile === 'compiling';
   const projection = scopeProjection(currentDocument, stackDefinitionId(scope.stack));
   const selectedBlocks = selection.selectedIds
     .map((id) => projection.blocks.find((block) => block.id === id))
@@ -1535,28 +1580,6 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
       },
       '解包子模块',
     ),
-    createElement(
-      'button',
-      {
-        type: 'button',
-        'data-testid': 'compile-model-button',
-        disabled: compiling,
-        onClick: () => {
-          void services.compileModel().catch(() => undefined);
-        },
-      },
-      compiling ? '编译中…' : '编译',
-    ),
-    createElement(
-      'span',
-      { className: 'compile-status', 'data-testid': 'compile-status', 'data-compile': ui.compile },
-      COMPILE_STATUS_TEXT[ui.compile],
-    ),
-    createElement(
-      'span',
-      { className: 'diagnostic-count', 'data-testid': 'diagnostic-count' },
-      `诊断 ${String(ui.diagnostics.length)}`,
-    ),
   );
 }
 
@@ -1571,10 +1594,11 @@ function ModelNotice(props: { services: AppServices }): ReactElement | null {
   );
 }
 
-/** 全局编译诊断列表：独立于当前选中块，列表随 UI store 更新 */
-function ModelDiagnosticsPanel(props: { services: AppServices }): ReactElement {
+/** 仿真页「编译与诊断」面板：编译控制 + 状态/诊断计数 + 全局编译诊断列表 */
+function CompileDiagnosticsPanel(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const ui = useModelUi(services);
+  const compiling = ui.compile === 'compiling';
   const items = ui.diagnostics.map((diagnostic, index) => {
     const origin = diagnostic.origin ?? {};
     const target = origin.blockId ?? origin.nodeId ?? origin.lineId;
@@ -1613,24 +1637,54 @@ function ModelDiagnosticsPanel(props: { services: AppServices }): ReactElement {
   });
   return createElement(
     'section',
-    {
-      className: 'model-diagnostics',
-      'data-testid': 'model-diagnostics',
-      'data-compile-status': ui.compile,
-    },
-    createElement('h3', { className: 'model-diagnostics-title' }, '编译诊断'),
+    { className: 'panel compile-panel', 'data-testid': 'compile-panel' },
+    createElement('h2', { className: 'panel-title' }, '编译与诊断'),
     createElement(
       'div',
-      { className: 'model-diagnostic-list', 'data-testid': 'model-diagnostic-list', role: 'list' },
-      ...(items.length > 0
-        ? items
-        : [
-            createElement(
-              'p',
-              { key: 'empty', className: 'model-diagnostic-empty' },
-              '暂无诊断（点击编译获取权威结果）',
-            ),
-          ]),
+      { className: 'compile-toolbar' },
+      createElement(
+        'button',
+        {
+          type: 'button',
+          'data-testid': 'compile-model-button',
+          disabled: compiling,
+          onClick: () => {
+            void services.compileModel().catch(() => undefined);
+          },
+        },
+        compiling ? '编译中…' : '编译',
+      ),
+      createElement(
+        'span',
+        { className: 'compile-status', 'data-testid': 'compile-status', 'data-compile': ui.compile },
+        COMPILE_STATUS_TEXT[ui.compile],
+      ),
+      createElement(
+        'span',
+        { className: 'diagnostic-count', 'data-testid': 'diagnostic-count' },
+        `诊断 ${String(ui.diagnostics.length)}`,
+      ),
+    ),
+    createElement(
+      'div',
+      {
+        className: 'model-diagnostics',
+        'data-testid': 'model-diagnostics',
+        'data-compile-status': ui.compile,
+      },
+      createElement(
+        'div',
+        { className: 'model-diagnostic-list', 'data-testid': 'model-diagnostic-list', role: 'list' },
+        ...(items.length > 0
+          ? items
+          : [
+              createElement(
+                'p',
+                { key: 'empty', className: 'model-diagnostic-empty' },
+                '暂无诊断（点击编译获取权威结果）',
+              ),
+            ]),
+      ),
     ),
   );
 }
@@ -1670,6 +1724,22 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     : undefined;
   const spec = block ? services.registry.get(String(block.type)) : undefined;
   const isPortLabel = block?.type === 'Inport' || block?.type === 'Outport';
+  const isSubsystemBlock = block?.type === 'Subsystem';
+  const subsystemDefinitionId = isSubsystemBlock && block
+    ? (() => {
+        const raw = (block.params as Record<string, unknown> | undefined)?.definition;
+        return typeof raw === 'string' ? raw : undefined;
+      })()
+    : undefined;
+  const subsystemDeclarations = subsystemDefinitionId
+    ? current.semantic.subsystems?.[subsystemDefinitionId]?.parameters
+    : undefined;
+  const subsystemParamSchema = isSubsystemBlock
+    ? subsystemParameterValuesSchema(subsystemDeclarations, current.semantic.config)
+    : undefined;
+  const subsystemParamsKey = isSubsystemBlock
+    ? subsystemParametersSignature(subsystemDeclarations)
+    : '';
   const viewNode = blockId
     ? projection.view?.nodes?.find((node) => node.id === blockId)
     : undefined;
@@ -1683,22 +1753,27 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       ? viewNode.portLabelsVisible
       : defaultPortLabelsVisible(String(block.type), spec)
     : true;
+  const appearance = viewNode?.appearance;
+  const defaultAppearance = block ? defaultNodeAppearance(String(block.type)) : undefined;
   const latest = useRef<{
     params: Record<string, unknown>;
     label: string;
     portLabelName: string;
     hasBlock: boolean;
+    appearance: typeof appearance;
   }>({
     params: {},
     label: '',
     portLabelName: '',
     hasBlock: false,
+    appearance: undefined,
   });
   latest.current = {
     params: block?.params ?? {},
     label,
     portLabelName,
     hasBlock: block !== undefined,
+    appearance,
   };
 
   // 仅在 services / blockId / spec 变化时创建或销毁检查器
@@ -1718,17 +1793,26 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     // Subsystem 的 definition 是内部引用，不暴露为可编辑设置。
     const isLabelBlock = block?.type === 'Inport' || block?.type === 'Outport';
     const isSubsystemBlock = block?.type === 'Subsystem';
-    const labelProperties =
-      block?.type === 'Inport'
-        ? { ...(spec?.params.properties?.dtype !== undefined ? { dtype: spec.params.properties.dtype } : {}) }
+    const labelProperties: Record<string, JsonSchema> =
+      block?.type === 'Inport' && spec?.params.properties?.dtype !== undefined
+        ? { dtype: spec.params.properties.dtype }
         : {};
+    const subsystemProperties: Record<string, JsonSchema> =
+      isSubsystemBlock && subsystemParamSchema !== undefined
+        ? { parameterValues: subsystemParamSchema }
+        : {};
+    const inspectorProperties: Record<string, JsonSchema> | undefined = isLabelBlock
+      ? labelProperties
+      : isSubsystemBlock
+        ? subsystemProperties
+        : undefined;
     const inspectorSpec =
       (isLabelBlock || isSubsystemBlock) && spec
         ? {
             ...spec,
             params: {
               ...spec.params,
-              properties: isLabelBlock ? labelProperties : {},
+              properties: inspectorProperties ?? {},
               required: [],
             },
           }
@@ -1738,10 +1822,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       ? Object.keys(inspectorSpec.params.properties ?? {})
       : null;
     const observerBlock = block?.type === 'Observer';
+    const initialParams = isSubsystemBlock
+      ? subsystemInspectorParams({ ...snapshot.params }, subsystemDeclarations)
+      : pickFormFields({ ...snapshot.params }, formFieldsRef.current);
     const inspector = createInspector({
       spec: inspectorSpec,
       blockId,
-      params: pickFormFields({ ...snapshot.params }, formFieldsRef.current),
+      params: initialParams,
       adapter: services.adapter,
       dispatch: (cmd: Command) => {
         if (isLabelBlock && cmd.kind === 'set-param') {
@@ -1777,6 +1864,16 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           kind: 'set-port-labels',
           target: 'view',
           payload: { id: blockId, visible },
+          ...scopeField,
+        });
+      },
+      ...(snapshot.appearance !== undefined ? { appearance: snapshot.appearance } : {}),
+      ...(defaultAppearance !== undefined ? { defaultAppearance } : {}),
+      onAppearanceChange: (next) => {
+        services.store.dispatch({
+          kind: 'set-appearance',
+          target: 'view',
+          payload: { id: blockId, appearance: next ?? null },
           ...scopeField,
         });
       },
@@ -1820,14 +1917,17 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       if (services.holder.inspector === inspector) services.holder.inspector = undefined;
       inspector.dispose();
     };
-  }, [services, blockId, spec, defId]);
+  }, [services, blockId, spec, defId, subsystemDefinitionId, subsystemParamsKey]);
 
   // 外部回写参数：同值 no-op，不重建、不失焦
   useEffect(() => {
     const inspector = services.holder.inspector;
     if (!inspector || !block) return;
-    inspector.setParams(pickFormFields(block.params, formFieldsRef.current));
-  }, [services, block, blockId]);
+    const nextParams = isSubsystemBlock
+      ? subsystemInspectorParams(block.params, subsystemDeclarations)
+      : pickFormFields(block.params, formFieldsRef.current);
+    inspector.setParams(nextParams);
+  }, [services, block, blockId, subsystemParamsKey]);
 
   // 外部回写显示名称
   useEffect(() => {
@@ -1842,6 +1942,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (!inspector || !blockId) return;
     inspector.setPortLabelsVisible(portLabelsVisible);
   }, [services, blockId, portLabelsVisible]);
+
+  // 外部回写模块外观颜色（撤销/重做或切换模块）
+  useEffect(() => {
+    const inspector = services.holder.inspector;
+    if (!inspector || !blockId) return;
+    inspector.setAppearance(appearance);
+  }, [services, blockId, appearance]);
 
   // 外部回写接口标签名称（撤销/重做/原子重命名后同步输入框；聚焦时不打断输入）
   useEffect(() => {
@@ -1973,6 +2080,7 @@ function AppHeader(props: {
 }): ReactElement {
   const { services, route, current, typeCount } = props;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activePrimary = primaryRouteOf(route);
   return createElement(
     'header',
     { className: 'app-header' },
@@ -1989,7 +2097,7 @@ function AppHeader(props: {
             className: 'app-nav-link',
             title: link.hint,
             'data-testid': `nav-${link.id}`,
-            ...(route === link.id ? { 'aria-current': 'page' } : {}),
+            ...(activePrimary === link.id ? { 'aria-current': 'page' } : {}),
             onClick: (event: { preventDefault(): void }) => {
               event.preventDefault();
               services.route.set(link.id);
@@ -2247,7 +2355,12 @@ function ModelPage(props: { services: AppServices }): ReactElement {
               interfaceScope: inSubsystemScope,
               onAddInterface: (spec: BlockSpec) => services.addBlock(spec),
             }),
-            createElement(GlobalParamsPanel, { store: services.store }),
+            inSubsystemScope
+              ? createElement(SubsystemParamsPanel, {
+                  store: services.store,
+                  definitionId: scope.stack[scope.stack.length - 1]?.definitionId ?? '',
+                })
+              : null,
           ),
           createElement(PanelResizeHandle, {
             width: leftWidth,
@@ -2270,7 +2383,6 @@ function ModelPage(props: { services: AppServices }): ReactElement {
         createElement(CanvasHost, { services }),
         createElement(ModelNotice, { services }),
       ),
-      createElement(ModelDiagnosticsPanel, { services }),
     ),
     rightCollapsed
       ? createElement(CollapsedPanelRail, {
@@ -2345,7 +2457,7 @@ function ModelSummary(props: { current: ModelDocument }): ReactElement {
   );
 }
 
-/** 仿真操作页：运行控制 / 配置摘要 / 操作说明 */
+/** 仿真操作页：运行控制 / 编译与诊断 / 配置摘要 / 操作说明 */
 function RunPage(props: { services: AppServices; current: ModelDocument }): ReactElement {
   const { services, current } = props;
   return createElement(
@@ -2357,23 +2469,28 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
       createElement('h2', { className: 'panel-title' }, '运行控制'),
       createElement(ControlsHost, { services }),
     ),
+    createElement(CompileDiagnosticsPanel, { services }),
     createElement(
-      'section',
-      { className: 'panel' },
-      createElement('h2', { className: 'panel-title' }, '模型与求解配置'),
-      createElement(ModelSummary, { current }),
-    ),
-    createElement(
-      'section',
-      { className: 'panel' },
-      createElement('h2', { className: 'panel-title' }, '操作说明'),
+      'div',
+      { className: 'run-side' },
       createElement(
-        'ol',
-        { className: 'help-list' },
-        createElement('li', null, '先点「编译」，确认模型无诊断错误。'),
-        createElement('li', null, '设置「停止时间 t」（留空为不限），点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
-        createElement('li', null, '「设置参数」修改可调输入源，变更在帧边界生效。'),
-        createElement('li', null, '切到「结果展示」页查看示波器波形；波形保留全部数据，直到下一次运行，切换页面不丢失。'),
+        'section',
+        { className: 'panel' },
+        createElement('h2', { className: 'panel-title' }, '模型与求解配置'),
+        createElement(ModelSummary, { current }),
+      ),
+      createElement(
+        'section',
+        { className: 'panel' },
+        createElement('h2', { className: 'panel-title' }, '操作说明'),
+        createElement(
+          'ol',
+          { className: 'help-list' },
+          createElement('li', null, '先点「编译」，确认「编译与诊断」面板无诊断错误。'),
+          createElement('li', null, '设置「停止时间 t」（留空为不限），点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
+          createElement('li', null, '「设置参数」修改可调输入源，变更在帧边界生效。'),
+          createElement('li', null, '切到「结果展示」页查看示波器波形；波形保留全部数据，直到下一次运行，切换页面不丢失。'),
+        ),
       ),
     ),
   );
@@ -2416,7 +2533,39 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
   );
 }
 
-/** 应用外壳：页头 + 当前路由对应的唯一页面 */
+/** 建模分组子页标签：画布 / 全局参数 / 信号表（页头不新增一级入口，子页各有独立路由） */
+function ModelGroupTabs(props: { services: AppServices; route: PageRoute }): ReactElement {
+  const { services, route } = props;
+  return createElement(
+    'nav',
+    {
+      className: 'app-subnav',
+      'data-testid': 'model-group-nav',
+      'aria-label': '建模子页',
+    },
+    createElement('span', { className: 'app-subnav-group' }, '建模'),
+    ...MODEL_GROUP_TABS.map((tab) =>
+      createElement(
+        'a',
+        {
+          key: tab.id,
+          href: tab.hash,
+          className: 'app-subnav-link',
+          title: tab.hint,
+          'data-testid': `subnav-${tab.id}`,
+          ...(route === tab.id ? { 'aria-current': 'page' } : {}),
+          onClick: (event: { preventDefault(): void }) => {
+            event.preventDefault();
+            services.route.set(tab.id);
+          },
+        },
+        tab.label,
+      ),
+    ),
+  );
+}
+
+/** 应用外壳：页头 + 建模分组子页标签（仅建模分组页面）+ 当前路由对应的唯一页面 */
 export function AppView(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const current = useCurrentDocument(services.store);
@@ -2432,11 +2581,18 @@ export function AppView(props: { services: AppServices }): ReactElement {
       'data-needs-compile': String(needsCompile),
     },
     createElement(AppHeader, { services, route, current, typeCount: items.length }),
+    isModelGroupRoute(route)
+      ? createElement(ModelGroupTabs, { services, route })
+      : null,
     route === 'model'
       ? createElement(ModelPage, { services })
-      : route === 'run'
-        ? createElement(RunPage, { services, current })
-        : createElement(ResultsPage, { services }),
+      : route === 'params'
+        ? createElement(ParamsPage, { store: services.store })
+        : route === 'signals'
+          ? createElement(SignalsPage, { store: services.store })
+          : route === 'run'
+            ? createElement(RunPage, { services, current })
+            : createElement(ResultsPage, { services }),
   );
 }
 

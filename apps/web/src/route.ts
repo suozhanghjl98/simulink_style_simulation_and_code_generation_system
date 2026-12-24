@@ -1,10 +1,13 @@
 /**
- * 三个独立页面的路由：结果展示 / 仿真操作 / 建模。
+ * 页面路由：结果展示 / 仿真操作 / 建模（含全局参数、信号表子页）。
  *
  * 纯逻辑 + 可订阅 store；不依赖画布库、不接触 ModelDocument。
  * 用 hash 而非 Path，静态托管与单端口 demo 服务无需额外 rewrite 规则。
+ *
+ * 页头主导航只列 ROUTE_LINKS；建模分组的子页列在 MODEL_GROUP_TABS，
+ * 两者都是独立可直达的页面路由，互不混用。
  */
-export type PageRoute = 'model' | 'run' | 'results';
+export type PageRoute = 'model' | 'params' | 'signals' | 'run' | 'results';
 
 export interface RouteLink {
   id: PageRoute;
@@ -13,22 +16,45 @@ export interface RouteLink {
   hint: string;
 }
 
+/** 页头一级导航 */
 export const ROUTE_LINKS: readonly RouteLink[] = Object.freeze([
   { id: 'model', hash: '#/model', label: '建模', hint: '块库 / 画布 / 检查器' },
   { id: 'run', hash: '#/run', label: '仿真操作', hint: '编译 / 运行 / 参数' },
   { id: 'results', hash: '#/results', label: '结果展示', hint: '示波器 / 波形' },
 ]);
 
+/** 建模分组内的子页标签：页头不新增一级入口，但各有独立路由 */
+export const MODEL_GROUP_TABS: readonly RouteLink[] = Object.freeze([
+  { id: 'model', hash: '#/model', label: '画布', hint: '块库 / 画布 / 检查器' },
+  { id: 'params', hash: '#/params', label: '全局参数', hint: '全局参数表 / 类型 / 可调' },
+  { id: 'signals', hash: '#/signals', label: '信号表', hint: 'Signal Write 信号 / 类型 / 初值' },
+]);
+
 /** 未知或空 hash 一律落到建模页，保证首次打开就有可建模的画布 */
 export function resolveRoute(hash: string): PageRoute {
   const path = hash.replace(/^#\/?/, '').split(/[?&]/)[0] ?? '';
+  if (path.startsWith('params')) return 'params';
+  if (path.startsWith('signals')) return 'signals';
   if (path.startsWith('run')) return 'run';
   if (path.startsWith('results')) return 'results';
   return 'model';
 }
 
 export function routeHash(route: PageRoute): string {
-  return ROUTE_LINKS.find((link) => link.id === route)?.hash ?? '#/model';
+  for (const link of ROUTE_LINKS) {
+    if (link.id === route) return link.hash;
+  }
+  return MODEL_GROUP_TABS.find((tab) => tab.id === route)?.hash ?? '#/model';
+}
+
+/** 当前路由所属的页头一级入口（建模子页高亮「建模」） */
+export function primaryRouteOf(route: PageRoute): PageRoute {
+  return isModelGroupRoute(route) ? 'model' : route;
+}
+
+/** 路由是否属于建模分组（需要显示分组子页标签） */
+export function isModelGroupRoute(route: PageRoute): boolean {
+  return route === 'model' || route === 'params' || route === 'signals';
 }
 
 export interface RouteStore {

@@ -95,6 +95,7 @@ interface BlockCtx {
   block: ComponentBlock;
   constants: Record<string, number>;
   parameters: Readonly<Record<string, ResolvedParameter>>;
+  localParameterTypes: Readonly<Record<string, DataType>>;
   defaults: DefaultTypes;
   registry: FunctionRegistry;
 }
@@ -123,6 +124,8 @@ function maybeOf(expr: IRExpr, env: Env, ctx: BlockCtx): MaybeResult {
       }
       const param = ctx.parameters[expr.name];
       if (param) return { type: param.type, literal: value };
+      const localType = ctx.localParameterTypes[expr.name];
+      if (localType) return { type: localType, literal: value };
       return { type: untypedOf(value), literal: value };
     }
     case 'input': {
@@ -687,7 +690,14 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
   // 3) 前向传播（Compute 输出按表达式可能类型迭代到不动点）
   const blockCtx = new Map<string, BlockCtx>();
   for (const block of blocks) {
-    blockCtx.set(block.id, { block, constants: graph.constants, parameters, defaults, registry });
+    blockCtx.set(block.id, {
+      block,
+      constants: graph.constants,
+      parameters,
+      localParameterTypes: graph.localParameterTypes ?? {},
+      defaults,
+      registry,
+    });
   }
   const computeBlocks = blocks.filter((b) => b.type === 'Compute');
   for (let iter = 0; iter < 100; iter += 1) {

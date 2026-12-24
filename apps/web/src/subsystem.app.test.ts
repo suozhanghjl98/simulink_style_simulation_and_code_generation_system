@@ -390,8 +390,13 @@ describe('双击进入与诊断回映源作用域', () => {
       await act(async () => {
         app.modelUi.setState({ compile: 'failed', diagnostics: [innerDiag], activeDiagnostic: undefined });
       });
+      // 诊断列表在仿真操作页：切到运行页点击后应自动回到建模页并定位
+      await act(async () => {
+        app.route.set('run');
+      });
       expect(qAll('[data-testid="model-diagnostic-item"]')).toHaveLength(1);
       await fireClick(q('[data-testid="model-diagnostic-item"]'));
+      expect(app.route.get()).toBe('model');
       expect(app.getScopeStack()).toHaveLength(1);
       expect(app.getScopeStack()[0]).toMatchObject({ definitionId: 'sub-1', instanceId: 'Subsystem-1' });
       expect(q('[data-testid="scope-crumb-1"]')).not.toBeNull();
@@ -411,7 +416,11 @@ describe('双击进入与诊断回映源作用域', () => {
       await act(async () => {
         app.modelUi.setState({ compile: 'failed', diagnostics: [rootDiag], activeDiagnostic: undefined });
       });
+      await act(async () => {
+        app.route.set('run');
+      });
       await fireClick(q('[data-testid="model-diagnostic-item"]'));
+      expect(app.route.get()).toBe('model');
       expect(app.getScopeStack()).toHaveLength(0);
       expect(selectionStore.getState().selectedIds).toEqual(['Subsystem-1']);
       expect(app.adapter.getFocus().id).toBe('Subsystem-1');
