@@ -976,11 +976,15 @@ describe('P0 删除选中连线与检查器装配', () => {
       expect(selectionStore.getState().selectedEdgeIds).toEqual([]);
       expect((q('[data-testid="delete-selected-button"]') as HTMLButtonElement).disabled).toBe(true);
 
+      // 整批删除只占一步历史：一次撤销即恢复两条连线
       await act(async () => {
-        app.undo();
         app.undo();
       });
       expect(app.store.getDocument().semantic.lines).toHaveLength(2);
+      await act(async () => {
+        app.redo();
+      });
+      expect(app.store.getDocument().semantic.lines).toHaveLength(0);
     } finally {
       await dispose();
     }
@@ -1810,6 +1814,227 @@ describe('薄型节点几何契约（Goto / From / Inport / Outport）', () => {
       const nodeOf = (id: string) => app.store.getView()!.nodes!.find((n) => n.id === id)!;
       expect(nodeOf(first)).toMatchObject({ x: 40, y: 45, w: 120, h: 30 });
       expect(nodeOf(second)).toMatchObject({ x: 160, y: 45, w: 120, h: 30 });
+    } finally {
+      await dispose();
+    }
+  });
+});
+
+/* ---------------------- 多选整体编辑：整组删除 / 整组复制 ---------------------- */
+
+function groupDocFixture(): ModelDocument {
+  return {
+    schemaVersion: '0.2',
+    id: 'mdl_multi',
+    name: '多选整体编辑测试',
+    semantic: {
+      blocks: [
+        { id: 'c1', type: 'Compute', params: { body: 'def f(u):\n    return mul(u, 2)' } },
+        { id: 'i1', type: 'Integrator', params: { x0: 0 } },
+        { id: 'c2', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 'c1', port: 'y' }, to: { block: 'i1', port: 'dx/dt' } },
+        { id: 'l2', from: { block: 'i1', port: 'x' }, to: { block: 'c2', port: 'u' } },
+      ],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 }, probes: [] },
+    },
+    view: {
+      nodes: [
+        { id: 'c1', x: 40, y: 40, w: 160, h: 80, label: '主计算 c1', style: 'accent' },
+        { id: 'i1', x: 260, y: 40, w: 160, h: 80 },
+        { id: 'c2', x: 480, y: 40, w: 160, h: 80 },
+      ],
+      edges: [{ id: 'l1' }, { id: 'l2' }],
+      annotations: [],
+    },
+  };
+}
+
+describe('多选整体编辑：整组删除 / 整组复制（工具条与快捷键）', () => {
+  it('多选删除：工具条“删除选中”一步删除全部选中模块及其关联连线，一次撤销恢复整组', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(groupDocFixture()) });
+    try {
+      const before = structuredClone(app.store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection(['c1', 'i1']);
+      });
+      const deleteButton = q('[data-testid="delete-selected-button"]') as HTMLButtonElement;
+      expect(deleteButton.disabled).toBe(false);
+      await fireClick(deleteButton);
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks.map((block) => block.id)).toEqual(['c2']);
+      // c1/i1 的关联连线（l1、l2）一并删除
+      expect(doc.semantic.lines).toEqual([]);
+      expect(doc.view?.nodes?.map((node) => node.id)).toEqual(['c2']);
+      expect(doc.view?.edges ?? []).toEqual([]);
+      expect(selectionStore.getState().selectedIds).toEqual([]);
+      expect(app.store.getHistory().undo).toHaveLength(1);
+      expect(app.store.getHistory().redo).toHaveLength(0);
+
+      await act(async () => {
+        app.undo();
+      });
+      expect(app.store.getDocument()).toEqual(before);
+      await act(async () => {
+        app.redo();
+      });
+      expect(app.store.getDocument().semantic.blocks.map((block) => block.id)).toEqual(['c2']);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('多选 Delete / Backspace 键走同一批量删除：一次撤销恢复全部模块与连线', async () => {
+    const { app, dispose } = await mountApp({ store: createAppStore(groupDocFixture()) });
+    try {
+      const before = structuredClone(app.store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection(['c1', 'i1']);
+      });
+      const del = new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true });
+      await act(async () => {
+        window.dispatchEvent(del);
+      });
+      expect(del.defaultPrevented).toBe(true);
+      expect(app.store.getDocument().semantic.blocks.map((block) => block.id)).toEqual(['c2']);
+      expect(app.store.getDocument().semantic.lines).toEqual([]);
+      expect(app.store.getHistory().undo).toHaveLength(1);
+
+      await act(async () => {
+        app.undo();
+      });
+      expect(app.store.getDocument()).toEqual(before);
+      // Backspace 同样生效（输入框之外）
+      await act(async () => {
+        selectionStore.getState().setSelection(['c2']);
+      });
+      const backspace = new KeyboardEvent('keydown', {
+        key: 'Backspace',
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        window.dispatchEvent(backspace);
+      });
+      expect(backspace.defaultPrevented).toBe(true);
+      expect(app.store.getDocument().semantic.blocks.map((block) => block.id)).toEqual(['c1', 'i1']);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('多选复制：工具条“复制模块”整组复制（内部连线/相对位置/新 ID/新副本选中），一次撤销移除整组', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(groupDocFixture()) });
+    try {
+      const initial = structuredClone(app.store.getDocument());
+      await act(async () => {
+        selectionStore.getState().setSelection(['c1', 'i1']);
+      });
+      const duplicateButton = q('[data-testid="duplicate-button"]') as HTMLButtonElement;
+      expect(duplicateButton.disabled).toBe(false);
+      await fireClick(duplicateButton);
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks.map((block) => block.id)).toEqual([
+        'c1',
+        'i1',
+        'c2',
+        'Compute-1',
+        'Integrator-1',
+      ]);
+      // 仅内部连线 l1（c1→i1）随组复制；跨出选中集合的 l2 不复制
+      expect(doc.semantic.lines.map((line) => line.id)).toEqual(['l1', 'l2', 'line-1']);
+      const copied = doc.semantic.lines.find((line) => line.id === 'line-1')!;
+      expect(copied.from).toEqual({ block: 'Compute-1', port: 'y' });
+      expect(copied.to).toEqual({ block: 'Integrator-1', port: 'dx/dt' });
+      expect(doc.view?.edges?.some((edge) => edge.id === 'line-1')).toBe(true);
+      // 新副本全部被选中
+      expect(selectionStore.getState().selectedIds).toEqual(['Compute-1', 'Integrator-1']);
+      expect(selectionStore.getState().selectedEdgeIds).toEqual([]);
+      const nodeOf = (id: string) => doc.view!.nodes!.find((node) => node.id === id)!;
+      // 相对位置保持，且不与任何原块重叠/贴死（净距 ≥ 一格）
+      const deltaX = nodeOf('Compute-1').x - nodeOf('c1').x;
+      const deltaY = nodeOf('Compute-1').y - nodeOf('c1').y;
+      expect(nodeOf('Integrator-1').x - nodeOf('i1').x).toBe(deltaX);
+      expect(nodeOf('Integrator-1').y - nodeOf('i1').y).toBe(deltaY);
+      for (const id of ['Compute-1', 'Integrator-1']) {
+        const copy = nodeOf(id);
+        for (const origin of ['c1', 'i1', 'c2']) {
+          const rect = nodeOf(origin);
+          const apart =
+            copy.x + (copy.w ?? 160) + 20 <= rect.x ||
+            copy.x >= rect.x + (rect.w ?? 160) + 20 ||
+            copy.y + (copy.h ?? 80) + 20 <= rect.y ||
+            copy.y >= rect.y + (rect.h ?? 80) + 20;
+          expect(apart, `${id} 与 ${origin} 应保持网格净距`).toBe(true);
+        }
+      }
+      // 外观深拷贝：label 中旧 ID 替换为新 ID，params 独立
+      expect(nodeOf('Compute-1').label).toBe('主计算 Compute-1');
+      expect(nodeOf('Compute-1').style).toBe('accent');
+      // 整组复制只占一步历史
+      expect(app.store.getHistory().undo).toHaveLength(1);
+      await act(async () => {
+        app.undo();
+      });
+      expect(app.store.getDocument()).toEqual(initial);
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(3);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('多选 Ctrl+D 整组复制；未选中时不复制；随后一次撤销还原', async () => {
+    const { app, dispose } = await mountApp({ store: createAppStore(groupDocFixture()) });
+    try {
+      const initial = structuredClone(app.store.getDocument());
+      // 未选中：Ctrl+D 不产生任何变化
+      const idle = new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => {
+        window.dispatchEvent(idle);
+      });
+      expect(app.store.getDocument()).toEqual(initial);
+
+      await act(async () => {
+        selectionStore.getState().setSelection(['c1', 'i1']);
+      });
+      const ctrlD = new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => {
+        window.dispatchEvent(ctrlD);
+      });
+      expect(ctrlD.defaultPrevented).toBe(true);
+      const doc = app.store.getDocument();
+      expect(doc.semantic.blocks.map((block) => block.id)).toEqual([
+        'c1',
+        'i1',
+        'c2',
+        'Compute-1',
+        'Integrator-1',
+      ]);
+      expect(doc.semantic.lines.map((line) => line.id)).toEqual(['l1', 'l2', 'line-1']);
+      expect(selectionStore.getState().selectedIds).toEqual(['Compute-1', 'Integrator-1']);
+      expect(app.store.getHistory().undo).toHaveLength(1);
+
+      // 再按一次 Ctrl+D：复制当前选中的副本（相对位置/内部连线继续沿用），ID 递增
+      const again = new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => {
+        window.dispatchEvent(again);
+      });
+      const twice = app.store.getDocument();
+      expect(twice.semantic.blocks).toHaveLength(7);
+      expect(selectionStore.getState().selectedIds).toHaveLength(2);
+      expect(selectionStore.getState().selectedIds[0]).toBe('Compute-2');
+      expect(twice.semantic.lines.filter((line) => line.id.startsWith('line-'))).toHaveLength(2);
+
+      await act(async () => {
+        app.undo();
+      });
+      expect(app.store.getDocument().semantic.blocks).toHaveLength(5);
+      await act(async () => {
+        app.undo();
+      });
+      expect(app.store.getDocument()).toEqual(initial);
     } finally {
       await dispose();
     }

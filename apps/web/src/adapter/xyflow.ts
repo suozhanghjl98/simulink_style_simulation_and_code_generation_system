@@ -37,12 +37,11 @@ import {
   type OnEdgesChange,
   type OnNodesChange,
   type OnReconnect,
-  type OnSelectionChangeFunc,
   type ReactFlowInstance,
   type ReactFlowProps,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { CanvasModel, CanvasNode, PortSpec } from '@ode/contracts';
+import type { CanvasEdge, CanvasModel, CanvasNode, PortSpec } from '@ode/contracts';
 import {
   COMPACT_NODE_HEIGHT,
   DEFAULT_NODE_HEIGHT,
@@ -89,6 +88,8 @@ export interface FlowNodeData extends Record<string, unknown> {
   portLabelsVisible?: boolean;
   /** 是否薄型节点（Goto / From / Inport / Outport）：高 1.5 格、中心落在格线上 */
   thin?: boolean;
+  /** 右键拖动复制预览副本（不写入文档；仅本地 ghost 渲染） */
+  ghost?: boolean;
 }
 
 export interface FlowEdgeData extends Record<string, unknown> {
@@ -142,6 +143,7 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
   const focused = flow.focused === true;
   const focusedPort = focused ? flow.focusedPort : undefined;
   const dragInvalid = flow.dragInvalid === true;
+  const ghost = flow.ghost === true;
   // selector 给出的相对锚点为准，缺失时用同一纯函数从端口签名补齐
   const anchors: Record<string, Point> = {
     ...portAnchors(ports, flow.width, flow.height),
@@ -178,10 +180,11 @@ function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
       ...(thin ? { 'data-thin': 'true' } : {}),
       ...(focused ? { 'data-node-focused': 'true' } : {}),
       ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
+      ...(ghost ? { 'data-ghost': 'true' } : {}),
     },
     // 选中模块后显示缩放控制点；拖拽产生的尺寸/位置变化经 onNodesChange 写回 view
     createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
-      isVisible: selected === true,
+      isVisible: selected === true && !ghost,
       minWidth: RESIZE_MIN_WIDTH,
       minHeight: Math.max(
         resizeBaseHeight,
@@ -718,6 +721,138 @@ export function applyFlowDragPreview(
   });
 }
 
+/** 右键拖动复制预览用的合成节点/边 ID 前缀（仅本地渲染，不写入文档） */
+export const DUPLICATE_GHOST_PREFIX = '__duplicate_ghost__';
+
+export interface FlowRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * 框选命中：返回与 flow 矩形相交（部分包含即可）的节点 ID，顺序与 `canvas.nodes` 一致。
+ * 纯函数；矩形宽高非正时返回空数组。
+ */
+export function canvasNodesInRect(canvas: CanvasModel, rect: FlowRect): string[] {
+  if (!(rect.w > 0) || !(rect.h > 0)) return [];
+  const ids: string[] = [];
+  for (const node of canvas.nodes) {
+    const w = finite(node.w) ? node.w : DEFAULT_NODE_WIDTH;
+    const h = finite(node.h) ? node.h : DEFAULT_NODE_HEIGHT;
+    const overlaps =
+      node.x < rect.x + rect.w &&
+      node.x + w > rect.x &&
+      node.y < rect.y + rect.h &&
+      node.y + h > rect.y;
+    if (overlaps) ids.push(node.id);
+  }
+  return ids;
+}
+
+export interface DuplicateGhostPlan {
+  /** 原画布 + 预览副本节点 + 副本内部连线（用于派生 ghost 节点/边） */
+  readonly synthetic: CanvasModel;
+  readonly ghostNodeIds: readonly string[];
+  readonly ghostEdgeIds: readonly string[];
+  /** 副本落点是否满足与“移动”同口径的净距 + 严格可路由校验 */
+  readonly feasible: boolean;
+}
+
+/**
+ * 右键拖动复制的预览计划（纯函数）：
+ * - 副本保持原块几何并整体平移 `delta`（按网格量化），原块保持不动；
+ * - 选中块之间的内部连线一并复制为新 ghost 边（端点重映射到 ghost 节点）；
+ * - 可行性校验：把副本与副本内部连线加入合成画布，复用 `isCanvasMoveFeasible`
+ *   检查副本与所有原块/副本的净距（含原块占位，避免副本落回原块位置）及严格可路由。
+ */
+export function planDuplicateGhost(
+  canvas: CanvasModel,
+  sourceIds: readonly string[],
+  delta: { x: number; y: number },
+  grid: number = GRID_SIZE,
+): DuplicateGhostPlan | undefined {
+  const sourceSet = new Set(sourceIds.filter((id) => typeof id === 'string' && id.length > 0));
+  const originals = canvas.nodes.filter((node) => sourceSet.has(node.id));
+  if (originals.length === 0) return undefined;
+  const dx = quantizeToGrid(finite(delta.x) ? delta.x : 0, grid);
+  const dy = quantizeToGrid(finite(delta.y) ? delta.y : 0, grid);
+  const ghostId = (id: string): string => `${DUPLICATE_GHOST_PREFIX}${id}`;
+  const copies: CanvasNode[] = originals.map((node) => ({
+    ...node,
+    id: ghostId(node.id),
+    x: node.x + dx,
+    y: node.y + dy,
+  }));
+  const internalEdges = canvas.edges.filter(
+    (edge) => sourceSet.has(edge.source) && sourceSet.has(edge.target),
+  );
+  const ghostEdges: CanvasEdge[] = internalEdges.map((edge) => {
+    const { points: _points, ...rest } = edge;
+    void _points;
+    return {
+      ...rest,
+      id: `${DUPLICATE_GHOST_PREFIX}${edge.id}`,
+      source: ghostId(edge.source),
+      target: ghostId(edge.target),
+    };
+  });
+  const synthetic: CanvasModel = {
+    nodes: [...canvas.nodes, ...copies],
+    edges: [...canvas.edges, ...ghostEdges],
+  };
+  const patches: NodeGeometryPatch[] = copies.map((copy) => ({
+    id: copy.id,
+    x: copy.x,
+    y: copy.y,
+  }));
+  const feasible = isCanvasMoveFeasible(synthetic, patches, grid);
+  return {
+    synthetic,
+    ghostNodeIds: copies.map((copy) => copy.id),
+    ghostEdgeIds: ghostEdges.map((edge) => edge.id),
+    feasible,
+  };
+}
+
+/** 右键拖动：在选中模块上拖动 → 整组副本预览；在信号线上拖动 → 从原线源端拉新连线 */
+interface DuplicateRightGesture {
+  kind: 'duplicate';
+  startX: number;
+  startY: number;
+  nodeIds: string[];
+  moved: boolean;
+  delta: { x: number; y: number };
+  plan?: DuplicateGhostPlan;
+}
+
+interface ConnectRightGesture {
+  kind: 'connect';
+  startX: number;
+  startY: number;
+  edgeId: string;
+  source: string;
+  sourceHandle: string;
+  moved: boolean;
+  target?: { nodeId: string; handleId: string; handleEl: Element };
+}
+
+type RightGesture = DuplicateRightGesture | ConnectRightGesture;
+
+/** 左键空白处拖动框选（自实现，不依赖库的受控 select changes） */
+interface BoxGesture {
+  startX: number;
+  startY: number;
+  moved: boolean;
+  boxEl?: HTMLDivElement;
+}
+
+const RIGHT_DRAG_THRESHOLD = 4;
+const BOX_DRAG_THRESHOLD = 4;
+const NOTICE_DUPLICATE_INVALID = '目标位置不可用，未创建副本';
+const NOTICE_CONNECTION_EXISTS = '该连接已存在';
+
 /**
  * 创建库桥接。非 DOM 容器或缺 ResizeObserver 的环境（如 node 环境单测）
  * 自动退化为 headless：事件折叠与 selector 派生照常工作，只是不挂 React 树。
@@ -727,7 +862,9 @@ export function applyFlowDragPreview(
  *   target 节点的 in 端口（端口数据只来自 CanvasNode.ports）；
  * - 非法连接/非法改接仅经 onNotice 发提示，不产生 AdapterEvent（不写 store）；
  * - 每次拖拽在 onNodeDragStart 分配新 token，随该次 position change 透传 coalesce；
- * - 改接（onReconnect）把 oldEdge.id + 新 Connection 折成 reconnect 事件。
+ * - 改接（onReconnect）把 oldEdge.id + 新 Connection 折成 reconnect 事件；
+ * - 左键空白拖动自绘选择框并框选模块；右键在选中模块/信号线上拖动分别触发
+ *   整组副本预览（松手创建副本）与从原线源端拉新连线（松手连接到输入端口）。
  */
 export function createFlowBridge(
   onEvent: (event: AdapterEvent) => void,
@@ -745,6 +882,18 @@ export function createFlowBridge(
   let handledConnectionState: unknown;
   /** 当前非法拖动/缩放候选的本地预览；为空表示跟随最新合法 canvas */
   let dragPreviewPatches: NodeGeometryPatch[] | undefined;
+
+  /* ------------------- 本地交互状态（框选 / 右键拖动） ------------------- */
+  let hostElement: HTMLElement | undefined;
+  let spacePressed = false;
+  let suppressContextUntil = 0;
+  let suppressPaneClickUntil = 0;
+  let highlightedHandle: Element | undefined;
+  let previewSvg: SVGSVGElement | undefined;
+  let previewPath: SVGPathElement | undefined;
+  let selectionBoxEl: HTMLDivElement | undefined;
+  let rightGesture: RightGesture | undefined;
+  let boxGesture: BoxGesture | undefined;
 
   const notify = (message: string): void => {
     if (!onNotice) return;
@@ -945,21 +1094,23 @@ export function createFlowBridge(
     instance = next as unknown as ReactFlowInstance<FlowNode, FlowEdge>;
   };
 
-  const handleSelectionChange: OnSelectionChangeFunc<FlowNode, FlowEdge> = ({ nodes, edges }) => {
-    onEvent({
-      type: 'select',
-      ids: nodes.map((node) => node.id),
-      edgeIds: edges.map((edge) => edge.id),
-    });
-  };
+  // 选中语义全部由本桥显式折成 select 事件（节点/连线点击、组合键多选、空白框选），
+  // 不订阅库的 onSelectionChange：受控模式下库内部仍会按自己的规则（普通单选、Ctrl 前置、
+  // 不认识 Shift）维护一份选中态并回调，既会改变选中顺序，也会覆盖 Shift 追加多选的结果。
 
-  // 受控模式下库通过 onNodesChange/onEdgesChange 发出 select change（本适配层只处理几何/删除），
-  // 不会自行维护内部选中态；因此单击节点/连线/空白画布的选中语义必须由点击回调显式折成 select 事件，
-  // 再经 store 回写受控节点的 selected 属性，保证检查器/工具条/诊断聚焦与画布选中一致。
   const handleNodeClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeClick']> = (
-    _event,
+    event,
     node,
   ) => {
+    // Ctrl/Cmd/Shift 点击：切换多选（保留其余已选模块/连线）
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      const current = latestSelection.nodeIds;
+      const next = current.includes(node.id)
+        ? current.filter((id) => id !== node.id)
+        : [...current, node.id];
+      onEvent({ type: 'select', ids: next, edgeIds: [...latestSelection.edgeIds] });
+      return;
+    }
     onEvent({ type: 'select', ids: [node.id], edgeIds: [] });
   };
 
@@ -971,13 +1122,23 @@ export function createFlowBridge(
   };
 
   const handleEdgeClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onEdgeClick']> = (
-    _event,
+    event,
     edge,
   ) => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      const current = latestSelection.edgeIds;
+      const next = current.includes(edge.id)
+        ? current.filter((id) => id !== edge.id)
+        : [...current, edge.id];
+      onEvent({ type: 'select', ids: [...latestSelection.nodeIds], edgeIds: next });
+      return;
+    }
     onEvent({ type: 'select', ids: [], edgeIds: [edge.id] });
   };
 
   const handlePaneClick: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onPaneClick']> = () => {
+    // 框选/右键拖动结束后的瞬时 pane click 不覆盖刚写入的选中态
+    if (Date.now() < suppressPaneClickUntil) return;
     const current = latestSelection;
     if (current.nodeIds.length === 0 && current.edgeIds.length === 0) return;
     onEvent({ type: 'select', ids: [], edgeIds: [] });
@@ -986,16 +1147,116 @@ export function createFlowBridge(
   const handleIsValidConnection: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['isValidConnection']> =
     (connection) => connectionIsValid(connection);
 
+  /* ------------------------- 视图坐标与 DOM 工具 ------------------------- */
+
+  const ownerDocument = (): Document | undefined => {
+    const fromHost = hostElement?.ownerDocument;
+    if (fromHost) return fromHost;
+    return typeof document !== 'undefined' ? document : undefined;
+  };
+
+  const currentViewport = (): { x: number; y: number; zoom: number } => {
+    try {
+      const raw = instance?.getViewport();
+      if (raw && finite(raw.x) && finite(raw.y) && finite(raw.zoom) && raw.zoom > 0) {
+        return { x: raw.x, y: raw.y, zoom: raw.zoom };
+      }
+    } catch {
+      // 实例未就绪时使用默认视口
+    }
+    return { x: 0, y: 0, zoom: 1 };
+  };
+
+  const currentZoom = (): number => currentViewport().zoom;
+
+  const clientToFlow = (clientX: number, clientY: number): { x: number; y: number } | undefined => {
+    if (instance) {
+      try {
+        const position = instance.screenToFlowPosition({ x: clientX, y: clientY });
+        if (finite(position.x) && finite(position.y)) return position;
+      } catch {
+        // 回退到手工换算
+      }
+    }
+    if (!hostElement) return undefined;
+    const viewport = currentViewport();
+    const rect = hostElement.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - viewport.x) / viewport.zoom,
+      y: (clientY - rect.top - viewport.y) / viewport.zoom,
+    };
+  };
+
+  const clientToFlowDelta = (dx: number, dy: number): { x: number; y: number } => {
+    const zoom = currentZoom();
+    return { x: dx / zoom, y: dy / zoom };
+  };
+
+  const flowPointToClient = (x: number, y: number): { x: number; y: number } | undefined => {
+    if (!hostElement) return undefined;
+    const viewport = currentViewport();
+    const rect = hostElement.getBoundingClientRect();
+    return {
+      x: rect.left + x * viewport.zoom + viewport.x,
+      y: rect.top + y * viewport.zoom + viewport.y,
+    };
+  };
+
+  /** 右键复制预览副本（ghost 节点 + 副本内部连线）；非复制拖动期间返回空 */
+  const duplicateGhostOverlay = (): { nodes: FlowNode[]; edges: FlowEdge[] } => {
+    const gesture = rightGesture;
+    if (!gesture || gesture.kind !== 'duplicate' || !gesture.moved || !gesture.plan) {
+      return { nodes: [], edges: [] };
+    }
+    const plan = gesture.plan;
+    const ghostNodeSet = new Set(plan.ghostNodeIds);
+    const ghostEdgeSet = new Set(plan.ghostEdgeIds);
+    const nodes: FlowNode[] = toFlowNodes(plan.synthetic, latestSelection, latestFocus)
+      .filter((node) => ghostNodeSet.has(node.id))
+      .map((node) => ({
+        ...node,
+        className: 'ode-ghost-node',
+        selectable: false,
+        draggable: false,
+        connectable: false,
+        focusable: false,
+        zIndex: 1000,
+        data: {
+          ...node.data,
+          ghost: true,
+          ...(plan.feasible ? {} : { dragInvalid: true }),
+        },
+      }));
+    const edges: FlowEdge[] = toFlowEdges(plan.synthetic, latestSelection)
+      .filter((edge) => ghostEdgeSet.has(edge.id))
+      .map((edge) => {
+        const data = edge.data ?? { points: [] };
+        return {
+          ...edge,
+          className: 'ode-ghost-edge',
+          selectable: false,
+          focusable: false,
+          data: {
+            points: [],
+            ...(data.sourcePoint ? { sourcePoint: data.sourcePoint } : {}),
+            ...(data.targetPoint ? { targetPoint: data.targetPoint } : {}),
+          },
+        };
+      });
+    return { nodes, edges };
+  };
+
   const renderFlow = (): void => {
     if (!root) return;
     const baseNodes = toFlowNodes(latestCanvas, latestSelection, latestFocus);
     const nodes = applyFlowDragPreview(baseNodes, dragPreviewPatches);
     // 边始终按最新合法 canvas 派生：非法拖动预览期间连接线保持冻结不更新
     const edges = toFlowEdges(latestCanvas, latestSelection);
+    const ghost = duplicateGhostOverlay();
     root.render(
       createElement(Flow, {
-        nodes,
-        edges,
+        nodes: ghost.nodes.length > 0 ? [...nodes, ...ghost.nodes] : nodes,
+        edges: ghost.edges.length > 0 ? [...edges, ...ghost.edges] : edges,
         defaultEdges: edges,
         nodeTypes: NODE_TYPES,
         edgeTypes: EDGE_TYPES,
@@ -1015,13 +1276,457 @@ export function createFlowBridge(
         onPaneClick: handlePaneClick,
         isValidConnection: handleIsValidConnection,
         edgesReconnectable: true,
-        onSelectionChange: handleSelectionChange,
         snapToGrid: true,
         snapGrid: [GRID_SIZE, GRID_SIZE],
+        // 左键留给框选/拖拽：仅中键平移（空格+左键仍可平移）；右键拖动用于复制/拉线，不允许平移
+        panOnDrag: [1],
+        // 自带框选/删除键全部关闭：框选由桥内自绘实现（避免受控 select changes 的陈旧选中态），
+        // 删除由装配层全局 keydown 统一折成原子批量删除（避免与库内置删除重复触发）
+        selectionOnDrag: false,
+        selectionKeyCode: null,
+        deleteKeyCode: null,
         fitView: true,
         fitViewOptions: { padding: 0.12, maxZoom: 1 },
       }, GRID_BACKGROUND),
     );
+  };
+
+  /* ----------------------------- 左键空白框选 ----------------------------- */
+
+  const removeSelectionBox = (): void => {
+    if (selectionBoxEl) {
+      selectionBoxEl.remove();
+      selectionBoxEl = undefined;
+    }
+  };
+
+  /** 指针是否落在可开始框选的空白区域（画布内、非节点/连线/端口/面板） */
+  const isPaneDragTarget = (target: EventTarget | null): boolean => {
+    if (!target || typeof (target as Element).closest !== 'function') return false;
+    const element = target as Element;
+    if (!hostElement || !hostElement.contains(element)) return false;
+    if (!element.closest('.react-flow')) return false;
+    return (
+      element.closest(
+        '.react-flow__node, .react-flow__edge, .react-flow__handle, .react-flow__panel, ' +
+          '.react-flow__controls, .react-flow__minimap, .react-flow__connection, ' +
+          '.react-flow__resize-control, .react-flow__selection, .nopan, .nodrag, ' +
+          'input, textarea, select, button, a',
+      ) === null
+    );
+  };
+
+  const updateBoxGesture = (event: PointerEvent): void => {
+    const gesture = boxGesture;
+    if (!gesture) return;
+    if (!gesture.moved) {
+      if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) < BOX_DRAG_THRESHOLD) {
+        return;
+      }
+      gesture.moved = true;
+      const doc = ownerDocument();
+      if (doc?.body) {
+        const box = doc.createElement('div');
+        box.className = 'ode-selection-box';
+        box.setAttribute('data-testid', 'ode-selection-box');
+        box.setAttribute('aria-hidden', 'true');
+        doc.body.appendChild(box);
+        gesture.boxEl = box;
+        selectionBoxEl = box;
+      }
+    }
+    const el = gesture.boxEl;
+    if (!el) return;
+    el.style.left = `${Math.min(gesture.startX, event.clientX)}px`;
+    el.style.top = `${Math.min(gesture.startY, event.clientY)}px`;
+    el.style.width = `${Math.abs(event.clientX - gesture.startX)}px`;
+    el.style.height = `${Math.abs(event.clientY - gesture.startY)}px`;
+  };
+
+  const finishBoxGesture = (event: PointerEvent): void => {
+    const gesture = boxGesture;
+    if (!gesture) return;
+    boxGesture = undefined;
+    removeSelectionBox();
+    suppressPaneClickUntil = Date.now() + 300;
+    if (!gesture.moved) {
+      // 空白处单击：清空选中（与原 onPaneClick 语义一致）
+      if (latestSelection.nodeIds.length > 0 || latestSelection.edgeIds.length > 0) {
+        onEvent({ type: 'select', ids: [], edgeIds: [] });
+      }
+      return;
+    }
+    const left = Math.min(gesture.startX, event.clientX);
+    const top = Math.min(gesture.startY, event.clientY);
+    const right = Math.max(gesture.startX, event.clientX);
+    const bottom = Math.max(gesture.startY, event.clientY);
+    const a = clientToFlow(left, top);
+    const b = clientToFlow(right, bottom);
+    if (!a || !b) return;
+    const ids = canvasNodesInRect(latestCanvas, { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y });
+    const same =
+      ids.length === latestSelection.nodeIds.length &&
+      latestSelection.edgeIds.length === 0 &&
+      ids.every((id, index) => latestSelection.nodeIds[index] === id);
+    if (!same) onEvent({ type: 'select', ids, edgeIds: [] });
+  };
+
+  /* ------------------------- 右键拖动：复制 / 拉线 ------------------------- */
+
+  const clearHighlightedHandle = (): void => {
+    if (highlightedHandle) {
+      highlightedHandle.classList.remove('ode-port-drop-target');
+      highlightedHandle = undefined;
+    }
+  };
+
+  const removeConnectPreview = (): void => {
+    if (previewSvg) {
+      previewSvg.remove();
+      previewSvg = undefined;
+      previewPath = undefined;
+    }
+  };
+
+  const ensureConnectPreview = (): SVGSVGElement | undefined => {
+    const doc = ownerDocument();
+    if (!doc?.body) return undefined;
+    if (previewSvg && previewSvg.isConnected) return previewSvg;
+    const svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'ode-right-connect-preview');
+    svg.setAttribute('width', '100%');
+    svg.setAttribute('height', '100%');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('class', 'ode-right-connect-preview-path');
+    svg.appendChild(path);
+    doc.body.appendChild(svg);
+    previewSvg = svg;
+    previewPath = path;
+    return svg;
+  };
+
+  const cancelRightGesture = (): void => {
+    if (!rightGesture) return;
+    rightGesture = undefined;
+    clearHighlightedHandle();
+    removeConnectPreview();
+    suppressContextUntil = 0;
+    renderFlow();
+  };
+
+  /**
+   * 右键按下：
+   * - 已选中的模块 → 整组复制拖动（未选中节点不触发，保持现有选择不变）；
+   * - 信号线 → 从原线 source 端拉出一条新连接预览。
+   */
+  const handleRightPointerDown = (event: PointerEvent): void => {
+    const target = event.target as Element | null;
+    if (!target || typeof target.closest !== 'function') return;
+    const nodeEl = target.closest('.react-flow__node');
+    if (nodeEl) {
+      const nodeId = nodeEl.getAttribute('data-id') ?? '';
+      if (!nodeId || nodeId.startsWith(DUPLICATE_GHOST_PREFIX)) return;
+      if (!latestSelection.nodeIds.includes(nodeId)) return;
+      rightGesture = {
+        kind: 'duplicate',
+        startX: event.clientX,
+        startY: event.clientY,
+        nodeIds: [...latestSelection.nodeIds],
+        moved: false,
+        delta: { x: 0, y: 0 },
+      };
+      suppressContextUntil = Date.now() + 1000;
+      return;
+    }
+    const edgeEl = target.closest('.react-flow__edge');
+    const edgeId = edgeEl?.getAttribute('data-id') ?? '';
+    if (!edgeId) return;
+    const edge = latestCanvas.edges.find((item) => item.id === edgeId);
+    if (!edge) return;
+    const sourceNode = latestCanvas.nodes.find((node) => node.id === edge.source);
+    const sourceHandle =
+      edge.sourceHandle ?? sourceNode?.ports.find((port) => port.direction === 'out')?.name;
+    if (!sourceNode || !sourceHandle) return;
+    rightGesture = {
+      kind: 'connect',
+      startX: event.clientX,
+      startY: event.clientY,
+      edgeId,
+      source: edge.source,
+      sourceHandle,
+      moved: false,
+    };
+    suppressContextUntil = Date.now() + 1000;
+  };
+
+  const updateDuplicateGesture = (gesture: DuplicateRightGesture, event: PointerEvent): void => {
+    const flowDelta = clientToFlowDelta(event.clientX - gesture.startX, event.clientY - gesture.startY);
+    gesture.delta = {
+      x: quantizeToGrid(flowDelta.x),
+      y: quantizeToGrid(flowDelta.y),
+    };
+    gesture.plan = planDuplicateGhost(latestCanvas, gesture.nodeIds, gesture.delta);
+    renderFlow();
+  };
+
+  const updateConnectGesture = (gesture: ConnectRightGesture, event: PointerEvent): void => {
+    const doc = ownerDocument();
+    // 命中检测：仅接受与当前画布端口方向合法（in 端口）的 handle
+    let nextTarget: ConnectRightGesture['target'];
+    const element = doc?.elementFromPoint(event.clientX, event.clientY);
+    const handleEl =
+      element && typeof element.closest === 'function'
+        ? element.closest('.react-flow__handle')
+        : null;
+    if (handleEl && hostElement?.contains(handleEl)) {
+      const nodeEl = handleEl.closest('.react-flow__node');
+      const nodeId = nodeEl?.getAttribute('data-id') ?? '';
+      const handleId =
+        handleEl.getAttribute('data-handleid') ?? handleEl.getAttribute('data-handle') ?? '';
+      if (
+        nodeId &&
+        handleId &&
+        isValidFlowConnection(latestCanvas, {
+          source: gesture.source,
+          sourceHandle: gesture.sourceHandle,
+          target: nodeId,
+          targetHandle: handleId,
+        })
+      ) {
+        nextTarget = { nodeId, handleId, handleEl };
+      }
+    }
+    gesture.target = nextTarget;
+    if (highlightedHandle !== nextTarget?.handleEl) {
+      clearHighlightedHandle();
+      if (nextTarget) {
+        nextTarget.handleEl.classList.add('ode-port-drop-target');
+        highlightedHandle = nextTarget.handleEl;
+      }
+    }
+    // 预览线：从原线 source 端锚点出发的正交折线；悬停合法输入端口时吸附到端口中心
+    const sourceNode = latestCanvas.nodes.find((node) => node.id === gesture.source);
+    if (!sourceNode) return;
+    const nodeW = sourceNode.w ?? DEFAULT_NODE_WIDTH;
+    const nodeH = sourceNode.h ?? DEFAULT_NODE_HEIGHT;
+    const anchors = portAnchors(sourceNode.ports, nodeW, nodeH);
+    const anchor = anchors[gesture.sourceHandle] ?? { x: nodeW, y: nodeH / 2 };
+    const start = flowPointToClient(sourceNode.x + anchor.x, sourceNode.y + anchor.y);
+    if (!start) return;
+    let end = { x: event.clientX, y: event.clientY };
+    if (nextTarget) {
+      const rect = nextTarget.handleEl.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        end = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      }
+    }
+    const svg = ensureConnectPreview();
+    if (!svg || !previewPath) return;
+    const lead = start.x + Math.max(12, 20 * currentZoom());
+    previewPath.setAttribute(
+      'd',
+      `M ${start.x} ${start.y} H ${lead} V ${end.y} H ${end.x}`,
+    );
+    svg.setAttribute(
+      'data-target',
+      nextTarget ? `${nextTarget.nodeId}:${nextTarget.handleId}` : '',
+    );
+  };
+
+  const finishRightGesture = (event: PointerEvent): void => {
+    const gesture = rightGesture;
+    if (!gesture) return;
+    rightGesture = undefined;
+    clearHighlightedHandle();
+    removeConnectPreview();
+    if (!gesture.moved) {
+      suppressContextUntil = 0;
+      return;
+    }
+    // 右键拖动结束：阻止随后的 contextmenu / pane click 干扰
+    suppressContextUntil = Date.now() + 500;
+    suppressPaneClickUntil = Date.now() + 300;
+    if (gesture.kind === 'duplicate') {
+      const plan = gesture.plan;
+      if (plan && plan.feasible) {
+        onEvent({
+          type: 'duplicate-blocks',
+          ids: [...gesture.nodeIds],
+          delta: { x: gesture.delta.x, y: gesture.delta.y },
+        });
+      } else {
+        // 非法落点（重叠 / 严格路由不可行）：不落库，给出提示
+        notify(NOTICE_DUPLICATE_INVALID);
+      }
+      renderFlow();
+      return;
+    }
+    const target = gesture.target;
+    if (target) {
+      const duplicate = latestCanvas.edges.some(
+        (edge) =>
+          edge.source === gesture.source &&
+          (edge.sourceHandle ?? null) === gesture.sourceHandle &&
+          edge.target === target.nodeId &&
+          (edge.targetHandle ?? null) === target.handleId,
+      );
+      if (duplicate) {
+        notify(NOTICE_CONNECTION_EXISTS);
+        return;
+      }
+      onEvent({
+        type: 'connect',
+        connection: {
+          source: gesture.source,
+          sourceHandle: gesture.sourceHandle,
+          target: target.nodeId,
+          targetHandle: target.handleId,
+        },
+      });
+      return;
+    }
+    // 松手在空白处：静默取消；落在端口/模块上：沿用既有非法连接提示
+    const element = ownerDocument()?.elementFromPoint(event.clientX, event.clientY);
+    if (
+      element &&
+      typeof element.closest === 'function' &&
+      element.closest('.react-flow__handle, .react-flow__node')
+    ) {
+      notify(INVALID_CONNECTION_NOTICE);
+    }
+  };
+
+  /* ------------------------------ window 监听 ------------------------------ */
+
+  const handleHostPointerDown = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
+    if (event.button === 2) {
+      if (rightGesture || boxGesture) return;
+      handleRightPointerDown(event);
+      return;
+    }
+    if (event.button === 0) {
+      // 右键手势期间不框选；按住空格时左键交给库平移
+      if (rightGesture || boxGesture || spacePressed) return;
+      if (!isPaneDragTarget(event.target)) return;
+      boxGesture = { startX: event.clientX, startY: event.clientY, moved: false };
+    }
+  };
+
+  const handleWindowPointerMove = (event: PointerEvent): void => {
+    if (boxGesture) {
+      updateBoxGesture(event);
+      return;
+    }
+    const gesture = rightGesture;
+    if (!gesture) return;
+    if (!gesture.moved) {
+      if (
+        Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <
+        RIGHT_DRAG_THRESHOLD
+      ) {
+        return;
+      }
+      gesture.moved = true;
+    }
+    if (gesture.kind === 'duplicate') updateDuplicateGesture(gesture, event);
+    else updateConnectGesture(gesture, event);
+  };
+
+  const handleWindowPointerUp = (event: PointerEvent): void => {
+    if (boxGesture) {
+      if (event.button === 0) finishBoxGesture(event);
+      return;
+    }
+    if (rightGesture && event.button === 2) finishRightGesture(event);
+  };
+
+  const handleWindowPointerCancel = (): void => {
+    if (boxGesture) {
+      boxGesture = undefined;
+      removeSelectionBox();
+    }
+    cancelRightGesture();
+  };
+
+  const handleWindowContextMenu = (event: MouseEvent): void => {
+    if (rightGesture || Date.now() <= suppressContextUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  const handleWindowKeyDown = (event: KeyboardEvent): void => {
+    if (event.code === 'Space' || event.key === ' ') spacePressed = true;
+    if (event.key === 'Escape' && rightGesture) {
+      event.preventDefault();
+      cancelRightGesture();
+      suppressContextUntil = Date.now() + 300;
+    }
+  };
+
+  const handleWindowKeyUp = (event: KeyboardEvent): void => {
+    if (event.code === 'Space' || event.key === ' ') spacePressed = false;
+  };
+
+  const handleWindowBlur = (): void => {
+    spacePressed = false;
+    if (boxGesture) {
+      boxGesture = undefined;
+      removeSelectionBox();
+    }
+    cancelRightGesture();
+  };
+
+  let listenerWindow: Window | undefined;
+
+  const detachDomListeners = (): void => {
+    if (hostElement) {
+      hostElement.removeEventListener('pointerdown', handleHostPointerDown as EventListener, true);
+    }
+    if (listenerWindow) {
+      listenerWindow.removeEventListener('pointermove', handleWindowPointerMove as EventListener, true);
+      listenerWindow.removeEventListener('pointerup', handleWindowPointerUp as EventListener, true);
+      listenerWindow.removeEventListener('pointercancel', handleWindowPointerCancel as EventListener, true);
+      listenerWindow.removeEventListener('contextmenu', handleWindowContextMenu as EventListener, true);
+      listenerWindow.removeEventListener('keydown', handleWindowKeyDown as EventListener, true);
+      listenerWindow.removeEventListener('keyup', handleWindowKeyUp as EventListener, true);
+      listenerWindow.removeEventListener('blur', handleWindowBlur);
+    }
+    listenerWindow = undefined;
+  };
+
+  const resetLocalInteractions = (): void => {
+    detachDomListeners();
+    hostElement = undefined;
+    spacePressed = false;
+    suppressContextUntil = 0;
+    suppressPaneClickUntil = 0;
+    clearHighlightedHandle();
+    removeConnectPreview();
+    removeSelectionBox();
+    rightGesture = undefined;
+    boxGesture = undefined;
+    dragPreviewPatches = undefined;
+  };
+
+  const attachDomListeners = (host: HTMLElement): void => {
+    resetLocalInteractions();
+    hostElement = host;
+    const view =
+      host.ownerDocument?.defaultView ?? (typeof window !== 'undefined' ? window : undefined);
+    host.addEventListener('pointerdown', handleHostPointerDown as EventListener, true);
+    listenerWindow = view ?? undefined;
+    if (view) {
+      view.addEventListener('pointermove', handleWindowPointerMove as EventListener, true);
+      view.addEventListener('pointerup', handleWindowPointerUp as EventListener, true);
+      view.addEventListener('pointercancel', handleWindowPointerCancel as EventListener, true);
+      view.addEventListener('contextmenu', handleWindowContextMenu as EventListener, true);
+      view.addEventListener('keydown', handleWindowKeyDown as EventListener, true);
+      view.addEventListener('keyup', handleWindowKeyUp as EventListener, true);
+      view.addEventListener('blur', handleWindowBlur);
+    }
   };
 
   return {
@@ -1033,6 +1738,7 @@ export function createFlowBridge(
       } catch {
         root = undefined;
       }
+      if (root) attachDomListeners(container as HTMLElement);
     },
     update(canvas: CanvasModel, selection: CanvasSelection, focus?: FlowFocus): void {
       latestCanvas = canvas;
@@ -1066,6 +1772,7 @@ export function createFlowBridge(
       }
     },
     destroy(): void {
+      resetLocalInteractions();
       if (root) {
         root.unmount();
         root = undefined;
@@ -1078,7 +1785,6 @@ export function createFlowBridge(
       resizing = false;
       reconnecting = false;
       handledConnectionState = undefined;
-      dragPreviewPatches = undefined;
     },
     isMounted(): boolean {
       return root !== undefined;

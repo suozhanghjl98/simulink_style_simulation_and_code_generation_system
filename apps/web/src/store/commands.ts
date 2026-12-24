@@ -70,7 +70,13 @@ export function isSelectionCommand(cmd: Command): boolean {
   return cmd.kind === 'select';
 }
 
-const BOTH_ONLY_KINDS = new Set(['pack-subsystem', 'unpack-subsystem', 'clone-subsystem']);
+const BOTH_ONLY_KINDS = new Set([
+  'pack-subsystem',
+  'unpack-subsystem',
+  'clone-subsystem',
+  'remove-blocks',
+  'duplicate-blocks',
+]);
 
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
 export function assertKindTarget(cmd: Command): void {
@@ -583,6 +589,78 @@ function noop(): void {
   // 无作用域或非法目标：静默不写
 }
 
+/**
+ * 单个块的级联删除（remove-block / remove-blocks 共用）：
+ * 语义块 + 其入/出连线、视图节点 + 关联视图边；Subsystem 实例同步删除其定义树，
+ * 接口标签同步删除父级实例上引用该端口的连线。
+ */
+function removeBlockCascade(
+  draft: Draft<ModelDocument>,
+  scope: ScopeAccess,
+  id: string,
+  sem: boolean,
+  view: boolean,
+): void {
+  const blockIndex = findBlockIndex(scope.blocks, id);
+  const removedBlock = blockIndex >= 0 ? scope.blocks[blockIndex] : undefined;
+  const lineIds = scope.lines
+    .filter((line) => line.from.block === id || line.to.block === id)
+    .map((line) => line.id);
+  const removedEdgeIds = new Set<string>([id, ...lineIds]);
+
+  if (sem) {
+    if (blockIndex >= 0) scope.blocks.splice(blockIndex, 1);
+    for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+      const line = scope.lines[i];
+      if (line.from.block === id || line.to.block === id) scope.lines.splice(i, 1);
+    }
+    if (removedBlock) {
+      const params = isRecordLike(removedBlock.params) ? removedBlock.params : {};
+      const type = String(removedBlock.type);
+      // 删除 Subsystem 实例：同步删除其定义（含嵌套定义）与 view.subsystems，可一次撤销恢复
+      if (type === 'Subsystem' && typeof params.definition === 'string') {
+        const defIds = collectDefinitionClosure(draft, params.definition);
+        const defs = writableRecord(draft.semantic).subsystems as Rec | undefined;
+        if (defs) {
+          for (const defId of defIds) delete defs[defId];
+        }
+        if (view && draft.view?.subsystems) {
+          const subViews = draft.view.subsystems as Rec;
+          for (const defId of defIds) delete subViews[defId];
+        }
+      }
+      // 删除接口标签：同步删除父级实例上引用该端口的连线与视图折点
+      if ((type === 'Inport' || type === 'Outport') && scope.defId) {
+        const labelName = portLabelName(removedBlock as unknown as SemanticBlock);
+        const labelPort = type === 'Inport' ? INPORT_OUTPUT_PORT : OUTPORT_INPUT_PORT;
+        void labelPort;
+        for (const { scope: parent, instance } of instancesOfDefinition(draft, scope.defId)) {
+          if (parent.defId === scope.defId) continue;
+          const removed = new Set<string>();
+          for (let i = parent.lines.length - 1; i >= 0; i -= 1) {
+            const line = parent.lines[i];
+            const touchesFrom = line.from.block === instance.id && line.from.port === labelName;
+            const touchesTo = line.to.block === instance.id && line.to.port === labelName;
+            if (touchesFrom || touchesTo) {
+              removed.add(line.id);
+              parent.lines.splice(i, 1);
+            }
+          }
+          if (parent.view && removed.size > 0) {
+            removeEdgeIds(parent.view, removed);
+          }
+        }
+      }
+    }
+  }
+  if (view) {
+    const v = scope.view();
+    const index = viewNodeIndex(v, id);
+    if (index >= 0) v.nodes!.splice(index, 1);
+    removeEdgeIds(v, removedEdgeIds);
+  }
+}
+
 /** 单条 Command 的 Immer recipe；不直接触碰历史与哈希 */
 export function commandRecipe(cmd: Command): CommandRecipe {
   return (draft) => {
@@ -628,63 +706,142 @@ export function commandRecipe(cmd: Command): CommandRecipe {
       }
       case 'remove-block': {
         const id = stringField(payload, 'id', 'blockId') ?? '';
-        const blockIndex = findBlockIndex(scope.blocks, id);
-        const removedBlock = blockIndex >= 0 ? scope.blocks[blockIndex] : undefined;
-        const lineIds = scope.lines
-          .filter((line) => line.from.block === id || line.to.block === id)
-          .map((line) => line.id);
-        const removedEdgeIds = new Set<string>([id, ...lineIds]);
-
-        if (sem) {
-          if (blockIndex >= 0) scope.blocks.splice(blockIndex, 1);
-          for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
-            const line = scope.lines[i];
-            if (line.from.block === id || line.to.block === id) scope.lines.splice(i, 1);
-          }
-          if (removedBlock) {
-            const params = isRecordLike(removedBlock.params) ? removedBlock.params : {};
-            const type = String(removedBlock.type);
-            // 删除 Subsystem 实例：同步删除其定义（含嵌套定义）与 view.subsystems，可一次撤销恢复
-            if (type === 'Subsystem' && typeof params.definition === 'string') {
-              const defIds = collectDefinitionClosure(draft, params.definition);
-              const defs = writableRecord(draft.semantic).subsystems as Rec | undefined;
-              if (defs) {
-                for (const defId of defIds) delete defs[defId];
-              }
-              if (view && draft.view?.subsystems) {
-                const subViews = draft.view.subsystems as Rec;
-                for (const defId of defIds) delete subViews[defId];
-              }
-            }
-            // 删除接口标签：同步删除父级实例上引用该端口的连线与视图折点
-            if ((type === 'Inport' || type === 'Outport') && scope.defId) {
-              const labelName = portLabelName(removedBlock as unknown as SemanticBlock);
-              const labelPort = type === 'Inport' ? INPORT_OUTPUT_PORT : OUTPORT_INPUT_PORT;
-              void labelPort;
-              for (const { scope: parent, instance } of instancesOfDefinition(draft, scope.defId)) {
-                if (parent.defId === scope.defId) continue;
-                const removed = new Set<string>();
-                for (let i = parent.lines.length - 1; i >= 0; i -= 1) {
-                  const line = parent.lines[i];
-                  const touchesFrom = line.from.block === instance.id && line.from.port === labelName;
-                  const touchesTo = line.to.block === instance.id && line.to.port === labelName;
-                  if (touchesFrom || touchesTo) {
-                    removed.add(line.id);
-                    parent.lines.splice(i, 1);
-                  }
-                }
-                if (parent.view && removed.size > 0) {
-                  removeEdgeIds(parent.view, removed);
-                }
-              }
+        removeBlockCascade(draft, scope, id, sem, view);
+        break;
+      }
+      case 'remove-blocks': {
+        // 原子批量删除：所有选中模块（连同其连线）与显式选中的连线在同一个 recipe 内完成，
+        // 只产生一组 patches → 整批操作一步撤销/重做。
+        const blockIds = asArray(payload.ids).filter(
+          (value): value is string => typeof value === 'string' && value.length > 0,
+        );
+        for (const id of blockIds) removeBlockCascade(draft, scope, id, sem, view);
+        const edgeIds = new Set(
+          asArray(payload.edgeIds).filter(
+            (value): value is string => typeof value === 'string' && value.length > 0,
+          ),
+        );
+        if (edgeIds.size > 0) {
+          if (sem) {
+            for (let i = scope.lines.length - 1; i >= 0; i -= 1) {
+              if (edgeIds.has(scope.lines[i].id)) scope.lines.splice(i, 1);
             }
           }
+          if (view) removeEdgeIds(scope.view(), edgeIds);
         }
-        if (view) {
-          const v = scope.view();
-          const index = viewNodeIndex(v, id);
-          if (index >= 0) v.nodes!.splice(index, 1);
-          removeEdgeIds(v, removedEdgeIds);
+        break;
+      }
+      case 'duplicate-blocks': {
+        // 原子批量复制：按复制计划逐个写入新块（深拷贝 params；Subsystem 独立定义树）与
+        // 视图节点，再写入内部连线与视图边；新 ID 来自计划（全局唯一）。
+        if (!sem || !view) break;
+        const rawBlocks = asArray(payload.blocks);
+        const semanticRec = writableRecord(draft.semantic);
+        const created = new Set<string>();
+        // 视图惰性 ensure：全部候选都被跳过时不触碰 view（不产生 annotations 等空 patch）
+        let viewRef: WritableView | undefined;
+        const peekView = (): View | undefined =>
+          scope.defId
+            ? (draft.view?.subsystems as Record<string, View> | undefined)?.[scope.defId]
+            : (draft.view as View | undefined);
+        for (const raw of rawBlocks) {
+          const item = asRecord(raw);
+          if (!item) continue;
+          const sourceId = stringField(item, 'sourceId') ?? '';
+          const newId = stringField(item, 'id') ?? '';
+          const node = recordField(item, 'node');
+          if (!sourceId || !newId || !node || created.has(newId)) continue;
+          // 新 ID 不得与当前作用域已有块/视图节点冲突（防御性校验，计划本应保证）
+          if (scope.blocks.some((block) => block.id === newId)) continue;
+          if ((peekView()?.nodes ?? []).some((viewNode) => viewNode.id === newId)) continue;
+          const source = scope.blocks.find((block) => block.id === sourceId);
+          if (!source) continue;
+          const params = cloneValue(isRecordLike(source.params) ? source.params : {});
+          if (String(source.type) === 'Subsystem') {
+            const oldDefId = typeof params.definition === 'string' ? params.definition : '';
+            const defsAny = semanticRec.subsystems;
+            const hasDef =
+              oldDefId.length > 0 && isRecordLike(defsAny) && isRecordLike((defsAny as Rec)[oldDefId]);
+            if (!hasDef) continue;
+            if (!isRecordLike(semanticRec.subsystems)) semanticRec.subsystems = {};
+            const defs = semanticRec.subsystems as Record<string, SubsystemDef>;
+            let n = 1;
+            while (defs[`sub-${String(n)}`]) n += 1;
+            const newDefId = `sub-${String(n)}`;
+            // 复制品必须拥有独立定义树（P0 每个定义只属于一个实例），嵌套定义一并重映射
+            const cloned = cloneDefinitionTree(draft, oldDefId, newId, newDefId);
+            if (!cloned) continue;
+            for (const [defId, def] of Object.entries(cloned.defs)) defs[defId] = def;
+            const rootView = ensureRootView(draft);
+            if (!rootView.subsystems) rootView.subsystems = {};
+            const subViews = rootView.subsystems as Record<string, View>;
+            for (const [defId, defView] of Object.entries(cloned.views)) subViews[defId] = defView;
+            params.definition = newDefId;
+          }
+          scope.blocks.push({
+            id: newId,
+            type: source.type,
+            params: params as BlockDraft['params'],
+          });
+          created.add(newId);
+          const w = asNumber(node.w);
+          const h = asNumber(node.h);
+          const label = stringField(node, 'label');
+          const style = stringField(node, 'style');
+          const icon = stringField(node, 'icon');
+          viewRef ??= scope.view();
+          viewRef.nodes!.push({
+            id: newId,
+            x: asNumber(node.x) ?? 0,
+            y: asNumber(node.y) ?? 0,
+            ...(w !== undefined ? { w: Math.max(GRID, w) } : {}),
+            ...(h !== undefined ? { h: Math.max(GRID, h) } : {}),
+            ...(label !== undefined ? { label } : {}),
+            ...(style !== undefined ? { style } : {}),
+            ...(icon !== undefined ? { icon } : {}),
+            ...(typeof node.collapsed === 'boolean' ? { collapsed: node.collapsed } : {}),
+            ...(typeof node.portLabelsVisible === 'boolean'
+              ? { portLabelsVisible: node.portLabelsVisible }
+              : {}),
+          });
+        }
+        if (created.size === 0) break;
+        const targetView = viewRef ?? scope.view();
+        const usedLineIds = new Set<string>();
+        for (const line of scope.lines) usedLineIds.add(line.id);
+        for (const edge of targetView.edges ?? []) usedLineIds.add(edge.id);
+        for (const raw of asArray(payload.lines)) {
+          const item = asRecord(raw);
+          if (!item) continue;
+          const from = recordField(item, 'from');
+          const to = recordField(item, 'to');
+          const fromBlock = stringField(from ?? {}, 'block') ?? '';
+          const toBlock = stringField(to ?? {}, 'block') ?? '';
+          const fromPort = stringField(from ?? {}, 'port') ?? '';
+          const toPort = stringField(to ?? {}, 'port') ?? '';
+          if (!fromBlock || !toBlock || !fromPort || !toPort) continue;
+          if (!created.has(fromBlock) || !created.has(toBlock)) continue;
+          const requested = stringField(item, 'id');
+          const lineId =
+            requested !== undefined && requested.length > 0 && !usedLineIds.has(requested)
+              ? requested
+              : uniqueLineId(usedLineIds, 'line');
+          usedLineIds.add(lineId);
+          const nextLine: Rec = {
+            id: lineId,
+            from: { block: fromBlock, port: fromPort },
+            to: { block: toBlock, port: toPort },
+          };
+          const valueType = stringField(item, 'type');
+          const dimension = asNumber(item.dimension);
+          const signal = stringField(item, 'signal');
+          if (valueType !== undefined) nextLine.type = valueType;
+          if (dimension !== undefined) nextLine.dimension = dimension;
+          if (signal !== undefined) nextLine.signal = signal;
+          scope.lines.push(nextLine as unknown as LineDraft);
+          if (!(targetView.edges ?? []).some((edge) => edge.id === lineId)) {
+            targetView.edges!.push({ id: lineId });
+          }
         }
         break;
       }

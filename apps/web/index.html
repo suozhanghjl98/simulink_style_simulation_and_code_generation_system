@@ -199,6 +199,30 @@
         position: absolute; inset: 0; z-index: 4; pointer-events: none;
         background: rgba(217, 48, 37, .36);
       }
+      /* 左键空白处拖动框选：半透明选择框（跟随指针，不拦截事件） */
+      .ode-selection-box {
+        position: fixed; z-index: 9990; pointer-events: none; box-sizing: border-box;
+        border: 1px solid #4b83d6; background: rgba(75, 131, 214, .12);
+      }
+      /* 右键在信号线上拖动拉出新连接时的跟随预览线（正交折线，悬停合法输入端口时高亮该端口） */
+      .ode-right-connect-preview {
+        position: fixed; left: 0; top: 0; width: 100vw; height: 100vh;
+        z-index: 9991; pointer-events: none; overflow: visible;
+      }
+      .ode-right-connect-preview-path {
+        fill: none; stroke: #6b83ad; stroke-width: 1.8; stroke-dasharray: 6 4;
+      }
+      .react-flow__handle.ode-port-drop-target {
+        background: #2f6fd6;
+        box-shadow: 0 0 0 4px rgba(75, 131, 214, .32);
+      }
+      /* 右键拖动复制预览：半透明虚线 ghost 节点（不拦截指针；非法落点沿用红色覆盖层） */
+      .react-flow__node.ode-ghost-node { pointer-events: none; opacity: .62; z-index: 1000 !important; }
+      .ode-block[data-ghost="true"] { border-style: dashed; box-shadow: none; }
+      .ode-block[data-ghost="true"][data-block-type="Goto"],
+      .ode-block[data-ghost="true"][data-block-type="From"] { border: 0; }
+      .react-flow__edge.ode-ghost-edge { pointer-events: none; opacity: .55; }
+      .react-flow__edge.ode-ghost-edge .react-flow__edge-path { stroke-dasharray: 6 4; }
       .ode-block[data-block-type="Integrator"] { background: #eaf3ff; border-color: #4b83d6; }
       .ode-block[data-block-type="UnitDelay"] { background: #f0ecff; border-color: #8b6fd6; }
       .ode-block[data-block-type="ZOH"] { background: #fff4e6; border-color: #dda24b; }

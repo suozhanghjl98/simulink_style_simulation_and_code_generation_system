@@ -20,6 +20,13 @@ export {
   isValidConnection,
   nextLineId,
 } from './events';
+export { buildDuplicatePlan } from './duplicatePlan';
+export type {
+  DuplicatePlan,
+  DuplicatePlanBlock,
+  DuplicatePlanLine,
+  DuplicatePlanNode,
+} from './duplicatePlan';
 export type {
   AdapterEvent,
   ConnectionEvent,

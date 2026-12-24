@@ -21,6 +21,7 @@ import {
   quantizeToGrid,
 } from './geometry';
 import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
+import { buildDuplicatePlan } from './duplicatePlan';
 
 export interface NodeGeometryPatch {
   id: string;
@@ -52,6 +53,17 @@ export type AdapterEvent =
   | { type: 'add-block'; id: string; blockType: string; params?: Record<string, unknown>; x?: number; y?: number }
   | { type: 'remove-node'; ids: readonly string[] }
   | { type: 'remove-edge'; ids: readonly string[] }
+  /** 原子批量删除：模块（连同其连线）与显式选中的连线一次删除、一步撤销 */
+  | { type: 'remove-blocks'; ids: readonly string[]; edgeIds?: readonly string[] }
+  /**
+   * 原子批量复制：`ids` 中每个块生成一个新副本（内部连线一并复制、端点重映射）。
+   * 缺省 `delta` 时落到右侧最近空闲位；给出 `delta`（右键拖动复制）时按网格量化后整体偏移。
+   */
+  | {
+      type: 'duplicate-blocks';
+      ids: readonly string[];
+      delta?: { x: number; y: number };
+    }
   /** 进入子模块作用域（双击 Subsystem 实例或工具条入口；仅临时 UI 状态） */
   | { type: 'enter-subsystem'; id: string }
   | { type: 'select'; ids: readonly string[]; edgeIds?: readonly string[] };
@@ -62,6 +74,11 @@ export interface FoldContext {
   grid?: number;
   /** 当前作用域定义 ID（缺省根作用域）；仅用于 enter-subsystem 事件回传 */
   scope?: string;
+  /**
+   * 完整文档（未投影到子模块作用域）；用于复制命令的全局唯一 ID 扫描。
+   * 缺省时退化为 `document`。
+   */
+  rootDocument?: ModelDocument;
 }
 
 export interface FoldOptions {
@@ -252,6 +269,39 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
       return event.ids
         .filter((id) => typeof id === 'string' && id.length > 0)
         .map((id) => command('remove-block', 'both', { id, blockId: id }));
+    case 'remove-blocks': {
+      const ids = [...new Set(event.ids.filter((id) => typeof id === 'string' && id.length > 0))];
+      const edgeIds = [
+        ...new Set((event.edgeIds ?? []).filter((id) => typeof id === 'string' && id.length > 0)),
+      ];
+      if (ids.length === 0 && edgeIds.length === 0) return [];
+      return [command('remove-blocks', 'both', { ids, edgeIds })];
+    }
+    case 'duplicate-blocks': {
+      // 复制计划需要文档上下文（全局唯一 ID / 落点 / 内部连线）；无上下文不产生命令
+      if (!context) return [];
+      const delta =
+        event.delta &&
+        Number.isFinite(event.delta.x) &&
+        Number.isFinite(event.delta.y)
+          ? { x: event.delta.x, y: event.delta.y }
+          : undefined;
+      const plan = buildDuplicatePlan({
+        document: context.rootDocument ?? context.document,
+        semantic: context.document.semantic,
+        view: context.document.view,
+        registry: context.registry,
+        sourceIds: event.ids,
+        ...(delta !== undefined ? { delta } : {}),
+        ...(grid !== undefined ? { grid } : {}),
+      });
+      if (!plan || plan.blocks.length === 0) return [];
+      return [
+        command('duplicate-blocks', 'both', { blocks: plan.blocks, lines: plan.lines }),
+        // 新副本全部选中（选中态独立，不进文档与历史）
+        command('select', 'view', { ids: plan.blocks.map((block) => block.id), edgeIds: [] }),
+      ];
+    }
     case 'add-block': {
       if (context && !context.registry.get(event.blockType)) return [];
       const thin = isThinBlockType(event.blockType);

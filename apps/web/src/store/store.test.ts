@@ -777,3 +777,329 @@ describe('Compute 端口变多时自动扩大节点尺寸', () => {
     expect(node.y).toBe(140);
   });
 });
+
+/* ---------------------- 多选整组：原子批量删除 / 批量复制 ---------------------- */
+
+function groupDoc(): ModelDocument {
+  return {
+    schemaVersion: '0.2',
+    id: 'mdl_group',
+    name: '批量命令测试',
+    semantic: {
+      blocks: [
+        { id: 'c1', type: 'Compute', params: { body: 'def f(u):\n    return mul(u, 2)' } },
+        { id: 'c2', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
+        { id: 'i1', type: 'Integrator', params: { x0: 3 } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 'c1', port: 'y' }, to: { block: 'i1', port: 'dx/dt' }, signal: 'sig_a', dimension: 1 },
+        { id: 'l2', from: { block: 'i1', port: 'x' }, to: { block: 'c2', port: 'u' } },
+        { id: 'l0', from: { block: 'c2', port: 'y' }, to: { block: 'c1', port: 'u' } },
+      ],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+    },
+    view: {
+      nodes: [
+        { id: 'c1', x: 40, y: 200, w: 160, h: 80, label: '主计算 c1', style: 'accent' },
+        { id: 'c2', x: 480, y: 200, w: 160, h: 80 },
+        { id: 'i1', x: 260, y: 200, w: 160, h: 80, icon: '∫' },
+      ],
+      edges: [{ id: 'l1' }, { id: 'l2' }, { id: 'l0' }],
+    },
+  };
+}
+
+describe('duplicate-blocks：整组复制原子命令', () => {
+  it('一次写入新块/深拷贝 params/视图属性、内部连线与视图边，单步撤销重做', () => {
+    const store = createAppStore(groupDoc());
+    const before = structuredClone(store.getDocument());
+    const hash0 = store.getSemanticHash();
+    store.dispatch({
+      kind: 'duplicate-blocks',
+      target: 'both',
+      payload: {
+        blocks: [
+          {
+            id: 'Compute-1',
+            sourceId: 'c1',
+            node: { x: 40, y: 80, w: 160, h: 80, label: '主计算 Compute-1', style: 'accent' },
+          },
+          { id: 'Integrator-1', sourceId: 'i1', node: { x: 260, y: 80, w: 160, h: 80, icon: '∫' } },
+        ],
+        lines: [
+          {
+            id: 'line-1',
+            from: { block: 'Compute-1', port: 'y' },
+            to: { block: 'Integrator-1', port: 'dx/dt' },
+            signal: 'sig_a',
+            dimension: 1,
+          },
+        ],
+      },
+    });
+
+    const doc = store.getDocument();
+    expect(doc.semantic.blocks.map((block) => block.id)).toEqual([
+      'c1',
+      'c2',
+      'i1',
+      'Compute-1',
+      'Integrator-1',
+    ]);
+    const source = doc.semantic.blocks.find((block) => block.id === 'c1')!;
+    const dup = doc.semantic.blocks.find((block) => block.id === 'Compute-1')!;
+    expect(String(dup.type)).toBe('Compute');
+    expect(dup.params).toEqual(source.params);
+    expect(dup.params).not.toBe(source.params);
+    // 整组复制保持相对位置
+    expect(doc.view?.nodes?.find((node) => node.id === 'Compute-1')).toMatchObject({
+      x: 40,
+      y: 80,
+      w: 160,
+      h: 80,
+      label: '主计算 Compute-1',
+      style: 'accent',
+    });
+    expect(doc.view?.nodes?.find((node) => node.id === 'Integrator-1')).toMatchObject({
+      x: 260,
+      y: 80,
+      w: 160,
+      h: 80,
+      icon: '∫',
+    });
+    // 内部连线 + 视图边一并写入；外部连线不复制
+    const copied = doc.semantic.lines.find((line) => line.id === 'line-1')!;
+    expect(copied).toEqual({
+      id: 'line-1',
+      from: { block: 'Compute-1', port: 'y' },
+      to: { block: 'Integrator-1', port: 'dx/dt' },
+      signal: 'sig_a',
+      dimension: 1,
+    });
+    expect(doc.semantic.lines.map((line) => line.id)).toEqual(['l1', 'l2', 'l0', 'line-1']);
+    expect(doc.view?.edges?.some((edge) => edge.id === 'line-1')).toBe(true);
+    expect(store.getSemanticHash()).not.toBe(hash0);
+    expect(store.needsCompile()).toBe(true);
+
+    const after = structuredClone(store.getDocument());
+    const hashAfter = store.getSemanticHash();
+    // 整组复制只占一步历史
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.getHistory().redo).toHaveLength(0);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getSemanticHash()).toBe(hash0);
+    store.redo();
+    expect(store.getDocument()).toEqual(after);
+    expect(store.getSemanticHash()).toBe(hashAfter);
+  });
+
+  it('全线跳过：目标 ID 已存在、来源不存在或连线端点不是新块时不写入（不产生空 patch）', () => {
+    const store = createAppStore(groupDoc());
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'duplicate-blocks',
+      target: 'both',
+      payload: {
+        blocks: [
+          { id: 'c2', sourceId: 'c1', node: { x: 40, y: 80 } },
+          { id: 'Compute-9', sourceId: 'missing', node: { x: 40, y: 80 } },
+        ],
+        lines: [
+          { id: 'line-1', from: { block: 'Compute-9', port: 'y' }, to: { block: 'Compute-1', port: 'u' } },
+        ],
+      },
+    });
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getHistory().undo).toHaveLength(0);
+  });
+
+  it('Subsystem 复制品拥有独立定义树：嵌套定义/视图 ID 按新实例路径重映射，原定义保持不变，一步撤销', () => {
+    const base = emptySubsystemDoc();
+    const store = createAppStore(base);
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'duplicate-blocks',
+      target: 'both',
+      payload: {
+        blocks: [{ id: 'Subsystem-1', sourceId: 'sub1', node: { x: 40, y: 200, w: 160, h: 80 } }],
+        lines: [],
+      },
+    });
+    const doc = store.getDocument();
+    const copy = doc.semantic.blocks.find((block) => block.id === 'Subsystem-1')!;
+    expect(String(copy.type)).toBe('Subsystem');
+    expect(copy.params.definition).toBe('sub-1');
+    expect(doc.view?.nodes?.some((node) => node.id === 'Subsystem-1')).toBe(true);
+
+    // 独立定义：块/连线 ID 以新实例路径（新块 ID）重映射
+    const defs = doc.semantic.subsystems ?? {};
+    expect(defs['d1']).toEqual(before.semantic.subsystems?.d1);
+    expect(defs['d2']).toEqual(before.semantic.subsystems?.d2);
+    const cloned = defs['sub-1']!;
+    expect(cloned.blocks.map((block) => `${block.id}:${String(block.type)}`)).toEqual([
+      'Subsystem-1/in1:Inport',
+      'Subsystem-1/g1:Integrator',
+      'Subsystem-1/s:Subsystem',
+      'Subsystem-1/out1:Outport',
+    ]);
+    expect(cloned.lines.map((line) => line.id)).toEqual([
+      'Subsystem-1/dl1',
+      'Subsystem-1/dl2',
+    ]);
+    expect(cloned.lines.find((line) => line.id === 'Subsystem-1/dl1')).toMatchObject({
+      from: { block: 'Subsystem-1/in1', port: 'y' },
+      to: { block: 'Subsystem-1/g1', port: 'dx/dt' },
+    });
+    expect(cloned.lines.find((line) => line.id === 'Subsystem-1/dl2')).toMatchObject({
+      from: { block: 'Subsystem-1/g1', port: 'x' },
+      to: { block: 'Subsystem-1/out1', port: 'u' },
+    });
+    // 嵌套定义同样复制并重映射
+    expect(cloned.blocks.find((block) => block.id === 'Subsystem-1/s')?.params.definition).toBe(
+      'sub-1/d2',
+    );
+    const nested = defs['sub-1/d2']!;
+    expect(nested.blocks.map((block) => block.id)).toEqual(['Subsystem-1/s/k1']);
+    // 定义视图随之复制
+    const subViews = doc.view?.subsystems ?? {};
+    expect(Object.keys(subViews).sort()).toEqual(['d1', 'd2', 'sub-1', 'sub-1/d2'].sort());
+    expect(subViews['sub-1']?.nodes?.map((node) => node.id)).toEqual(
+      cloned.blocks.map((block) => block.id),
+    );
+    expect(subViews['sub-1']?.edges?.map((edge) => edge.id).sort()).toEqual(
+      cloned.lines.map((line) => line.id).sort(),
+    );
+    expect(subViews['sub-1/d2']?.nodes?.map((node) => node.id)).toEqual(['Subsystem-1/s/k1']);
+
+    // 一次撤销全部回滚
+    expect(store.getHistory().undo).toHaveLength(1);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(store.getDocument()).toEqual(doc);
+  });
+});
+
+describe('remove-blocks：整组删除原子命令', () => {
+  it('同一 recipe 删除多个模块（含各自级联连线）与显式选中的连线，一步撤销/重做', () => {
+    const store = createAppStore(groupDoc());
+    const before = structuredClone(store.getDocument());
+    // c1、i1 的关联连线 l1（内部）、l0（c1→c2 外部）随块删除；l2 由显式 edgeIds 删除
+    store.dispatch({
+      kind: 'remove-blocks',
+      target: 'both',
+      payload: { ids: ['c1', 'i1'], edgeIds: ['l2'] },
+    });
+    const doc = store.getDocument();
+    expect(doc.semantic.blocks.map((block) => block.id)).toEqual(['c2']);
+    expect(doc.semantic.lines).toEqual([]);
+    expect(doc.view?.nodes?.map((node) => node.id)).toEqual(['c2']);
+    expect(doc.view?.edges ?? []).toEqual([]);
+    expect(store.getHistory().undo).toHaveLength(1);
+    expect(store.needsCompile()).toBe(true);
+
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    expect(store.getHistory().redo).toHaveLength(1);
+    store.redo();
+    expect(store.getDocument()).toEqual(doc);
+  });
+
+  it('仅显式选中连线：只删对应连线，不触碰模块；重复/不存在的 id 静默忽略', () => {
+    const store = createAppStore(groupDoc());
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'remove-blocks',
+      target: 'both',
+      payload: { ids: ['missing'], edgeIds: ['l0', 'l0', 'no-such-edge'] },
+    });
+    const doc = store.getDocument();
+    expect(doc.semantic.blocks).toHaveLength(3);
+    expect(doc.semantic.lines.map((line) => line.id)).toEqual(['l1', 'l2']);
+    expect(doc.view?.edges?.map((edge) => edge.id)).toEqual(['l1', 'l2']);
+    expect(doc.view?.nodes).toHaveLength(3);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+  });
+
+  it('删除 Subsystem 实例：定义树与定义视图一并删除，一次撤销完整恢复', () => {
+    const base = emptySubsystemDoc();
+    const store = createAppStore(base);
+    const before = structuredClone(store.getDocument());
+    store.dispatch({
+      kind: 'remove-blocks',
+      target: 'both',
+      payload: { ids: ['sub1'], edgeIds: [] },
+    });
+    const doc = store.getDocument();
+    expect(doc.semantic.blocks.some((block) => block.id === 'sub1')).toBe(false);
+    // 嵌套定义闭包 d1、d2 全部移除
+    expect(doc.semantic.subsystems ?? {}).toEqual({});
+    expect(doc.view?.subsystems ?? {}).toEqual({});
+    expect(doc.semantic.lines.map((line) => line.id)).toEqual(['r1']);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+  });
+});
+
+/** 含两层嵌套定义的文档：sub1 → d1（含 s → d2），根上另有 c2/k1 两个模块 */
+function emptySubsystemDoc(): ModelDocument {
+  return {
+    schemaVersion: '0.2',
+    id: 'mdl_sub_dup',
+    name: '子模块批量复制测试',
+    semantic: {
+      blocks: [
+        { id: 'sub1', type: 'Subsystem', params: { definition: 'd1' } },
+        { id: 'c2', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        { id: 'k1', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+      ],
+      lines: [{ id: 'r1', from: { block: 'c2', port: 'y' }, to: { block: 'k1', port: 'u' } }],
+      boundaries: { inputs: [], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+      subsystems: {
+        d1: {
+          name: '内层',
+          blocks: [
+            { id: 'in1', type: 'Inport', params: { name: 'x', order: 1 } },
+            { id: 'g1', type: 'Integrator', params: { x0: 0 } },
+            { id: 's', type: 'Subsystem', params: { definition: 'd2' } },
+            { id: 'out1', type: 'Outport', params: { name: 'y', order: 1 } },
+          ],
+          lines: [
+            { id: 'dl1', from: { block: 'in1', port: 'y' }, to: { block: 'g1', port: 'dx/dt' } },
+            { id: 'dl2', from: { block: 'g1', port: 'x' }, to: { block: 'out1', port: 'u' } },
+          ],
+        },
+        d2: {
+          name: '最内层',
+          blocks: [{ id: 'k1', type: 'Compute', params: { body: 'def f(u):\n    return u' } }],
+          lines: [],
+        },
+      },
+    },
+    view: {
+      nodes: [
+        { id: 'sub1', x: 40, y: 40, w: 160, h: 80 },
+        { id: 'c2', x: 320, y: 40, w: 160, h: 80 },
+        { id: 'k1', x: 320, y: 200, w: 160, h: 80 },
+      ],
+      edges: [{ id: 'r1' }],
+      subsystems: {
+        d1: {
+          nodes: [
+            { id: 'in1', x: 0, y: 45, w: 120, h: 30 },
+            { id: 'g1', x: 200, y: 20, w: 160, h: 80 },
+            { id: 's', x: 400, y: 20, w: 160, h: 80 },
+            { id: 'out1', x: 600, y: 45, w: 120, h: 30 },
+          ],
+          edges: [{ id: 'dl1' }, { id: 'dl2' }],
+          annotations: [],
+        },
+        d2: { nodes: [{ id: 'k1', x: 0, y: 20, w: 160, h: 80 }], edges: [], annotations: [] },
+      },
+    },
+  };
+}

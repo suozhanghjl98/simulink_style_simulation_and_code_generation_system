@@ -129,6 +129,8 @@ export function createEditorAdapter(options: EditorAdapterOptions = {}): EditorA
       registry,
       ...(options.grid !== undefined ? { grid: options.grid } : {}),
       ...(scopeDefinitionId !== undefined ? { scope: scopeDefinitionId } : {}),
+      // 完整文档：批量复制的全局唯一 ID 扫描不能只看当前作用域投影
+      rootDocument: next,
     };
   }
 

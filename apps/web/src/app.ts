@@ -34,6 +34,7 @@ import type {
 import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import {
   buildCanvasModel,
+  buildDuplicatePlan,
   createEditorAdapter,
   defaultPortLabelsVisible,
   defaultNodeSize,
@@ -49,6 +50,7 @@ import {
   isThinBlockType,
   quantizeToGrid,
   thinNodeRect,
+  type DuplicatePlan,
   type EditorAdapterHandle,
 } from './adapter';
 import { createRouteStore, ROUTE_LINKS, type PageRoute, type RouteStore } from './route';
@@ -133,6 +135,10 @@ export interface AppServices {
   addBlock(spec: BlockSpec): void;
   addBlockAt(spec: BlockSpec, position: { x: number; y: number }): string;
   duplicateBlock(id: string): string | undefined;
+  /** 复制全部选中模块（多选整体复制：保留相对位置与内部连线，一步撤销；返回新副本 ID） */
+  duplicateSelection(): string[];
+  /** 删除全部选中模块与选中连线（整批一步撤销） */
+  deleteSelection(): void;
   compileModel(): Promise<AckResult>;
   selectDiagnostic(diagnostic: Diagnostic): void;
   undo(): void;
@@ -932,104 +938,80 @@ export function createAppServices(
     return id;
   };
 
-  const duplicateBlock = (sourceId: string): string | undefined => {
+  /** 当前作用域的复制计划（与右键拖动复制、foldEvent 共用同一纯函数 buildDuplicatePlan） */
+  const planDuplicate = (
+    sourceIds: readonly string[],
+  ): { plan: DuplicatePlan; definitionId?: string } | undefined => {
     const current = store.getDocument();
     const projection = currentProjection(current);
-    const source = projection.blocks.find((block) => block.id === sourceId);
-    if (!source) return undefined;
-    const spec = registry.get(String(source.type));
-    if (!spec) return undefined;
-    const canvas = buildCanvasModel(projection.projected.semantic, projection.projected.view, registry);
-    const sourceNode = canvas.nodes.find((node) => node.id === sourceId);
-    const viewNode = (projection.view?.nodes ?? []).find((node) => node.id === sourceId);
-    const thin = isThinBlockType(String(source.type));
-    const defaultSize = defaultNodeSize(
-      String(source.type),
-      (source.params ?? {}) as Record<string, unknown>,
-    );
-    const rawX = sourceNode?.x ?? viewNode?.x ?? 0;
-    const rawY = sourceNode?.y ?? viewNode?.y ?? 0;
-    const rawW = sourceNode?.w ?? viewNode?.w ?? defaultSize.w;
-    const rawH = sourceNode?.h ?? viewNode?.h ?? defaultSize.h;
-    // 薄型继承 120×30 并保持中心落在格线上（普通节点仍按网格量化）
-    const aligned = thin
-      ? thinNodeRect({ x: rawX, y: rawY, w: rawW, h: rawH })
-      : undefined;
-    const originX = aligned ? aligned.x : quantizeToGrid(rawX);
-    const originY = aligned ? aligned.y : quantizeToGrid(rawY);
-    const width = aligned ? aligned.w : Math.max(GRID_SIZE, quantizeToGrid(rawW));
-    const height = aligned ? aligned.h : Math.max(GRID_SIZE, quantizeToGrid(rawH));
-    const newId = nextBlockId(String(source.type), current);
+    const plan = buildDuplicatePlan({
+      document: current,
+      semantic: projection.projected.semantic,
+      view: projection.view,
+      registry,
+      sourceIds,
+    });
+    if (!plan || plan.blocks.length === 0) return undefined;
+    return {
+      plan,
+      ...(projection.definitionId !== undefined ? { definitionId: projection.definitionId } : {}),
+    };
+  };
 
-    // 显示名称：仅当原视图节点带 label 时替换其中原 id；替换后为空则省略（回退显示新 id）
-    let label: string | undefined;
-    const rawLabel = viewNode?.label;
-    if (typeof rawLabel === 'string' && rawLabel.length > 0) {
-      const replaced = rawLabel.split(sourceId).join(newId);
-      if (replaced.length > 0) label = replaced;
-    }
-
-    const style =
-      viewNode?.style ?? (typeof sourceNode?.data?.style === 'string' ? sourceNode.data.style : undefined);
-    const icon =
-      viewNode?.icon ?? (typeof sourceNode?.data?.icon === 'string' ? sourceNode.data.icon : undefined);
-    const collapsedRaw = viewNode?.collapsed ?? sourceNode?.data?.collapsed;
-    const collapsed = typeof collapsedRaw === 'boolean' ? collapsedRaw : undefined;
-    const portLabelsVisible =
-      typeof viewNode?.portLabelsVisible === 'boolean' ? viewNode.portLabelsVisible : undefined;
-
-    const desired = { x: quantizeToGrid(originX + width + GRID_SIZE), y: originY };
-    const occupied = occupiedRects(projection.projected, registry);
-    const slot = nearestFreeSlot(
-      desired,
-      width,
-      height,
-      occupied,
-      () => freeGridSlot(projection.projected, registry, { w: width, h: height }, thin),
-      thin,
-    );
-
-    const node: Record<string, unknown> = { x: slot.x, y: slot.y, w: width, h: height };
-    if (label !== undefined) node.label = label;
-    if (style !== undefined && style.length > 0) node.style = style;
-    if (icon !== undefined && icon.length > 0) node.icon = icon;
-    if (collapsed !== undefined) node.collapsed = collapsed;
-    if (portLabelsVisible !== undefined) node.portLabelsVisible = portLabelsVisible;
-
-    const defId = projection.definitionId;
-    const scopeField = defId !== undefined ? { scope: defId } : {};
-    if (source.type === 'Subsystem') {
-      // 复制子模块：深拷贝定义树与内部视图，得到独立定义/实例（P0 每个定义只属于一个实例）
-      const cmd: Command = {
-        kind: 'clone-subsystem',
-        target: 'both',
-        payload: {
-          sourceId,
-          id: newId,
-          node,
-        },
-        ...scopeField,
-      };
-      store.dispatch(cmd);
-      syncSelection([newId]);
-      clearNotice();
-      return newId;
-    }
-
+  /** 原子写入复制计划（一步撤销）并选中全部新副本 */
+  const dispatchDuplicatePlan = (planned: {
+    plan: DuplicatePlan;
+    definitionId?: string;
+  }): string[] => {
     const cmd: Command = {
-      kind: 'add-block',
+      kind: 'duplicate-blocks',
       target: 'both',
-      payload: {
-        id: newId,
-        block: { id: newId, type: source.type, params: cloneValue(source.params ?? {}) },
-        node,
-      },
-      ...scopeField,
+      payload: { blocks: planned.plan.blocks, lines: planned.plan.lines },
+      ...(planned.definitionId !== undefined ? { scope: planned.definitionId } : {}),
     };
     store.dispatch(cmd);
-    syncSelection([newId]);
+    const ids = planned.plan.blocks.map((block) => block.id);
+    syncSelection(ids);
     clearNotice();
-    return newId;
+    return ids;
+  };
+
+  const duplicateBlock = (sourceId: string): string | undefined => {
+    const planned = planDuplicate([sourceId]);
+    if (!planned) return undefined;
+    const [first] = dispatchDuplicatePlan(planned);
+    return first;
+  };
+
+  /** 复制全部选中模块（整体相对位置 + 内部连线，一步撤销；单块与 duplicateBlock 等价） */
+  const duplicateSelection = (): string[] => {
+    const ids = [...selectionStore.getState().selectedIds];
+    if (ids.length === 0) return [];
+    if (ids.length === 1) {
+      const id = duplicateBlock(ids[0]);
+      return id === undefined ? [] : [id];
+    }
+    const planned = planDuplicate(ids);
+    if (!planned) return [];
+    return dispatchDuplicatePlan(planned);
+  };
+
+  /** 原子删除选中模块与选中连线（整批一步撤销；模块关联连线一并删除） */
+  const deleteSelection = (): void => {
+    const { selectedIds, selectedEdgeIds } = selectionStore.getState();
+    if (selectedIds.length === 0 && selectedEdgeIds.length === 0) return;
+    clearNotice();
+    if (selectedIds.length > 0) {
+      adapter.handleEvent({
+        type: 'remove-blocks',
+        ids: [...selectedIds],
+        ...(selectedEdgeIds.length > 0 ? { edgeIds: [...selectedEdgeIds] } : {}),
+      });
+    } else {
+      adapter.handleEvent({ type: 'remove-blocks', ids: [], edgeIds: [...selectedEdgeIds] });
+    }
+    adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
+    clearNotice();
   };
 
   /* --------------------------- 工程保存 / 加载 --------------------------- */
@@ -1179,6 +1161,8 @@ export function createAppServices(
     },
     addBlockAt,
     duplicateBlock,
+    duplicateSelection,
+    deleteSelection,
     async compileModel() {
       clearNotice();
       const compiledHash = store.getSemanticHash();
@@ -1493,18 +1477,7 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         type: 'button',
         'data-testid': 'delete-selected-button',
         disabled: !canDelete,
-        onClick: () => {
-          const { selectedIds, selectedEdgeIds } = selectionStore.getState();
-          if (selectedIds.length === 0 && selectedEdgeIds.length === 0) return;
-          if (selectedIds.length > 0) {
-            services.adapter.handleEvent({ type: 'remove-node', ids: [...selectedIds] });
-          }
-          if (selectedEdgeIds.length > 0) {
-            services.adapter.handleEvent({ type: 'disconnect', ids: [...selectedEdgeIds] });
-          }
-          services.adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
-          services.clearNotice();
-        },
+        onClick: () => services.deleteSelection(),
       },
       '删除选中',
     ),
@@ -1515,8 +1488,7 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         'data-testid': 'duplicate-button',
         disabled: !selectedBlockId,
         onClick: () => {
-          const id = selectionStore.getState().selectedIds[0];
-          if (id) services.duplicateBlock(id);
+          services.duplicateSelection();
         },
       },
       '复制模块',
@@ -2065,19 +2037,12 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       const key = typeof event.key === 'string' ? event.key.toLowerCase() : '';
       if (isEditableTarget(event.target)) return;
       if (!event.ctrlKey && !event.metaKey) {
-        // 删除选中项：Delete / Backspace（模块连同其连线一并删除）
+        // 删除选中项：Delete / Backspace（模块连同其连线一并删除，整批一步撤销）
         if (key === 'delete' || key === 'backspace') {
           const { selectedIds, selectedEdgeIds } = selectionStore.getState();
           if (selectedIds.length === 0 && selectedEdgeIds.length === 0) return;
           event.preventDefault();
-          if (selectedIds.length > 0) {
-            services.adapter.handleEvent({ type: 'remove-node', ids: [...selectedIds] });
-          }
-          if (selectedEdgeIds.length > 0) {
-            services.adapter.handleEvent({ type: 'disconnect', ids: [...selectedEdgeIds] });
-          }
-          services.adapter.handleEvent({ type: 'select', ids: [], edgeIds: [] });
-          services.clearNotice();
+          services.deleteSelection();
         }
         return;
       }
@@ -2090,10 +2055,9 @@ function ModelPage(props: { services: AppServices }): ReactElement {
         event.preventDefault();
         services.redo();
       } else if (key === 'd') {
-        // 拦截浏览器默认的加入书签行为
+        // 拦截浏览器默认的加入书签行为；复制全部选中模块（单块时与“复制模块”按钮等价）
         event.preventDefault();
-        const id = selectionStore.getState().selectedIds[0];
-        if (id) services.duplicateBlock(id);
+        services.duplicateSelection();
       }
     };
     view.addEventListener('keydown', onKeyDown);
@@ -2125,7 +2089,7 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       createElement(
         'p',
         { className: 'canvas-hint', 'data-testid': 'canvas-hint' },
-        `节点与折点对齐 ${String(GRID_SIZE)}px 格点；拖动节点自动吸附，连线由正交路由分配独立通道，避开模块与已有连线。从出口拖到入口即可连线。`,
+        `节点与折点对齐 ${String(GRID_SIZE)}px 格点；拖动节点自动吸附，连线由正交路由分配独立通道，避开模块与已有连线。从出口拖到入口即可连线；空白处左键拖动可框选多个模块（Ctrl/Shift 点击增减），中键平移；选中模块后右键拖动可创建整组副本，在信号线上右键拖动可从同一信号源再拉出一条新连接。`,
       ),
       createElement(ModelDiagnosticsPanel, { services }),
     ),
