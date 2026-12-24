@@ -2,7 +2,7 @@
  * T03：Goto/From 展平与边表规范化（W1）。
  *
  * 编译顺序（03 号 2.5）：校验 → Goto/From 展平（规范化）→ 函数体展开 ...
- * - 配对规则：tag 唯一 Goto、From 可多个、类型/维度一致、初期全局作用域；
+ * - 配对规则：tag 唯一 Goto、From 可多个、类型/维度一致；Goto/From 作用域在展开阶段已编译到 tag 前缀；
  * - `From` 输出端口重连到 `Goto` 输入源，展平为直接边，别名块不进入执行计划；
  * - 展平后按"块 ID → 端口名"重建边表并规范化节点生成顺序（NODE_ID_ORDER_RULE），
  *   保证 Goto/From 模型与等价直接连线模型产生逐字段相同的 FlattenedModel，
@@ -31,7 +31,7 @@ import type {
   SemanticConfig,
   ValueType,
 } from '@ode/contracts';
-import { DIAGNOSTIC_CODES, VALUE_TYPES } from '../../contracts/src/constants';
+import { DIAGNOSTIC_CODES, EXTENDED_DIAGNOSTIC_CODES, VALUE_TYPES } from '../../contracts/src/constants';
 import { makeDiagnostic } from '../../contracts/src/diagnostics';
 
 const SEP = '\u0000';
@@ -76,6 +76,9 @@ interface Analysis {
   blockPos: Map<string, number>;
   tagEntries: Map<string, TagEntry>;
   fromSource: Map<string, PortRef>;
+  /** 无匹配 Goto 的 From 对应的隐藏零常量节点 */
+  zeroNodes: SemanticBlock[];
+  zeroSource: Map<string, PortRef>;
 }
 
 /* ------------------------------- 纯工具函数 ------------------------------- */
@@ -258,7 +261,7 @@ function analyze(normalized: NormalizedSemantic): Analysis {
     }
   }
 
-  // tag 唯一 Goto；初期为全局作用域，不做局部/嵌套作用域区分
+  // tag 唯一 Goto（局部作用域已在展开阶段编译为实例前缀 tag）
   const tagEntries = new Map<string, TagEntry>();
   for (const decl of gotos) {
     const existing = tagEntries.get(decl.tag);
@@ -297,16 +300,30 @@ function analyze(normalized: NormalizedSemantic): Analysis {
     }
   }
 
-  // From tag 必须能配对到 Goto（缺失）
+  // From 找不到匹配 Goto：输出常量 0（类型由上下文推断）+ info，不阻断编译
+  const zeroNodes: SemanticBlock[] = [];
+  const zeroSource = new Map<string, PortRef>();
+  const usedZeroIds = new Set<string>(blocks.map((block) => String(block?.id ?? '')));
   for (const decl of froms) {
-    if (!tagEntries.has(decl.tag)) {
-      tagError(
-        diagnostics,
-        `From 块 ${decl.block.id} 引用未定义的 tag "${decl.tag}"`,
-        `/blocks/${decl.index}/params/tag`,
-        origin(decl.block.id, 'y'),
-      );
+    if (tagEntries.has(decl.tag)) continue;
+    const base = `__goto_zero__${decl.block.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
+    let zeroId = base;
+    let seq = 1;
+    while (usedZeroIds.has(zeroId)) {
+      seq += 1;
+      zeroId = `${base}_${seq}`;
     }
+    usedZeroIds.add(zeroId);
+    zeroNodes.push({ id: zeroId, type: 'Constant', params: { value: 0 } });
+    zeroSource.set(decl.block.id, { block: zeroId, port: 'y' });
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.I_FROM_NO_GOTO,
+        `From 块 ${decl.block.id} 找不到匹配的 Goto（tag "${decl.tag}"），输出恒为 0（类型由上下文推断）`,
+        `/blocks/${decl.index}/params/tag`,
+        { origin: origin(decl.block.id, 'y') },
+      ),
+    );
   }
 
   // 类型/维度一致：Goto 输入源形状 vs 每个 From 的输出线形状与块级声明
@@ -361,7 +378,19 @@ function analyze(normalized: NormalizedSemantic): Analysis {
       return undefined;
     }
     const entry = tagEntries.get(tag);
-    if (!entry || entry.decl.inputLines.length === 0) {
+    if (!entry) {
+      // 无匹配 Goto 的 From 输出隐藏零常量，别名链可继续解析
+      const zero = zeroSource.get(srcBlock.id);
+      if (zero) return zero;
+      tagError(
+        diagnostics,
+        `嵌套 tag 冲突：From 块 ${srcBlock.id} 的 tag "${tag}" 无法解析到 Goto 输入源`,
+        `/blocks/${blockPos.get(srcBlock.id) ?? 0}/params/tag`,
+        origin(srcBlock.id, 'y'),
+      );
+      return undefined;
+    }
+    if (entry.decl.inputLines.length === 0) {
       tagError(
         diagnostics,
         `嵌套 tag 冲突：From 块 ${srcBlock.id} 的 tag "${tag}" 无法解析到 Goto 输入源`,
@@ -386,7 +415,7 @@ function analyze(normalized: NormalizedSemantic): Analysis {
     if (source) fromSource.set(decl.block.id, source);
   }
 
-  return { diagnostics, blocks, lines, blockById, blockPos, tagEntries, fromSource };
+  return { diagnostics, blocks, lines, blockById, blockPos, tagEntries, fromSource, zeroNodes, zeroSource };
 }
 
 /* --------------------------------- 展平 --------------------------------- */
@@ -431,7 +460,7 @@ function normalizeConfig(normalized: NormalizedSemantic): SemanticConfig {
  */
 export function flatten(normalized: NormalizedSemantic): FlattenResult {
   const state = analyze(normalized);
-  const { diagnostics, blocks, lines, blockById, fromSource } = state;
+  const { diagnostics, blocks, lines, blockById, fromSource, zeroNodes, zeroSource } = state;
 
   // 1) 重建直接边表：删除进入 Goto 的线，把 From 输出线的源端点重连到 Goto 输入源。
   const flatLines: Line[] = [];
@@ -458,7 +487,7 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
       return;
     }
     if (fromBlock?.type === 'From') {
-      const source = fromSource.get(fromBlock.id);
+      const source = fromSource.get(fromBlock.id) ?? zeroSource.get(fromBlock.id);
       if (!source) return; // 配对/解析失败，诊断已产生
       flatLines.push({ ...line, from: { block: source.block, port: source.port } });
       return;
@@ -520,10 +549,10 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     });
   }
 
-  const kept = blocks
-    .filter((block) => block && block.type !== 'Goto' && block.type !== 'From' && block.type !== 'Observer')
-    .slice()
-    .sort((a, b) => blockKey(a).localeCompare(blockKey(b)));
+  const kept = [
+    ...blocks.filter((block) => block && block.type !== 'Goto' && block.type !== 'From' && block.type !== 'Observer'),
+    ...zeroNodes,
+  ].sort((a, b) => blockKey(a).localeCompare(blockKey(b)));
   const nodes: FlattenedNode[] = kept.map((block) => {
     const period = declaredPeriod(block);
     return {

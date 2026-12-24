@@ -133,11 +133,13 @@ function binaryOp(op: string, a: number, b: number): number {
 
 class Parser {
   private pos = 0;
+  private readonly tokens: readonly Token[];
+  private readonly env: CEnv;
 
-  constructor(
-    private readonly tokens: readonly Token[],
-    private readonly env: CEnv,
-  ) {}
+  constructor(tokens: readonly Token[], env: CEnv) {
+    this.tokens = tokens;
+    this.env = env;
+  }
 
   private peek(): Token | undefined { return this.tokens[this.pos]; }
   private take(): Token {

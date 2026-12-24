@@ -324,6 +324,10 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*bottom:\s*2px/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-family:[^;}]*serif/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*font-size:\s*11px/);
+    // 底部名称背景透明且层级低于中心文本，避免 Goto 标签含 g 等下伸字符时被遮挡
+    expect(css).toMatch(/\.ode-block-label\s*\{[^}]*background:\s*transparent/);
+    expect(css).toMatch(/\.ode-block-type\s*\{[^}]*background:\s*transparent/);
+    expect(css).toMatch(/\.ode-block-type\s*\{[^}]*z-index:\s*2/);
     expect(source).toMatch(/NodeResizer/);
     expect(source).toMatch(/isVisible:\s*selected === true/);
     expect(source).toMatch(/minWidth:\s*RESIZE_MIN_WIDTH/);
@@ -838,6 +842,9 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
     // 薄型紧凑排版：中心约 11px、底部名称约 8px，位于 compact 规则之后覆盖
     expect(css).toMatch(/\.ode-block\[data-thin="true"\]\s+\.ode-block-type\s*\{[^}]*font-size:\s*11px/);
     expect(css).toMatch(/\.ode-block\[data-thin="true"\]\s+\.ode-block-label\s*\{[^}]*font-size:\s*8px/);
+    // 中心 [tag] 的下伸字符（如 g）不被 line-height:1 行盒垂直裁掉，同时保留水平省略
+    expect(css).toMatch(/\.ode-block\[data-compact="true"\]\s+\.ode-block-type\s*\{[^}]*overflow:\s*clip;\s*overflow-clip-margin:\s*4px;\s*text-overflow:\s*ellipsis/);
+    expect(css).toMatch(/\.ode-block\[data-thin="true"\]\s+\.ode-block-type\s*\{[^}]*overflow:\s*clip;\s*overflow-clip-margin:\s*4px;\s*text-overflow:\s*ellipsis/);
     expect(css.indexOf('[data-thin="true"] .ode-block-type')).toBeGreaterThan(
       css.indexOf('[data-compact="true"] .ode-block-type'),
     );

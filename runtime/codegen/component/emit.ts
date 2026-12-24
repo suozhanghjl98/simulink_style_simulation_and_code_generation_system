@@ -84,7 +84,10 @@ function sanitize(raw: string): string {
 class NameTable {
   private readonly used = new Set<string>();
   private readonly mapped = new Map<string, string>();
-  constructor(private readonly prefix = '') {}
+  private readonly prefix: string;
+  constructor(prefix = '') {
+    this.prefix = prefix;
+  }
   take(key: string, fallbackBase?: string): string {
     const existing = this.mapped.get(key);
     if (existing) return existing;
@@ -642,6 +645,43 @@ export interface ComponentEmitResult {
   code: string;
   files: { name: string; content: string }[];
   report: ComponentCodegenReport;
+}
+
+/**
+ * 发射前检查 Compute 局部变量的 C 标识符唯一性。
+ * `loc_<sanitize(block.id)>_<sanitize(local)>` 直接拼接、不经 NameTable 去重，
+ * 块 ID 中的 `-` / `.` 等非标识符字符与 `_` 折叠后可能碰撞，此处以确定性诊断阻断。
+ */
+export function detectLocalNameCollisions(
+  graph: ComponentGraph,
+  inference: InferenceResult,
+): Diagnostic[] {
+  const infoByBlock = new Map<string, ComputeInfo>(Object.entries(inference.compute));
+  const used = new Map<string, { blockId: string; local: string }>();
+  const diagnostics: Diagnostic[] = [];
+  for (const block of graph.blocks) {
+    if (block.type !== 'Compute') continue;
+    const info = infoByBlock.get(block.id);
+    if (!info) continue;
+    const names = [...new Set([...Object.keys(info.localTypes), ...Object.keys(info.loopIndexTypes)])].sort();
+    for (const local of names) {
+      const varName = `loc_${sanitize(block.id)}_${sanitize(local)}`;
+      const prev = used.get(varName);
+      if (prev) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_IDENTIFIER,
+            `局部变量 C 标识符 "${varName}" 冲突：${prev.blockId}.${prev.local} 与 ${block.id}.${local}`,
+            `${block.path}/params/body`,
+            { origin: { blockId: block.id } },
+          ),
+        );
+      } else {
+        used.set(varName, { blockId: block.id, local });
+      }
+    }
+  }
+  return diagnostics;
 }
 
 export function emitComponentC(

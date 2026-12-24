@@ -286,7 +286,8 @@ describe('expandSubsystems：嵌套与作用域', () => {
     expect(g1?.params.tag).toBe('sub/shared');
     expect(f1?.params.tag).toBe('sub/shared');
     const rootGoto = x.expanded!.blocks.find((b) => b.id === 'gRoot');
-    expect(rootGoto?.params.tag).toBe('shared');
+    expect(rootGoto?.params.tag).toBe('__scope_root__/shared');
+    expect(x.expanded!.blocks.find((b) => b.id === 'fRoot')?.params.tag).toBe('__scope_root__/shared');
     // 经完整编译：内部 Goto/From 正确配对，两个同名 tag 不冲突
     const result = compile(gotofrom, { cache: false, registry: compilerRegistry });
     expect(result.ok).toBe(true);

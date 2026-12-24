@@ -271,15 +271,25 @@ describe('flatten —— E_GOTO_TAG 诊断（缺失 / 重复 / 类型不符 / �
     expect(hasTagError(result.diagnostics, '缺少 tag 参数')).toBe(true);
   });
 
-  it('From 引用未定义的 tag（缺失）', () => {
+  it('From 引用未定义的 tag：输出常量 0 + I_FROM_NO_GOTO info，不阻断编译', () => {
     const model = ns(
       [block('b1', 'Integrator'), block('b2', 'Compute'), block('f1', 'From', { tag: 'ghost' })],
       [line('lf', 'f1', 'y', 'b2', 'x')],
     );
     const result = flatten(model);
-    expect(result.ok).toBe(false);
-    expect(hasTagError(result.diagnostics, '引用未定义的 tag "ghost"')).toBe(true);
-    expect(result.diagnostics.some((d) => d.origin?.blockId === 'f1' && d.path === '/blocks/2/params/tag')).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(result.flattened).toBeDefined();
+    expect(tagErrors(result.diagnostics)).toEqual([]);
+    const info = result.diagnostics.filter((d) => d.code === 'I_FROM_NO_GOTO');
+    expect(info).toHaveLength(1);
+    expect(info[0].severity).toBe('info');
+    expect(info[0].origin?.blockId).toBe('f1');
+    expect(info[0].path).toBe('/blocks/2/params/tag');
+    expect(result.flattened?.nodes.find((n) => n.id === '__goto_zero__f1')).toMatchObject({
+      type: 'Constant',
+      params: { value: 0 },
+    });
+    expect(result.flattened?.edges[0].from).toEqual({ id: '__goto_zero__f1', port: 'y' });
   });
 
   it('Goto 缺少输入线（tag 无法解析）', () => {

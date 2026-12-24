@@ -246,11 +246,11 @@
         align-items: center; justify-content: center; flex-direction: column;
         font-size: 12px; font-weight: 600; color: #24324c; overflow: visible;
       }
-      /* 模块自身的固有标签（功能/类型）居中显示 */
+      /* 模块自身的固有标签（功能/类型）居中显示：层级高于底部名称，避免 Goto 标签中的 g 等下伸字符被遮挡 */
       .ode-block-type {
         position: absolute; top: 50%; left: 50%; transform: translate(-50%, -55%);
         font-size: 12px; font-weight: 650; line-height: 1; color: inherit;
-        white-space: nowrap; pointer-events: none; z-index: 1;
+        background: transparent; white-space: nowrap; pointer-events: none; z-index: 2;
       }
       /* 主符号旁的小字细节（常量标记 / Goto/From 标签 / 源模式提示） */
       .ode-block-detail {
@@ -259,7 +259,7 @@
       /* 紧凑节点（默认高度 2 个网格单位 = 40px）：常量 / 别名 / 无输入源模式 */
       .ode-block[data-compact="true"] .ode-block-type {
         transform: translate(-50%, -50%);
-        max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis;
+        max-width: calc(100% - 24px); overflow: clip; overflow-clip-margin: 4px; text-overflow: ellipsis;
         font-size: 13px; letter-spacing: .2px;
       }
       .ode-block[data-compact="true"] .ode-block-detail { font-size: 10px; }
@@ -277,9 +277,10 @@
       /* 薄型节点（Goto / From / Inport / Outport，高 1.5 格 = 30px）：
          中心属性约 11px、底部名称 8px，上下错开不重叠；覆盖 40px 紧凑排版 */
       .ode-block[data-thin="true"] { padding: 0; }
+      /* 用 overflow:clip + 外扩裁剪边界保留水平省略，同时不裁掉 g/y/p 等下伸字符（line-height:1 的行盒会截断） */
       .ode-block[data-thin="true"] .ode-block-type {
         top: 42%; transform: translate(-50%, -50%);
-        max-width: calc(100% - 20px); overflow: hidden; text-overflow: ellipsis;
+        max-width: calc(100% - 20px); overflow: clip; overflow-clip-margin: 4px; text-overflow: ellipsis;
         font-size: 11px; letter-spacing: 0;
       }
       .ode-block[data-thin="true"] .ode-block-label {
@@ -290,10 +291,10 @@
       .ode-block[data-block-type="From"][data-thin="true"] .ode-block-type {
         max-width: calc(100% - 36px);
       }
-      /* 模块名称统一显示在最下方：衬线体、比正文小一号，过长省略避免溢出 */
+      /* 模块名称统一显示在最下方：衬线体、比正文小一号，过长省略避免溢出；背景透明以免遮挡中间文本 */
       .ode-block-label {
         position: absolute; left: 6px; right: 6px; bottom: 2px;
-        padding: 0; text-align: center; line-height: 1.2;
+        padding: 0; background: transparent; text-align: center; line-height: 1.2;
         font-family: Georgia, "Times New Roman", "Songti SC", SimSun, serif;
         font-size: 11px; font-weight: 500;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -648,12 +649,14 @@
       .model-diagnostic-item:hover { border-color: var(--accent); }
       .model-diagnostic-item[data-severity="error"] { border-left-color: #c92a2a; }
       .model-diagnostic-item[data-severity="warning"] { border-left-color: #d9480f; }
+      .model-diagnostic-item[data-severity="info"] { border-left-color: #1c7ed6; }
       .model-diagnostic-item[data-active="true"] {
         background: #fff4e6; border-color: #d9480f;
         box-shadow: 0 0 0 1px rgba(217, 72, 15, .35);
       }
       .model-diagnostic-severity { font-weight: 650; color: #c92a2a; }
       .model-diagnostic-item[data-severity="warning"] .model-diagnostic-severity { color: #d9480f; }
+      .model-diagnostic-item[data-severity="info"] .model-diagnostic-severity { color: #1c7ed6; }
       .model-diagnostic-code { font-family: ui-monospace, Consolas, monospace; font-weight: 600; }
       .model-diagnostic-message { flex: 1 1 auto; }
       .model-diagnostic-loc { color: var(--muted); font-size: 10px; }

@@ -2072,7 +2072,7 @@ function CompileDiagnosticsPanel(props: { services: AppServices }): ReactElement
       createElement(
         'span',
         { className: 'model-diagnostic-severity' },
-        diagnostic.severity === 'warning' ? '警告' : '错误',
+        diagnostic.severity === 'info' ? '提示' : diagnostic.severity === 'warning' ? '警告' : '错误',
       ),
       createElement('span', { className: 'model-diagnostic-code' }, String(diagnostic.code)),
       createElement('span', { className: 'model-diagnostic-message' }, diagnostic.message),

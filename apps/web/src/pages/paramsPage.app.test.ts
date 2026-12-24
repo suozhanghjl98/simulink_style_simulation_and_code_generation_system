@@ -100,7 +100,7 @@ describe('全局参数页与建模分组子页', () => {
     const mounted = await mountApp(makeDocument({ alpha: { value: 2, type: 'int32' } }));
     const { app, q, qAll } = mounted;
     try {
-      expect(qAll('[data-testid^="nav-"]')).toHaveLength(4);
+      expect(qAll('[data-testid^="nav-"]')).toHaveLength(5);
       expect(q('[data-testid="model-group-nav"]')).not.toBeNull();
       expect(q('[data-testid="subnav-model"]')?.getAttribute('aria-current')).toBe('page');
       expect(q('[data-testid="subnav-params"]')?.getAttribute('aria-current')).toBeNull();

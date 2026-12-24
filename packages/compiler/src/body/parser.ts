@@ -199,7 +199,10 @@ class Parser {
   readonly inputsUsed = new Set<string>();
   readonly nonStandardFor: IRStatement[] = [];
 
-  constructor(source: string, private readonly ctx: ParseContext) {
+  private readonly ctx: ParseContext;
+
+  constructor(source: string, ctx: ParseContext) {
+    this.ctx = ctx;
     this.tokens = tokenize(source);
   }
 

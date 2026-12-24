@@ -2,7 +2,7 @@
 import type { DiagnosticCode } from './constants';
 import { DIAGNOSTIC_SEVERITY, type KnownDiagnosticCode } from './constants';
 
-export type DiagnosticSeverity = 'error' | 'warning';
+export type DiagnosticSeverity = 'error' | 'warning' | 'info';
 
 /** 受限函数体文本中的字符区间（T20 高亮用） */
 export interface CharacterRange {

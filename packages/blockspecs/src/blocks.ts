@@ -270,15 +270,15 @@ export const CONSTANT_SPEC: BlockSpec = {
  * Goto / From 别名块：Goto 单入无出，From 无入单出；按 tag 配对，
  * 展平阶段消除并重连为直接边（不进入执行计划）。
  */
-/** Goto/From 别名参数：仅 tag（信号形状由连线属性推导，不在此重复声明） */
-const ALIAS_PARAMS: JsonSchema = {
+/** From 别名参数：仅 tag（信号形状由连线属性推导，不在此重复声明） */
+const FROM_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
-  title: 'Goto/From 别名参数',
+  title: 'From 别名参数',
   type: 'object',
   properties: {
     tag: {
       title: '标签',
-      description: 'Goto 与 From 按 tag 配对；同一 tag 只能有一个 Goto，From 可多个',
+      description: '按 tag 自动匹配可见的局部 Goto（本实例 > 父实例 > …），未命中则匹配全局 Goto',
       type: 'string',
       minLength: 1,
     },
@@ -287,12 +287,28 @@ const ALIAS_PARAMS: JsonSchema = {
   additionalProperties: false,
 };
 
+/** Goto 别名参数：tag 与可选 scope（仅 Goto 具备作用域选项） */
+const GOTO_PARAMS: JsonSchema = {
+  ...FROM_PARAMS,
+  title: 'Goto 别名参数',
+  properties: {
+    ...FROM_PARAMS.properties,
+    scope: {
+      title: '作用域',
+      description: 'local（缺省）：tag 按实例路径隔离，在所属实例及下级子模块可见并遮蔽更高层同名 tag；global：全模型可见且同一 tag 唯一',
+      type: 'string',
+      enum: ['global', 'local'],
+      default: 'local',
+    },
+  },
+};
+
 export const GOTO_SPEC: BlockSpec = {
   id: 'Goto',
   displayName: 'Goto',
   kind: 'alias',
   ports: [{ name: 'u', direction: 'in', type: 'real' }],
-  params: ALIAS_PARAMS,
+  params: GOTO_PARAMS,
   isStateElement: false,
   stateCount: 0,
   samplePeriod: {
@@ -312,7 +328,7 @@ export const FROM_SPEC: BlockSpec = {
   displayName: 'From',
   kind: 'alias',
   ports: [{ name: 'y', direction: 'out', type: 'real' }],
-  params: ALIAS_PARAMS,
+  params: FROM_PARAMS,
   isStateElement: false,
   stateCount: 0,
   samplePeriod: {

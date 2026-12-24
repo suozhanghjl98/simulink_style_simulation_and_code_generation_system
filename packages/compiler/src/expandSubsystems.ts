@@ -5,7 +5,8 @@
  *   保证多实例/嵌套不冲突；
  * - 接口标签（Inport / Outport）不进入展开结果：通过零长度“连接别名”把父级连线与
  *   内部下游/上游连通，正确处理扇入、扇出、标签直连与嵌套；
- * - Goto/From 的 tag 在子模块内部按实例前缀重写，避免与外部或兄弟子模块冲突；
+ * - Goto 的 scope='local'（缺省）按实例路径前缀隔离，在其所属实例与所有下级子模块中可见；
+ *   scope='global' 保持原 tag 全模型可见；From 从自身实例向上查找可见局部 tag，未命中则匹配全局 tag；
  * - Observer 保留名称/分组，块 ID（即 probe id）为命名空间后 ID；
  * - 展开结果不含 Subsystem / Inport / Outport 块；无子模块的文档原样透传。
  */
@@ -61,6 +62,8 @@ interface LocalScope {
 }
 
 const SEP = '\u0000';
+/** 根作用域局部 Goto 的 tag 前缀（与全局 tag、实例路径前缀区分） */
+export const ROOT_LOCAL_TAG_PREFIX = '__scope_root__/';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -78,18 +81,22 @@ function escapePointer(token: string): string {
   return token.replace(/~/g, '~0').replace(/\//g, '~1');
 }
 
-/** 子模块内 Goto/From 的 tag 按实例前缀限定作用域 */
-function scopedBlock(block: SemanticBlock, id: string, prefix: string): SemanticBlock {
+/** 按解析后的可见作用域重写 Goto/From 的 tag；其余情况保持原 tag */
+function renameBlock(block: SemanticBlock, id: string, tagOverride?: string): SemanticBlock {
   const params = isRecord(block.params) ? { ...block.params } : {};
-  if (
-    prefix !== '' &&
-    (block.type === 'Goto' || block.type === 'From') &&
-    typeof params.tag === 'string' &&
-    params.tag.trim() !== ''
-  ) {
-    params.tag = `${prefix}${params.tag}`;
-  }
+  if (tagOverride !== undefined) params.tag = tagOverride;
   return { ...block, id, params };
+}
+
+/** 合并由外到内的局部参数链（内层遮蔽同名外层） */
+function mergeLocalScopes(chain: readonly LocalScope[]): LocalScope {
+  const merged: LocalScope = { params: {}, keys: {}, values: {} };
+  for (const scope of chain) {
+    Object.assign(merged.params, scope.params);
+    Object.assign(merged.keys, scope.keys);
+    Object.assign(merged.values, scope.values);
+  }
+  return merged;
 }
 
 /**
@@ -148,6 +155,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     valuesPath: string,
     blockId: string,
     instancePrefix: string,
+    visibleParams: Readonly<Record<string, unknown>>,
   ): LocalScope | undefined => {
     const decls = getDeclarations(defId, def);
     const result = resolveInstanceParameterValues(decls, rawValues, valuesPath, blockId);
@@ -161,6 +169,16 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
       keys[name] = key;
       values[name] = value;
       localConstants[key] = value;
+      if (Object.prototype.hasOwnProperty.call(visibleParams, name)) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.I_PARAM_SHADOWED,
+            `局部参数 "${name}" 遮蔽了更高层的同名参数（实例 ${blockId}）`,
+            `/semantic/subsystems/${escapePointer(defId)}/parameters/${escapePointer(name)}`,
+            { origin: { blockId } },
+          ),
+        );
+      }
     }
     return { params: { ...result.resolved }, keys, values };
   };
@@ -174,6 +192,16 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     (normalized.lines ?? []).map((line) => String(line?.id ?? '')),
   );
 
+  /** 由内到外查找可见的局部 Goto tag（本实例 > 父实例 > …） */
+  const tagScopeStack: Array<Map<string, string>> = [];
+  const resolveLocalTag = (rawTag: string): string | undefined => {
+    for (let i = tagScopeStack.length - 1; i >= 0; i -= 1) {
+      const hit = tagScopeStack[i]!.get(rawTag);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  };
+
   const inlineScope = (
     blocks: readonly SemanticBlock[],
     lines: readonly Line[],
@@ -181,10 +209,22 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
     instanceId: string | undefined,
     stack: readonly string[],
     defBasePath: string,
-    locals: LocalScope | undefined,
+    localChain: readonly LocalScope[],
   ): void => {
     const idMap = new Map<string, string>();
     const blockList = Array.isArray(blocks) ? blocks : [];
+    const instanceLocalPrefix = prefix === '' ? ROOT_LOCAL_TAG_PREFIX : prefix;
+    // 先收集本实例声明的局部 Goto，保证 From 位于 Goto 之前也能按作用域解析
+    const localTagFrame = new Map<string, string>();
+    for (const block of blockList) {
+      if (!block || typeof block !== 'object' || String(block.type) !== 'Goto') continue;
+      const params = isRecord(block.params) ? block.params : {};
+      const rawTag = typeof params.tag === 'string' ? params.tag.trim() : '';
+      if (rawTag === '' || params.scope === 'global') continue;
+      localTagFrame.set(rawTag, `${instanceLocalPrefix}${rawTag}`);
+    }
+    tagScopeStack.push(localTagFrame);
+
     for (let blockIndex = 0; blockIndex < blockList.length; blockIndex += 1) {
       const block = blockList[blockIndex];
       if (!block || typeof block !== 'object') continue;
@@ -219,6 +259,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
           );
           continue;
         }
+        const outerLocals = mergeLocalScopes(localChain);
         const childLocals = resolveScopeLocals(
           def,
           defId,
@@ -226,6 +267,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
           `${defBasePath}/blocks/${blockIndex}/params/parameterValues`,
           newId,
           `${newId}/`,
+          { ...globalParams, ...outerLocals.params },
         );
         if (childLocals === undefined) continue;
         const meta: InstanceMeta = {
@@ -241,7 +283,7 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
           newId,
           [...stack, defId],
           `/semantic/subsystems/${escapePointer(defId)}`,
-          childLocals,
+          [...localChain, childLocals],
         );
         continue;
       }
@@ -257,15 +299,26 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
         continue;
       }
       if (!leafBlocks.has(newId)) {
-        let resolvedBlock = scopedBlock(block, newId, prefix);
+        let tagOverride: string | undefined;
+        if (type === 'Goto' || type === 'From') {
+          const params = isRecord(block.params) ? block.params : {};
+          const rawTag = typeof params.tag === 'string' ? params.tag.trim() : '';
+          if (rawTag !== '') {
+            if (type === 'Goto' && params.scope !== 'global') {
+              tagOverride = `${instanceLocalPrefix}${rawTag}`;
+            } else if (type === 'From') {
+              tagOverride = resolveLocalTag(rawTag);
+            }
+          }
+        }
+        let resolvedBlock = renameBlock(block, newId, tagOverride);
         if (instanceId !== undefined) {
-          // 定义内块：按当前实例作用域（全局 + 局部，局部优先）解析参数引用
+          // 定义内块：按当前实例作用域（全局 + 由外到内的局部参数，内层优先）解析参数引用
+          const effectiveLocals = mergeLocalScopes(localChain);
           const effective: Record<string, ScopedParameter> = {};
           for (const [name, param] of Object.entries(globalParams)) effective[name] = param;
-          if (locals) {
-            for (const [name, param] of Object.entries(locals.params)) {
-              effective[name] = { ...param, local: true };
-            }
+          for (const [name, param] of Object.entries(effectiveLocals.params)) {
+            effective[name] = { ...param, local: true };
           }
           resolvedBlock = resolveBlockParameterRefs(
             resolvedBlock,
@@ -274,18 +327,18 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
             defaults,
             diagnostics,
           );
-          if (resolvedBlock.type === 'Compute' && locals && Object.keys(locals.keys).length > 0) {
+          if (resolvedBlock.type === 'Compute' && Object.keys(effectiveLocals.keys).length > 0) {
             const existing = isRecord(resolvedBlock.params) ? resolvedBlock.params : {};
             const localTypes: Record<string, string> = {};
-            for (const [name, key] of Object.entries(locals.keys)) {
-              const param = locals.params[name];
+            for (const [name, key] of Object.entries(effectiveLocals.keys)) {
+              const param = effectiveLocals.params[name];
               if (param) localTypes[key] = param.type;
             }
             resolvedBlock = {
               ...resolvedBlock,
               params: {
                 ...existing,
-                __localParams: { ...locals.keys },
+                __localParams: { ...effectiveLocals.keys },
                 ...(Object.keys(localTypes).length > 0 ? { __localParamTypes: localTypes } : {}),
               },
             };
@@ -307,11 +360,12 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
         to: { block: toBlock, port: String(line.to?.port ?? '') },
       });
     }
+    tagScopeStack.pop();
   };
 
-  inlineScope(normalized.blocks ?? [], normalized.lines ?? [], '', undefined, [], '/semantic', undefined);
+  inlineScope(normalized.blocks ?? [], normalized.lines ?? [], '', undefined, [], '/semantic', []);
 
-  if (diagnostics.length > 0) {
+  if (diagnostics.some((d) => d.severity === 'error')) {
     return { ok: false, diagnostics };
   }
 

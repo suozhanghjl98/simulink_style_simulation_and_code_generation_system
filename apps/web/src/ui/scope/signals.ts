@@ -26,7 +26,8 @@ export function probeSeriesId(probe: ProbeDescriptor): string {
 /**
  * 从冻结契约的 Semantic 构造曲线目录：
  * 1) Observer 块：只有连到输入端口 `u` 的信号才登记；名称取 params.name（缺省块 ID），
- *    分组取 params.group（缺省「默认」）；
+ *    分组取 params.group（缺省「默认」）；递归展开子模块实例，probe/series id 与
+ *    编译器展开后的命名空间块 ID（`实例路径/块 ID`）一致；
  * 2) 兼容旧 `semantic.config.probes`（作为额外观测信号，缺省分组「默认」）。
  */
 export function buildSignalCatalog(semantic: Semantic): SignalCatalog {
@@ -35,29 +36,55 @@ export function buildSignalCatalog(semantic: Semantic): SignalCatalog {
   const seenProbeIds = new Set<string>();
   const seenLineIds = new Set<string>();
   const seenSeries = new Set<string>();
+  const defs = semantic.subsystems ?? {};
+  type Blocks = NonNullable<Semantic['blocks']>;
+  type Lines = NonNullable<Semantic['lines']>;
 
-  for (const block of semantic.blocks ?? []) {
-    if (block.type !== 'Observer') continue;
-    const params = (block.params ?? {}) as Record<string, unknown>;
-    const incoming = (semantic.lines ?? []).find(
-      (line) => line.to?.block === block.id && line.to?.port === 'u',
-    );
-    if (!incoming) continue; // 未连接信号不进入结果目录
-    const rawName = typeof params.name === 'string' ? params.name.trim() : '';
-    const rawGroup = typeof params.group === 'string' ? params.group.trim() : '';
-    const seriesId = block.id;
-    if (!seriesId || seenSeries.has(seriesId)) continue;
-    seenSeries.add(seriesId);
-    seenProbeIds.add(block.id);
-    probes.push({
-      id: block.id,
-      label: rawName !== '' ? rawName : block.id,
-      lineId: incoming.id,
-      seriesId,
-      group: rawGroup !== '' ? rawGroup : '默认',
-      enabled: true,
-    });
-  }
+  const collect = (
+    blocks: Blocks,
+    scopeLines: Lines,
+    prefix: string,
+    stack: readonly string[],
+  ): void => {
+    for (const block of blocks) {
+      if (!block) continue;
+      const params = (block.params ?? {}) as Record<string, unknown>;
+      if (block.type === 'Observer') {
+        const incoming = scopeLines.find(
+          (line) => line.to?.block === block.id && line.to?.port === 'u',
+        );
+        if (!incoming) continue; // 未连接信号不进入结果目录
+        const rawName = typeof params.name === 'string' ? params.name.trim() : '';
+        const rawGroup = typeof params.group === 'string' ? params.group.trim() : '';
+        const seriesId = `${prefix}${block.id}`;
+        if (!seriesId || seenSeries.has(seriesId)) continue;
+        seenSeries.add(seriesId);
+        seenProbeIds.add(seriesId);
+        probes.push({
+          id: seriesId,
+          label: rawName !== '' ? rawName : seriesId,
+          lineId: `${prefix}${String(incoming.id ?? '')}`,
+          seriesId,
+          group: rawGroup !== '' ? rawGroup : '默认',
+          enabled: true,
+        });
+      } else if (block.type === 'Subsystem') {
+        const defId = typeof params.definition === 'string' ? params.definition : '';
+        const def = defs[defId];
+        if (!def || stack.includes(defId)) continue;
+        collect(def.blocks ?? [], def.lines ?? [], `${prefix}${block.id}/`, [...stack, defId]);
+      }
+    }
+    for (const line of scopeLines) {
+      if (!line.id) continue;
+      const id = `${prefix}${line.id}`;
+      if (seenLineIds.has(id)) continue;
+      seenLineIds.add(id);
+      lines.push({ id });
+    }
+  };
+
+  collect(semantic.blocks ?? [], semantic.lines ?? [], '', []);
 
   for (const probe of semantic.config?.probes ?? []) {
     const id = probe.id ?? probe.name;
@@ -75,11 +102,6 @@ export function buildSignalCatalog(semantic: Semantic): SignalCatalog {
         : { group: '默认' }),
       enabled: probe.enabled !== false,
     });
-  }
-  for (const line of semantic.lines ?? []) {
-    if (!line.id || seenLineIds.has(line.id)) continue;
-    seenLineIds.add(line.id);
-    lines.push({ id: line.id });
   }
   return { probes, lines };
 }

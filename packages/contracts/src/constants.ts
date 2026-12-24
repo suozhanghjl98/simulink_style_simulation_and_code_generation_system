@@ -59,6 +59,8 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_CODEGEN_LOOP: 'E_CODEGEN_LOOP',
   /** 子模块代码生成：范围内出现不支持的块类型 */
   E_CODEGEN_UNSUPPORTED: 'E_CODEGEN_UNSUPPORTED',
+  /** 子模块代码生成：块 ID 含路径分隔符、展开后路径重复或 C 标识符冲突 */
+  E_CODEGEN_IDENTIFIER: 'E_CODEGEN_IDENTIFIER',
   /** 类型推定：状态块 / 组件端口缺少 dtype */
   E_TYPE_MISSING: 'E_TYPE_MISSING',
   /** 类型推定：同一信号网被约束为冲突的类型 */
@@ -79,6 +81,10 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_SIGNAL_UNCONNECTED: 'E_SIGNAL_UNCONNECTED',
   /** 信号变量：Signal Read 缺少对应 Signal Write（warning，输出 0） */
   W_SIGNAL_READ_NO_WRITE: 'W_SIGNAL_READ_NO_WRITE',
+  /** Goto/From：From 缺少匹配 Goto（info，输出常量 0，不阻断） */
+  I_FROM_NO_GOTO: 'I_FROM_NO_GOTO',
+  /** 参数遮蔽：局部参数遮蔽更高层同名参数（info，不阻断） */
+  I_PARAM_SHADOWED: 'I_PARAM_SHADOWED',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -88,7 +94,7 @@ export type KnownDiagnosticCode =
 /** 允许后续任务追加诊断码，同时保留已知码的 IDE 提示 */
 export type DiagnosticCode = KnownDiagnosticCode | (string & {});
 
-export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning'> = {
+export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning' | 'info'> = {
   E_LOOP_NO_STATE: 'error',
   E_DISCRETE_SRC: 'error',
   E_GOTO_TAG: 'error',
@@ -109,6 +115,7 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_CODEGEN_PORT: 'error',
   E_CODEGEN_LOOP: 'error',
   E_CODEGEN_UNSUPPORTED: 'error',
+  E_CODEGEN_IDENTIFIER: 'error',
   E_TYPE_MISSING: 'error',
   E_TYPE_CONFLICT: 'error',
   E_TYPE_UNRESOLVED: 'error',
@@ -119,6 +126,8 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_SIGNAL_DOMAIN: 'error',
   E_SIGNAL_UNCONNECTED: 'error',
   W_SIGNAL_READ_NO_WRITE: 'warning',
+  I_FROM_NO_GOTO: 'info',
+  I_PARAM_SHADOWED: 'info',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(

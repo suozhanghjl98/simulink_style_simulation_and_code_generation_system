@@ -654,3 +654,87 @@ describe('组件 C 代码生成：Goto/From 与嵌套子模块', () => {
     expect(source).toContain('((float)((in->r) + (in->r)))');
   });
 });
+
+describe('组件 C 代码生成：标识符确定性诊断', () => {
+  it('块 ID 含路径分隔符 "/" 时阻断并给出 E_CODEGEN_IDENTIFIER', () => {
+    const semantic: Semantic = {
+      blocks: [{ id: 'ctrl', type: 'Subsystem', params: { definition: 'def_ctrl' } }],
+      lines: [],
+      boundaries: { inputs: [], constants: {}, outputs: [] },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 }, codegen: { targets: ['ctrl'] } },
+      subsystems: {
+        def_ctrl: {
+          blocks: [{ id: 'a/b', type: 'Constant', params: { value: 1 } }],
+          lines: [],
+        },
+      },
+    };
+    const result = generateSubsystemC99(semantic);
+    expect(result.ok).toBe(false);
+    expect(codes(result.diagnostics)).toContain('E_CODEGEN_IDENTIFIER');
+    expect(result.diagnostics.some((d) => d.path.endsWith('/blocks/0/id'))).toBe(true);
+  });
+
+  it('同一子模块定义内重复块 ID 时阻断而非静默覆盖', () => {
+    const semantic: Semantic = {
+      blocks: [{ id: 'ctrl', type: 'Subsystem', params: { definition: 'def_ctrl' } }],
+      lines: [],
+      boundaries: { inputs: [], constants: {}, outputs: [] },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 }, codegen: { targets: ['ctrl'] } },
+      subsystems: {
+        def_ctrl: {
+          blocks: [
+            { id: 'dup', type: 'Constant', params: { value: 1 } },
+            { id: 'dup', type: 'Constant', params: { value: 2 } },
+          ],
+          lines: [],
+        },
+      },
+    };
+    const result = generateSubsystemC99(semantic);
+    expect(result.ok).toBe(false);
+    expect(codes(result.diagnostics)).toContain('E_CODEGEN_IDENTIFIER');
+  });
+
+  const localCollisionSemantic = (secondId: string): Semantic => ({
+    blocks: [{ id: 'ctrl', type: 'Subsystem', params: { definition: 'def_ctrl' } }],
+    lines: [],
+    boundaries: { inputs: [], constants: {}, outputs: [] },
+    config: {
+      solver: { type: 'fixed-step-euler', h: 0.01 },
+      codegen: { targets: ['ctrl'], defaultFloat: 'float64' },
+    },
+    subsystems: {
+      def_ctrl: {
+        blocks: [
+          { id: 'in_r', type: 'Inport', params: { name: 'r', dtype: 'float64' } },
+          { id: 'calc-1', type: 'Compute', params: { body: 'def f(r):\n    tmp = r + 1\n    return tmp' } },
+          { id: secondId, type: 'Compute', params: { body: 'def f(r):\n    tmp = r + 2\n    return tmp' } },
+          { id: 'sum', type: 'Compute', params: { body: 'def f(a, b):\n    return a + b' } },
+          { id: 'out', type: 'Outport', params: { name: 'y' } },
+        ],
+        lines: [
+          { id: 'l1', from: { block: 'in_r', port: 'y' }, to: { block: 'calc-1', port: 'r' } },
+          { id: 'l2', from: { block: 'in_r', port: 'y' }, to: { block: secondId, port: 'r' } },
+          { id: 'l3', from: { block: 'calc-1', port: 'tmp' }, to: { block: 'sum', port: 'a' } },
+          { id: 'l4', from: { block: secondId, port: 'tmp' }, to: { block: 'sum', port: 'b' } },
+          { id: 'l5', from: { block: 'sum', port: 'y' }, to: { block: 'out', port: 'u' } },
+        ],
+      },
+    },
+  });
+
+  it('块 ID 经 sanitize 折叠导致 Compute 局部变量同名时阻断', () => {
+    const result = generateSubsystemC99(localCollisionSemantic('calc_1'));
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(false);
+    expect(codes(result.diagnostics)).toContain('E_CODEGEN_IDENTIFIER');
+    expect(result.diagnostics.some((d) => d.message.includes('loc_calc_1_tmp'))).toBe(true);
+  });
+
+  it('含连字符但不碰撞的块 ID 正常生成', () => {
+    const result = generateSubsystemC99(localCollisionSemantic('calc_2'));
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    expect(result.source).toContain('loc_calc_1_tmp');
+    expect(result.source).toContain('loc_calc_2_tmp');
+  });
+});

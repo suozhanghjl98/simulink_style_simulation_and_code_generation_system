@@ -235,15 +235,16 @@ describe('validateBlockParams：正例、反例与边界值', () => {
   });
 
   it.each([
-    ['Goto', GOTO_SPEC],
-    ['From', FROM_SPEC],
-  ] as const)('%s 仅 tag 参数（type/dimension 已移除）且拒绝额外属性', (_name, spec) => {
+    ['Goto', GOTO_SPEC, ['tag', 'scope']],
+    ['From', FROM_SPEC, ['tag']],
+  ] as const)('%s 参数 schema 与额外属性拒绝', (_name, spec, expectedKeys) => {
     expect(spec.kind).toBe('alias');
     expect(spec.isStateElement).toBe(false);
     expect(spec.stateCount).toBe(0);
     expect(spec.codegen.enabled).toBe(false);
-    expect(Object.keys(spec.params.properties ?? {})).toEqual(['tag']);
+    expect(Object.keys(spec.params.properties ?? {})).toEqual([...expectedKeys]);
     expect(spec.params.required).toEqual(['tag']);
+    expect(spec.params.additionalProperties).toBe(false);
     expect(validateBlockParams(spec, { tag: 'T' }).valid).toBe(true);
     expect(validateBlockParams(spec, { tag: 'T', type: 'real' }).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: 'T', dimension: 1 }).valid).toBe(false);
@@ -251,6 +252,20 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(spec, { tag: '' }).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: 1 }).valid).toBe(false);
     expect(validateBlockParams(spec, { tag: 'T', color: 'red' }).valid).toBe(false);
+  });
+
+  it('仅 Goto 支持 scope=global|local（缺省 local），From 不接受 scope', () => {
+    expect(GOTO_SPEC.params.properties?.scope).toMatchObject({
+      type: 'string',
+      enum: ['global', 'local'],
+      default: 'local',
+    });
+    expect(validateBlockParams(GOTO_SPEC, { tag: 'T', scope: 'global' }).valid).toBe(true);
+    expect(validateBlockParams(GOTO_SPEC, { tag: 'T', scope: 'local' }).valid).toBe(true);
+    expect(validateBlockParams(GOTO_SPEC, { tag: 'T', scope: 'private' }).valid).toBe(false);
+    expect(validateBlockParams(GOTO_SPEC, { tag: 'T', scope: '' }).valid).toBe(false);
+    expect(validateBlockParams(FROM_SPEC, { tag: 'T', scope: 'local' }).valid).toBe(false);
+    expect(validateBlockParams(FROM_SPEC, { tag: 'T', scope: 'global' }).valid).toBe(false);
   });
 
   it('接口标签参数：Inport 仅 name + 可设置 dtype（默认 defaultFloat），Outport 仅 name；均无 order/dtype 冗余', () => {

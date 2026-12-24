@@ -218,11 +218,13 @@ interface StateRef {
 class StateAllocator {
   private readonly used = new Set<number>();
   private next = 0;
+  private readonly refs: readonly StateRef[];
+  private readonly label: string;
 
-  constructor(
-    private readonly refs: readonly StateRef[],
-    private readonly label: string,
-  ) {}
+  constructor(refs: readonly StateRef[], label: string) {
+    this.refs = refs;
+    this.label = label;
+  }
 
   get size(): number {
     return Math.max(1, ...this.refs.map((ref) => ref.index + 1));

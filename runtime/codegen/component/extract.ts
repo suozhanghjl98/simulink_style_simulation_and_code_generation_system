@@ -43,6 +43,7 @@ import {
   rewriteIRConstants,
   type ResolvedLocalParameterDecl,
 } from '../../../packages/compiler/src/localParams';
+import { ROOT_LOCAL_TAG_PREFIX } from '../../../packages/compiler/src/expandSubsystems';
 import { isDataType } from './types';
 
 export const SUBSYSTEM_MAX_DEPTH = 16;
@@ -165,6 +166,17 @@ function compareLabels(
   b: { blockId: string },
 ): number {
   return a.blockId < b.blockId ? -1 : a.blockId > b.blockId ? 1 : 0;
+}
+
+/** 合并由外到内的局部参数链（内层遮蔽同名外层） */
+function mergeLocalScopes(chain: readonly LocalScope[]): LocalScope {
+  const merged: LocalScope = { resolved: {}, keys: {}, values: {} };
+  for (const scope of chain) {
+    Object.assign(merged.resolved, scope.resolved);
+    Object.assign(merged.keys, scope.keys);
+    Object.assign(merged.values, scope.values);
+  }
+  return merged;
 }
 
 function parseLabelName(block: SemanticBlock): string {
@@ -334,6 +346,7 @@ export function extractComponentGraph(
   const mappedLines: Line[] = [];
   const subInstances = new Map<string, SubInstance>();
   const stack: string[] = [];
+  const assignedPaths = new Map<string, string>();
   let failed = false;
 
   const diag = (
@@ -388,6 +401,7 @@ export function extractComponentGraph(
     valuesPath: string,
     blockId: string,
     instancePrefix: string,
+    visibleParams: Readonly<Record<string, unknown>>,
   ): LocalScope | undefined => {
     const decls = getLocalDecls(def, defId);
     const result = resolveInstanceParameterValues(decls, rawValues, valuesPath, blockId);
@@ -402,15 +416,35 @@ export function extractComponentGraph(
       values[name] = value;
       constants[key] = value;
       localParameterTypes[key] = result.resolved[name]!.type;
+      if (Object.prototype.hasOwnProperty.call(visibleParams, name)) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.I_PARAM_SHADOWED,
+            `局部参数 "${name}" 遮蔽了更高层的同名参数（实例 ${blockId}）`,
+            `/semantic/subsystems/${escapePointer(defId)}/parameters/${escapePointer(name)}`,
+            { origin: { blockId } },
+          ),
+        );
+      }
     }
     return { resolved: { ...result.resolved }, keys, values };
+  };
+
+  /** 由内到外查找可见的局部 Goto tag（本实例 > 父实例 > …） */
+  const tagScopeStack: Array<Map<string, string>> = [];
+  const resolveLocalTag = (rawTag: string): string | undefined => {
+    for (let i = tagScopeStack.length - 1; i >= 0; i -= 1) {
+      const hit = tagScopeStack[i]!.get(rawTag);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
   };
 
   const inlineDef = (
     def: SubsystemDef,
     defId: string,
     prefix: string,
-    locals?: LocalScope,
+    localChain: readonly LocalScope[],
   ): void => {
     if (stack.length >= SUBSYSTEM_MAX_DEPTH) {
       diag(
@@ -435,12 +469,63 @@ export function extractComponentGraph(
     blocks.forEach((block, index) => {
       if (!block || typeof block !== 'object') return;
       const id = String(block.id ?? '');
-      if (id) localById.set(id, { block, index });
+      const blockPath = `/semantic/subsystems/${escapePointer(defId)}/blocks/${index}/id`;
+      if (!id) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_IDENTIFIER,
+          `子模块定义 ${defId} 的块 #${index} 缺少 id`,
+          blockPath,
+        );
+        return;
+      }
+      if (id.includes('/')) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_IDENTIFIER,
+          `块 ID "${id}" 不能包含路径分隔符 "/"（子模块展开以 "/" 拼接实例路径）`,
+          blockPath,
+          id,
+        );
+        return;
+      }
+      const duplicate = localById.get(id);
+      if (duplicate) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_IDENTIFIER,
+          `子模块定义 ${defId} 中块 ID "${id}" 重复（块 #${duplicate.index} 与 #${index}）`,
+          blockPath,
+          id,
+        );
+        return;
+      }
+      localById.set(id, { block, index });
     });
+    const effectiveLocals = mergeLocalScopes(localChain);
+    const instanceLocalPrefix = prefix === '' ? ROOT_LOCAL_TAG_PREFIX : prefix;
+    // 先收集本实例声明的局部 Goto，保证 From 位于 Goto 之前也能按作用域解析
+    const localTagFrame = new Map<string, string>();
+    for (const { block } of localById.values()) {
+      if (String(block.type) !== 'Goto') continue;
+      const params = isRecord(block.params) ? block.params : {};
+      const rawTag = typeof params.tag === 'string' ? params.tag.trim() : '';
+      if (rawTag === '' || params.scope === 'global') continue;
+      localTagFrame.set(rawTag, `${instanceLocalPrefix}${rawTag}`);
+    }
+    tagScopeStack.push(localTagFrame);
 
     for (const [localId, { block, index }] of localById) {
       const newId = `${prefix}${localId}`;
       const path = `/semantic/subsystems/${escapePointer(defId)}/blocks/${index}`;
+      const conflictPath = assignedPaths.get(newId);
+      if (conflictPath !== undefined) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_CODEGEN_IDENTIFIER,
+          `展开后块路径 "${newId}" 冲突（${conflictPath} 与 ${path}）`,
+          path,
+          newId,
+        );
+        continue;
+      }
+      assignedPaths.set(newId, path);
       const params = isRecord(block.params) ? { ...block.params } : {};
       const type = String(block.type);
       if (type === 'Subsystem') {
@@ -463,9 +548,10 @@ export function extractComponentGraph(
           `${path}/params/parameterValues`,
           newId,
           subPrefix,
+          { ...parameters, ...effectiveLocals.resolved },
         );
         if (childLocals === undefined) continue;
-        inlineDef(subDef, subDefId, subPrefix, childLocals);
+        inlineDef(subDef, subDefId, subPrefix, [...localChain, childLocals]);
         const inputLabels = new Map<string, string>();
         const outputLabels = new Map<string, string>();
         for (const subBlock of subDef.blocks ?? []) {
@@ -506,9 +592,19 @@ export function extractComponentGraph(
         continue;
       }
       if (type === 'Goto' || type === 'From') {
-        const rawTag = typeof params.tag === 'string' ? params.tag : '';
-        if (prefix !== '' && rawTag.trim() !== '') params.tag = `${prefix}${rawTag}`;
-        rawBlocks.set(newId, { id: newId, type, params, path, defId, index, ...(locals ? { localParams: locals } : {}) });
+        const rawTag = typeof params.tag === 'string' ? params.tag.trim() : '';
+        if (rawTag !== '') {
+          if (type === 'Goto' && params.scope !== 'global') {
+            params.tag = `${instanceLocalPrefix}${rawTag}`;
+          } else if (type === 'From') {
+            const resolvedTag = resolveLocalTag(rawTag);
+            if (resolvedTag !== undefined) params.tag = resolvedTag;
+          }
+        }
+        rawBlocks.set(newId, {
+          id: newId, type, params, path, defId, index,
+          ...(Object.keys(effectiveLocals.keys).length > 0 ? { localParams: effectiveLocals } : {}),
+        });
         continue;
       }
       if (
@@ -528,7 +624,10 @@ export function extractComponentGraph(
         );
         continue;
       }
-      rawBlocks.set(newId, { id: newId, type, params, path, defId, index, ...(locals ? { localParams: locals } : {}) });
+      rawBlocks.set(newId, {
+        id: newId, type, params, path, defId, index,
+        ...(Object.keys(effectiveLocals.keys).length > 0 ? { localParams: effectiveLocals } : {}),
+      });
     }
 
     const mapEndpoint = (
@@ -591,6 +690,7 @@ export function extractComponentGraph(
       if (typeof line.signal === 'string') mapped.signal = line.signal;
       mappedLines.push(mapped);
     });
+    tagScopeStack.pop();
     stack.pop();
   };
 
@@ -604,8 +704,9 @@ export function extractComponentGraph(
     `/semantic/blocks/${rootIndex >= 0 ? rootIndex : 0}/params/parameterValues`,
     options.targetId,
     '',
+    parameters,
   );
-  if (rootLocals !== undefined) inlineDef(options.def, options.defId, '', rootLocals);
+  if (rootLocals !== undefined) inlineDef(options.def, options.defId, '', [rootLocals]);
 
   // ---- 参数引用解析：全局参数（进参数结构体）与局部参数（每实例内联常量） ----
   const PARAM_KEYS_BY_TYPE: Readonly<Record<string, readonly string[]>> = {
@@ -773,6 +874,38 @@ export function extractComponentGraph(
       continue;
     }
     gotosByTag.set(tag, raw);
+  }
+
+  // From 找不到匹配 Goto：输出常量 0（类型由上下文推断）+ info，不阻断编译
+  const fromZero = new Map<string, string>();
+  for (const raw of [...rawBlocks.values()]) {
+    if (raw.type !== 'From') continue;
+    const tag = typeof raw.params.tag === 'string' ? raw.params.tag : '';
+    if (gotosByTag.has(tag)) continue;
+    diagnostics.push(
+      makeDiagnostic(
+        EXTENDED_DIAGNOSTIC_CODES.I_FROM_NO_GOTO,
+        `From 块 ${raw.id} 找不到匹配的 Goto（tag="${tag}"），输出恒为 0（类型由上下文推断）`,
+        `${raw.path}/params/tag`,
+        { origin: { blockId: raw.id } },
+      ),
+    );
+    const base = `__goto_zero__${raw.id.replace(/[^A-Za-z0-9_]/g, '_')}`;
+    let zeroId = base;
+    let seq = 1;
+    while (rawBlocks.has(zeroId)) {
+      seq += 1;
+      zeroId = `${base}_${seq}`;
+    }
+    rawBlocks.set(zeroId, {
+      id: zeroId,
+      type: 'Constant',
+      params: { value: 0 },
+      path: raw.path,
+      defId: raw.defId,
+      index: raw.index,
+    });
+    fromZero.set(raw.id, zeroId);
   }
 
   interface PreparedPorts {
@@ -967,6 +1100,8 @@ export function extractComponentGraph(
       const tag = typeof raw.params.tag === 'string' ? raw.params.tag : '';
       const goto = gotosByTag.get(tag);
       if (!goto) {
+        const zeroId = fromZero.get(raw.id);
+        if (zeroId) return `${zeroId}:y`;
         diag(
           DIAGNOSTIC_CODES.E_GOTO_TAG,
           `From 块 ${raw.id} 找不到配对 Goto（tag="${tag}"）`,

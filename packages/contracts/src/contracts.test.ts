@@ -25,6 +25,14 @@ describe('冻结常量与导出完备性', () => {
     for (const code of Object.values(DIAGNOSTIC_CODES)) {
       expect(DIAGNOSTIC_SEVERITY[code]).toBe(code.startsWith('W_') ? 'warning' : 'error');
     }
+    for (const code of Object.values(contracts.EXTENDED_DIAGNOSTIC_CODES)) {
+      expect(DIAGNOSTIC_SEVERITY[code]).toBe(
+        code.startsWith('I_') ? 'info' : code.startsWith('W_') ? 'warning' : 'error',
+      );
+    }
+    expect(contracts.ERROR_CODES).not.toContain('I_FROM_NO_GOTO');
+    expect(contracts.WARNING_CODES).not.toContain('I_FROM_NO_GOTO');
+    expect(contracts.WARNING_CODES).not.toContain('I_PARAM_SHADOWED');
   });
 
   it('版本与哈希算法常量冻结', () => {

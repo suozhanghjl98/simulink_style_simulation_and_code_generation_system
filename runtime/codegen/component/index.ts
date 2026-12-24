@@ -21,6 +21,7 @@ import type {
 import { functionRegistry as defaultFunctionRegistry } from '../../../packages/blockspecs/src/index';
 import {
   checkComponentInvariants,
+  detectLocalNameCollisions,
   emitComponentC,
   planComponentSchedule,
   type ComponentCodegenReport,
@@ -88,6 +89,10 @@ export function generateSubsystemC99(
   if (!inferred.ok) {
     return failure([...target.diagnostics, ...extracted.diagnostics, ...graph.warnings, ...inferred.diagnostics]);
   }
+  const identifierDiagnostics = detectLocalNameCollisions(graph, inferred);
+  if (identifierDiagnostics.length > 0) {
+    return failure([...inferred.diagnostics, ...identifierDiagnostics]);
+  }
 
   let emitted: ComponentEmitResult;
   try {
@@ -119,7 +124,12 @@ export function generateSubsystemC99(
   return {
     ok: true,
     files: emitted.files,
-    diagnostics: [...inferred.diagnostics, ...schedule.diagnostics, ...graph.warnings],
+    diagnostics: [
+      ...inferred.diagnostics,
+      ...schedule.diagnostics,
+      ...graph.warnings,
+      ...extracted.diagnostics.filter((d) => d.severity === 'info'),
+    ],
     header: emitted.header,
     source: emitted.source,
     code: emitted.code,

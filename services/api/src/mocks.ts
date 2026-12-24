@@ -180,7 +180,10 @@ export function createMockSpawn(child: MockSolverChild): MockSpawn {
 /** mock 编译执行器：只接受 CompileJobRequest，记录提交内容 */
 export class MockCompileExecutor implements CompileExecutor {
   readonly requests: CompileJobRequest[] = [];
-  constructor(private readonly result: Partial<CompilationResult> = {}) {}
+  private readonly result: Partial<CompilationResult>;
+  constructor(result: Partial<CompilationResult> = {}) {
+    this.result = result;
+  }
   submit(request: CompileJobRequest): CompilationResult {
     this.requests.push(request);
     return {

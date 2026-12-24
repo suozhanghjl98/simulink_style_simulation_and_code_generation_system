@@ -1,0 +1,100 @@
+{
+  "schemaVersion": "0.2",
+  "id": "demo-scope",
+  "name": "Goto/From 作用域与子模块参数继承演示",
+  "semantic": {
+    "parameters": {
+      "gain": { "value": 1, "type": "float64" }
+    },
+    "blocks": [
+      { "id": "c_bus", "type": "Constant", "params": { "value": 100 } },
+      { "id": "g_bus", "type": "Goto", "params": { "tag": "bus", "scope": "global" } },
+      { "id": "c_root", "type": "Constant", "params": { "value": 10 } },
+      { "id": "g_root", "type": "Goto", "params": { "tag": "sig" } },
+      { "id": "f_root_sig", "type": "From", "params": { "tag": "sig" } },
+      { "id": "mon_root_sig", "type": "Observer", "params": { "name": "根局部 sig=10", "group": "根作用域" } },
+      { "id": "f_root_bus", "type": "From", "params": { "tag": "bus" } },
+      { "id": "mon_root_bus", "type": "Observer", "params": { "name": "全局 bus=100", "group": "根作用域" } },
+      { "id": "f_ghost_root", "type": "From", "params": { "tag": "ghost" } },
+      { "id": "mon_ghost_root", "type": "Observer", "params": { "name": "缺 Goto → 0", "group": "根作用域" } },
+      { "id": "p", "type": "Subsystem", "params": { "definition": "def_parent", "parameterValues": { "gain": 3 } } }
+    ],
+    "lines": [
+      { "id": "r1", "from": { "block": "c_bus", "port": "y" }, "to": { "block": "g_bus", "port": "u" } },
+      { "id": "r2", "from": { "block": "c_root", "port": "y" }, "to": { "block": "g_root", "port": "u" } },
+      { "id": "r3", "from": { "block": "f_root_sig", "port": "y" }, "to": { "block": "mon_root_sig", "port": "u" } },
+      { "id": "r4", "from": { "block": "f_root_bus", "port": "y" }, "to": { "block": "mon_root_bus", "port": "u" } },
+      { "id": "r5", "from": { "block": "f_ghost_root", "port": "y" }, "to": { "block": "mon_ghost_root", "port": "u" } }
+    ],
+    "boundaries": { "inputs": [], "constants": {}, "outputs": [] },
+    "config": {
+      "solver": { "type": "fixed-step-euler", "h": 0.1, "stop": 0.1 }
+    },
+    "subsystems": {
+      "def_parent": {
+        "name": "父模块：声明局部 sig、遮蔽全局 gain",
+        "parameters": {
+          "gain": { "type": "float64", "default": 3, "external": true }
+        },
+        "blocks": [
+          { "id": "p_c", "type": "Constant", "params": { "value": 20 } },
+          { "id": "p_g_sig", "type": "Goto", "params": { "tag": "sig" } },
+          { "id": "p_f_sig", "type": "From", "params": { "tag": "sig" } },
+          { "id": "p_mon_sig", "type": "Observer", "params": { "name": "父局部遮蔽 sig=20", "group": "父模块" } },
+          { "id": "p_f_bus", "type": "From", "params": { "tag": "bus" } },
+          { "id": "p_calc", "type": "Compute", "params": { "body": "def f(u):\n    return mul(u, gain)" } },
+          { "id": "p_mon_gain", "type": "Observer", "params": { "name": "父参数 gain=3 → 300", "group": "父模块" } },
+          { "id": "p_c_inherit", "type": "Subsystem", "params": { "definition": "def_child_inherit" } },
+          { "id": "p_c_shadow", "type": "Subsystem", "params": { "definition": "def_child_shadow", "parameterValues": { "gain": 7 } } }
+        ],
+        "lines": [
+          { "id": "m1", "from": { "block": "p_c", "port": "y" }, "to": { "block": "p_g_sig", "port": "u" } },
+          { "id": "m2", "from": { "block": "p_f_sig", "port": "y" }, "to": { "block": "p_mon_sig", "port": "u" } },
+          { "id": "m3", "from": { "block": "p_f_bus", "port": "y" }, "to": { "block": "p_calc", "port": "u" } },
+          { "id": "m4", "from": { "block": "p_calc", "port": "y" }, "to": { "block": "p_mon_gain", "port": "u" } }
+        ]
+      },
+      "def_child_inherit": {
+        "name": "子模块：继承父局部 tag 与父参数",
+        "blocks": [
+          { "id": "i_f_sig", "type": "From", "params": { "tag": "sig" } },
+          { "id": "i_mon_sig", "type": "Observer", "params": { "name": "继承父局部 sig=20", "group": "子模块-继承" } },
+          { "id": "i_f_bus", "type": "From", "params": { "tag": "bus" } },
+          { "id": "i_mon_bus", "type": "Observer", "params": { "name": "跨父子全局 bus=100", "group": "子模块-继承" } },
+          { "id": "i_calc", "type": "Compute", "params": { "body": "def f(u):\n    return mul(u, gain)" } },
+          { "id": "i_mon_gain", "type": "Observer", "params": { "name": "继承父参数 gain=3 → 300", "group": "子模块-继承" } },
+          { "id": "i_f_ghost", "type": "From", "params": { "tag": "ghost" } },
+          { "id": "i_mon_ghost", "type": "Observer", "params": { "name": "子模块缺 Goto → 0", "group": "子模块-继承" } }
+        ],
+        "lines": [
+          { "id": "n1", "from": { "block": "i_f_sig", "port": "y" }, "to": { "block": "i_mon_sig", "port": "u" } },
+          { "id": "n2", "from": { "block": "i_f_bus", "port": "y" }, "to": { "block": "i_mon_bus", "port": "u" } },
+          { "id": "n3", "from": { "block": "i_f_bus", "port": "y" }, "to": { "block": "i_calc", "port": "u" } },
+          { "id": "n4", "from": { "block": "i_calc", "port": "y" }, "to": { "block": "i_mon_gain", "port": "u" } },
+          { "id": "n5", "from": { "block": "i_f_ghost", "port": "y" }, "to": { "block": "i_mon_ghost", "port": "u" } }
+        ]
+      },
+      "def_child_shadow": {
+        "name": "子模块：遮蔽父局部 tag 与父参数",
+        "parameters": {
+          "gain": { "type": "float64", "default": 7, "external": true }
+        },
+        "blocks": [
+          { "id": "s_c", "type": "Constant", "params": { "value": 30 } },
+          { "id": "s_g_sig", "type": "Goto", "params": { "tag": "sig" } },
+          { "id": "s_f_sig", "type": "From", "params": { "tag": "sig" } },
+          { "id": "s_mon_sig", "type": "Observer", "params": { "name": "子局部遮蔽 sig=30", "group": "子模块-遮蔽" } },
+          { "id": "s_f_bus", "type": "From", "params": { "tag": "bus" } },
+          { "id": "s_calc", "type": "Compute", "params": { "body": "def f(u):\n    return mul(u, gain)" } },
+          { "id": "s_mon_gain", "type": "Observer", "params": { "name": "子参数遮蔽 gain=7 → 700", "group": "子模块-遮蔽" } }
+        ],
+        "lines": [
+          { "id": "k1", "from": { "block": "s_c", "port": "y" }, "to": { "block": "s_g_sig", "port": "u" } },
+          { "id": "k2", "from": { "block": "s_f_sig", "port": "y" }, "to": { "block": "s_mon_sig", "port": "u" } },
+          { "id": "k3", "from": { "block": "s_f_bus", "port": "y" }, "to": { "block": "s_calc", "port": "u" } },
+          { "id": "k4", "from": { "block": "s_calc", "port": "y" }, "to": { "block": "s_mon_gain", "port": "u" } }
+        ]
+      }
+    }
+  }
+}

@@ -845,7 +845,7 @@ describe('P0 新增/复制模块语义', () => {
         'From-1',
       ]);
       expect(blockOf(cid).params).toEqual({ value: 1 });
-      expect(blockOf(gid).params).toEqual({ tag: 'A' });
+      expect(blockOf(gid).params).toEqual({ tag: 'A', scope: 'local' });
       expect(blockOf(fid).params).toEqual({ tag: 'A' });
       expect(validateBlockParams(constant, blockOf(cid).params).valid).toBe(true);
       expect(validateBlockParams(goto, blockOf(gid).params).valid).toBe(true);
@@ -878,7 +878,7 @@ describe('P0 新增/复制模块语义', () => {
       const dupGotoId = app.duplicateBlock(gid)!;
       expect(dupGotoId).toBe('Goto-2');
       expect(nodeOf(dupGotoId)).toMatchObject({ x: 640, y: 45, w: 120, h: 30 });
-      expect(blockOf(dupGotoId).params).toEqual({ tag: 'A' });
+      expect(blockOf(dupGotoId).params).toEqual({ tag: 'A', scope: 'local' });
 
       // 从块库点击插入（addBlock）同样带默认参数且尺寸紧凑
       await act(async () => {
@@ -1396,6 +1396,28 @@ describe('P0 编译状态、全局诊断与定位', () => {
       expect(app.modelUi.getState().diagnostics).toEqual([fallback]);
       expect(q('[data-testid="diagnostic-count"]')?.textContent).toBe('诊断 1');
       await act(async () => { app.route.set('model'); });
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('诊断列表区分 info/warning/error 文案与 data-severity', async () => {
+    const { app, qAll, dispose } = await mountApp();
+    try {
+      const info = makeDiagnostic('I_FROM_NO_GOTO', 'From 无匹配 Goto', '/semantic/blocks/0/params/tag', {
+        origin: { blockId: 'f1' },
+      });
+      const warning = makeDiagnostic('W_DYNAMIC_FLOW', '循环展开', '/semantic/blocks/1/params/body');
+      const error = makeDiagnostic('E_PARAM', '参数错误', '/semantic/blocks/2/params/value');
+      await act(async () => {
+        app.modelUi.setState({ compile: 'compiled', diagnostics: [info, warning, error] });
+        app.route.set('run');
+      });
+      const items = qAll('[data-testid="model-diagnostic-item"]');
+      expect(items.map((item) => item.getAttribute('data-severity'))).toEqual(['info', 'warning', 'error']);
+      expect(items.map((item) => item.querySelector('.model-diagnostic-severity')?.textContent)).toEqual([
+        '提示', '警告', '错误',
+      ]);
     } finally {
       await dispose();
     }
