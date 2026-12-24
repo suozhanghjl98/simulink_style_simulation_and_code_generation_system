@@ -1,0 +1,304 @@
+{
+  "schemaVersion": 1,
+  "id": "sub_def_controller",
+  "kind": "subsystem",
+  "name": "离散采样 PI 跟踪控制器",
+  "description": "由示例 demo-pi-subsystems.json 导入的子模块定义 def_controller",
+  "category": "subsystem",
+  "tags": [
+    "seed",
+    "subsystem"
+  ],
+  "definition": {
+    "name": "离散采样 PI 跟踪控制器",
+    "blocks": [
+      {
+        "id": "ctrl_in_r",
+        "type": "Inport",
+        "params": {
+          "name": "r"
+        }
+      },
+      {
+        "id": "ctrl_in_y",
+        "type": "Inport",
+        "params": {
+          "name": "y"
+        }
+      },
+      {
+        "id": "ctrl_err",
+        "type": "Compute",
+        "params": {
+          "body": "def f(r_k, y_k):\n    return r_k - y_k"
+        }
+      },
+      {
+        "id": "from_i",
+        "type": "From",
+        "params": {
+          "tag": "I"
+        }
+      },
+      {
+        "id": "ctrl_pi_integral",
+        "type": "Compute",
+        "params": {
+          "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+        }
+      },
+      {
+        "id": "ctrl_hold_i",
+        "type": "ZOH",
+        "params": {
+          "ts": 0.05
+        }
+      },
+      {
+        "id": "goto_I",
+        "type": "Goto",
+        "params": {
+          "tag": "I"
+        }
+      },
+      {
+        "id": "ctrl_pi_output",
+        "type": "Compute",
+        "params": {
+          "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+        }
+      },
+      {
+        "id": "ctrl_hold_u",
+        "type": "ZOH",
+        "params": {
+          "ts": 0.05
+        }
+      },
+      {
+        "id": "ctrl_out_u",
+        "type": "Outport",
+        "params": {
+          "name": "u"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "ctrl_lr",
+        "from": {
+          "block": "ctrl_in_r",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_err",
+          "port": "r_k"
+        }
+      },
+      {
+        "id": "ctrl_ly",
+        "from": {
+          "block": "ctrl_in_y",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_err",
+          "port": "y_k"
+        }
+      },
+      {
+        "id": "ctrl_l_err_to_integral",
+        "from": {
+          "block": "ctrl_err",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_pi_integral",
+          "port": "e"
+        }
+      },
+      {
+        "id": "ctrl_l_err_to_output",
+        "from": {
+          "block": "ctrl_err",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_pi_output",
+          "port": "e"
+        }
+      },
+      {
+        "id": "ctrl_l_from_i",
+        "from": {
+          "block": "from_i",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_pi_integral",
+          "port": "i_prev"
+        }
+      },
+      {
+        "id": "ctrl_l_integral_to_hold",
+        "from": {
+          "block": "ctrl_pi_integral",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_hold_i",
+          "port": "u"
+        },
+        "signal": "i_new"
+      },
+      {
+        "id": "ctrl_l_integral_to_out",
+        "from": {
+          "block": "ctrl_pi_integral",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_pi_output",
+          "port": "i_new"
+        }
+      },
+      {
+        "id": "ctrl_l_hold_to_goto_I",
+        "from": {
+          "block": "ctrl_hold_i",
+          "port": "y"
+        },
+        "to": {
+          "block": "goto_I",
+          "port": "u"
+        }
+      },
+      {
+        "id": "ctrl_l_out_to_hold",
+        "from": {
+          "block": "ctrl_pi_output",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_hold_u",
+          "port": "u"
+        },
+        "signal": "u_pi"
+      },
+      {
+        "id": "ctrl_l_hold_to_outport",
+        "from": {
+          "block": "ctrl_hold_u",
+          "port": "y"
+        },
+        "to": {
+          "block": "ctrl_out_u",
+          "port": "u"
+        }
+      }
+    ]
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "ctrl_in_r",
+        "x": 20,
+        "y": 125,
+        "w": 120,
+        "h": 30,
+        "label": "输入 r",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "ctrl_in_y",
+        "x": 20,
+        "y": 165,
+        "w": 120,
+        "h": 30,
+        "label": "输入 y",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "ctrl_err",
+        "x": 240,
+        "y": 120,
+        "w": 140,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "e = r − y",
+        "icon": "e",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "from_i",
+        "x": 240,
+        "y": 305,
+        "w": 120,
+        "h": 30,
+        "label": "积分 I"
+      },
+      {
+        "id": "ctrl_pi_integral",
+        "x": 470,
+        "y": 300,
+        "w": 160,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "I[k] = I[k−1] + Ki·Ts·e",
+        "icon": "∫d",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "ctrl_hold_i",
+        "x": 720,
+        "y": 300,
+        "w": 130,
+        "h": 80,
+        "style": "ode-zoh",
+        "label": "积分状态保持 I[k]",
+        "icon": "ZOH"
+      },
+      {
+        "id": "goto_I",
+        "x": 960,
+        "y": 325,
+        "w": 120,
+        "h": 30,
+        "label": "积分 I"
+      },
+      {
+        "id": "ctrl_pi_output",
+        "x": 680,
+        "y": 120,
+        "w": 150,
+        "h": 80,
+        "style": "ode-compute",
+        "label": "u[k] = Kp·e + I[k]",
+        "icon": "PI",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "ctrl_hold_u",
+        "x": 890,
+        "y": 120,
+        "w": 140,
+        "h": 80,
+        "style": "ode-zoh",
+        "label": "控制量保持 u[k]",
+        "icon": "ZOH"
+      },
+      {
+        "id": "ctrl_out_u",
+        "x": 1120,
+        "y": 145,
+        "w": 120,
+        "h": 30,
+        "label": "输出 u",
+        "portLabelsVisible": true
+      }
+    ],
+    "edges": []
+  },
+  "createdAt": "2026-12-24T12:19:17.960Z",
+  "updatedAt": "2026-12-24T12:19:17.960Z"
+}

@@ -1,0 +1,258 @@
+{
+  "schemaVersion": 1,
+  "id": "sub_def_plant",
+  "kind": "subsystem",
+  "name": "连续二阶被控对象",
+  "description": "由示例 demo-pi-subsystems.json 导入的子模块定义 def_plant",
+  "category": "subsystem",
+  "tags": [
+    "seed",
+    "subsystem"
+  ],
+  "definition": {
+    "name": "连续二阶被控对象",
+    "blocks": [
+      {
+        "id": "plant_in_u",
+        "type": "Inport",
+        "params": {
+          "name": "u"
+        }
+      },
+      {
+        "id": "from_v",
+        "type": "From",
+        "params": {
+          "tag": "V"
+        }
+      },
+      {
+        "id": "from_x",
+        "type": "From",
+        "params": {
+          "tag": "X"
+        }
+      },
+      {
+        "id": "plant_dyn",
+        "type": "Compute",
+        "params": {
+          "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+        }
+      },
+      {
+        "id": "plant_i_v",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      },
+      {
+        "id": "goto_V",
+        "type": "Goto",
+        "params": {
+          "tag": "V"
+        }
+      },
+      {
+        "id": "plant_i_x",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      },
+      {
+        "id": "goto_X",
+        "type": "Goto",
+        "params": {
+          "tag": "X"
+        }
+      },
+      {
+        "id": "plant_out_y",
+        "type": "Outport",
+        "params": {
+          "name": "y"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "plant_l1",
+        "from": {
+          "block": "plant_in_u",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "u"
+        }
+      },
+      {
+        "id": "plant_l2",
+        "from": {
+          "block": "from_x",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "pos"
+        }
+      },
+      {
+        "id": "plant_l3",
+        "from": {
+          "block": "from_v",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "vel"
+        }
+      },
+      {
+        "id": "plant_l4",
+        "from": {
+          "block": "plant_dyn",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_i_v",
+          "port": "dx/dt"
+        }
+      },
+      {
+        "id": "plant_l5",
+        "from": {
+          "block": "plant_i_v",
+          "port": "x"
+        },
+        "to": {
+          "block": "plant_i_x",
+          "port": "dx/dt"
+        }
+      },
+      {
+        "id": "plant_l6",
+        "from": {
+          "block": "plant_i_v",
+          "port": "x"
+        },
+        "to": {
+          "block": "goto_V",
+          "port": "u"
+        }
+      },
+      {
+        "id": "plant_l7",
+        "from": {
+          "block": "plant_i_x",
+          "port": "x"
+        },
+        "to": {
+          "block": "goto_X",
+          "port": "u"
+        }
+      },
+      {
+        "id": "plant_l8",
+        "from": {
+          "block": "plant_i_x",
+          "port": "x"
+        },
+        "to": {
+          "block": "plant_out_y",
+          "port": "u"
+        }
+      }
+    ]
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "plant_in_u",
+        "x": 20,
+        "y": 205,
+        "w": 120,
+        "h": 30,
+        "label": "输入 u",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "from_v",
+        "x": 20,
+        "y": 165,
+        "w": 120,
+        "h": 30,
+        "label": "速度 v"
+      },
+      {
+        "id": "from_x",
+        "x": 20,
+        "y": 125,
+        "w": 120,
+        "h": 30,
+        "label": "位置 x"
+      },
+      {
+        "id": "plant_dyn",
+        "x": 280,
+        "y": 140,
+        "w": 260,
+        "h": 100,
+        "style": "ode-compute",
+        "label": "y″ = ωn²(u−y) − 2ζωn·v",
+        "icon": "ƒ",
+        "portLabelsVisible": true
+      },
+      {
+        "id": "plant_i_v",
+        "x": 640,
+        "y": 280,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "速度 v",
+        "icon": "1/s"
+      },
+      {
+        "id": "goto_V",
+        "x": 900,
+        "y": 305,
+        "w": 120,
+        "h": 30,
+        "label": "速度 v"
+      },
+      {
+        "id": "plant_i_x",
+        "x": 640,
+        "y": 440,
+        "w": 160,
+        "h": 80,
+        "style": "ode-integrator",
+        "label": "位置 y",
+        "icon": "1/s"
+      },
+      {
+        "id": "goto_X",
+        "x": 900,
+        "y": 465,
+        "w": 120,
+        "h": 30,
+        "label": "位置 x"
+      },
+      {
+        "id": "plant_out_y",
+        "x": 1100,
+        "y": 465,
+        "w": 120,
+        "h": 30,
+        "label": "输出 y",
+        "portLabelsVisible": true
+      }
+    ],
+    "edges": []
+  },
+  "createdAt": "2026-12-24T12:19:17.969Z",
+  "updatedAt": "2026-12-24T12:19:17.969Z"
+}

@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-zero-cross",
+  "kind": "template",
+  "name": "零点检测示例（Compute sign 非连续继电反馈振荡器）",
+  "description": "由示例 demo-zero-cross.json 导入的模板",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_zero_cross_relay_oscillator",
+    "name": "零点检测示例（Compute sign 非连续继电反馈振荡器）",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "i_x1",
+          "type": "Integrator",
+          "params": {
+            "x0": 1
+          }
+        },
+        {
+          "id": "i_x2",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "relay",
+          "type": "Compute",
+          "params": {
+            "body": "def f(x1):\n    return neg(sign(x1))"
+          }
+        },
+        {
+          "id": "obs_x1",
+          "type": "Observer",
+          "params": {
+            "name": "位置 x1",
+            "group": "状态"
+          }
+        },
+        {
+          "id": "obs_x2",
+          "type": "Observer",
+          "params": {
+            "name": "速度 x2",
+            "group": "状态"
+          }
+        },
+        {
+          "id": "obs_relay",
+          "type": "Observer",
+          "params": {
+            "name": "relay = -sign(x1)",
+            "group": "中间量"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "L0",
+          "from": {
+            "block": "relay",
+            "port": "y"
+          },
+          "to": {
+            "block": "i_x2",
+            "port": "dx/dt"
+          },
+          "signal": "relay_u"
+        },
+        {
+          "id": "L1",
+          "from": {
+            "block": "i_x2",
+            "port": "x"
+          },
+          "to": {
+            "block": "i_x1",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L2",
+          "from": {
+            "block": "i_x1",
+            "port": "x"
+          },
+          "to": {
+            "block": "relay",
+            "port": "x1"
+          },
+          "signal": "x1"
+        },
+        {
+          "id": "L3",
+          "from": {
+            "block": "i_x1",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_x1",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L4",
+          "from": {
+            "block": "i_x2",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_x2",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L5",
+          "from": {
+            "block": "relay",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_relay",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.001,
+          "stop": 8
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "relay",
+          "x": 40,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "−sign(x₁)",
+          "icon": "sgn"
+        },
+        {
+          "id": "i_x2",
+          "x": 300,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "速度 x₂",
+          "icon": "1/s"
+        },
+        {
+          "id": "i_x1",
+          "x": 560,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "位置 x₁",
+          "icon": "1/s"
+        },
+        {
+          "id": "obs_x1",
+          "x": 560,
+          "y": 330,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 x₁"
+        },
+        {
+          "id": "obs_x2",
+          "x": 300,
+          "y": 330,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 x₂"
+        },
+        {
+          "id": "obs_relay",
+          "x": 40,
+          "y": 330,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 relay"
+        }
+      ],
+      "edges": [
+        {
+          "id": "L0"
+        },
+        {
+          "id": "L1"
+        },
+        {
+          "id": "L2"
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "x₁' = x₂, x₂' = −sign(x₁)（非连续继电反馈自激振荡）",
+          "x": 40,
+          "y": 100
+        },
+        {
+          "id": "a2",
+          "text": "x₁(0)=1, x₂(0)=0；理论过零时刻 ≈ √2, 3√2, 5√2（h=0.001 显式 Euler，stop=8）",
+          "x": 40,
+          "y": 140
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-24T12:19:18.062Z",
+  "updatedAt": "2026-12-24T12:19:18.062Z"
+}

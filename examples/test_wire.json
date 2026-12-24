@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_new_project",
+  "name": "未命名工程",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "UnitDelay-1",
+        "type": "UnitDelay",
+        "params": {
+          "ts": "default",
+          "x0": 0
+        }
+      }
+    ],
+    "lines": [],
+    "boundaries": {
+      "inputs": [],
+      "constants": {}
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "stop": 2
+      }
+    }
+  },
+  "view": {
+    "nodes": [
+      {
+        "id": "UnitDelay-1",
+        "x": 260,
+        "y": 100,
+        "w": 160,
+        "h": 80
+      }
+    ],
+    "edges": [],
+    "annotations": []
+  }
+}

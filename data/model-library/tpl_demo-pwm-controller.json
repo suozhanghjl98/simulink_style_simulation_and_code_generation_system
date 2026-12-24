@@ -1,0 +1,833 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-pwm-controller",
+  "kind": "template",
+  "name": "连续二阶系统 + 离散采样 PI + Compute PWM 调制（给定参考阶跃指令跟踪）",
+  "description": "由示例 demo-pwm-controller.json 导入的模板",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_pi_pwm",
+    "name": "连续二阶系统 + 离散采样 PI + Compute PWM 调制（给定参考阶跃指令跟踪）",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "clock_one",
+          "type": "Compute",
+          "params": {
+            "body": "def f(pos):\n    return 1.0 + 0.0 * pos"
+          }
+        },
+        {
+          "id": "clock_t",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "carrier",
+          "type": "Compute",
+          "params": {
+            "body": "def f(t):\n    ph = mod(t * const.fpwm, 1.0)\n    return const.vdc * (1.0 - 4.0 * abs(ph - 0.5))"
+          }
+        },
+        {
+          "id": "ref_cmd",
+          "type": "Compute",
+          "params": {
+            "body": "def f(t):\n    return const.r0 + (const.r1 - const.r0) * ge(t + const.t_eps, const.t_step1) + (const.r2 - const.r1) * ge(t + const.t_eps, const.t_step2)"
+          }
+        },
+        {
+          "id": "plant_i_x",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "plant_i_v",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "plant_dyn",
+          "type": "Compute",
+          "params": {
+            "body": "def f(pos, vel, v_pwm):\n    return const.wn2 * (v_pwm - pos) - const.two_zeta_wn * vel"
+          }
+        },
+        {
+          "id": "err",
+          "type": "Compute",
+          "params": {
+            "body": "def f(r, pos):\n    return r - pos"
+          }
+        },
+        {
+          "id": "pi_integral",
+          "type": "Compute",
+          "params": {
+            "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+          }
+        },
+        {
+          "id": "pi_output",
+          "type": "Compute",
+          "params": {
+            "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+          }
+        },
+        {
+          "id": "hold_i",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.05
+          }
+        },
+        {
+          "id": "hold_u",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.05
+          }
+        },
+        {
+          "id": "mod_res",
+          "type": "Compute",
+          "params": {
+            "body": "def f(u_cmd, tri):\n    return u_cmd + neg(tri)"
+          }
+        },
+        {
+          "id": "pwm_sw",
+          "type": "Compute",
+          "params": {
+            "body": "def f(m):\n    return const.vdc * sign(m)"
+          }
+        },
+        {
+          "id": "obs_y",
+          "type": "Observer",
+          "params": {
+            "name": "位置 y",
+            "group": "被控对象"
+          }
+        },
+        {
+          "id": "obs_v",
+          "type": "Observer",
+          "params": {
+            "name": "速度 v",
+            "group": "被控对象"
+          }
+        },
+        {
+          "id": "obs_e",
+          "type": "Observer",
+          "params": {
+            "name": "误差 e",
+            "group": "PI 控制器"
+          }
+        },
+        {
+          "id": "obs_u",
+          "type": "Observer",
+          "params": {
+            "name": "控制指令 u_cmd（ZOH 保持）",
+            "group": "PI 控制器"
+          }
+        },
+        {
+          "id": "obs_carrier",
+          "type": "Observer",
+          "params": {
+            "name": "三角载波 tri（±Vdc）",
+            "group": "PWM 调制"
+          }
+        },
+        {
+          "id": "obs_pwm",
+          "type": "Observer",
+          "params": {
+            "name": "PWM 输出电压 v_pwm",
+            "group": "PWM 调制"
+          }
+        },
+        {
+          "id": "obs_r",
+          "type": "Observer",
+          "params": {
+            "name": "给定参考 r（阶跃指令）",
+            "group": "给定指令"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "L0",
+          "from": {
+            "block": "clock_one",
+            "port": "y"
+          },
+          "to": {
+            "block": "clock_t",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L1",
+          "from": {
+            "block": "clock_t",
+            "port": "x"
+          },
+          "to": {
+            "block": "carrier",
+            "port": "t"
+          }
+        },
+        {
+          "id": "L2",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_i_x",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L3",
+          "from": {
+            "block": "plant_dyn",
+            "port": "y"
+          },
+          "to": {
+            "block": "plant_i_v",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L4",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "pos"
+          }
+        },
+        {
+          "id": "L5",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "vel"
+          }
+        },
+        {
+          "id": "L6",
+          "from": {
+            "block": "pwm_sw",
+            "port": "y"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "v_pwm"
+          },
+          "signal": "v_pwm"
+        },
+        {
+          "id": "L7",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "err",
+            "port": "pos"
+          }
+        },
+        {
+          "id": "L8",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_integral",
+            "port": "e"
+          }
+        },
+        {
+          "id": "L9",
+          "from": {
+            "block": "hold_i",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_integral",
+            "port": "i_prev"
+          }
+        },
+        {
+          "id": "L10",
+          "from": {
+            "block": "pi_integral",
+            "port": "y"
+          },
+          "to": {
+            "block": "hold_i",
+            "port": "u"
+          },
+          "signal": "i_new"
+        },
+        {
+          "id": "L11",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_output",
+            "port": "e"
+          }
+        },
+        {
+          "id": "L12",
+          "from": {
+            "block": "pi_integral",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_output",
+            "port": "i_new"
+          }
+        },
+        {
+          "id": "L13",
+          "from": {
+            "block": "pi_output",
+            "port": "y"
+          },
+          "to": {
+            "block": "hold_u",
+            "port": "u"
+          },
+          "signal": "u_cmd"
+        },
+        {
+          "id": "L14",
+          "from": {
+            "block": "hold_u",
+            "port": "y"
+          },
+          "to": {
+            "block": "mod_res",
+            "port": "u_cmd"
+          }
+        },
+        {
+          "id": "L15",
+          "from": {
+            "block": "carrier",
+            "port": "y"
+          },
+          "to": {
+            "block": "mod_res",
+            "port": "tri"
+          }
+        },
+        {
+          "id": "L18",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_y",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L19",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_v",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L20",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_e",
+            "port": "u"
+          },
+          "signal": "sig_e"
+        },
+        {
+          "id": "L21",
+          "from": {
+            "block": "hold_u",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_u",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L22",
+          "from": {
+            "block": "carrier",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_carrier",
+            "port": "u"
+          },
+          "signal": "sig_tri"
+        },
+        {
+          "id": "L24",
+          "from": {
+            "block": "pwm_sw",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_pwm",
+            "port": "u"
+          },
+          "signal": "sig_vpwm"
+        },
+        {
+          "id": "L0b",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "clock_one",
+            "port": "pos"
+          }
+        },
+        {
+          "id": "L16",
+          "from": {
+            "block": "mod_res",
+            "port": "y"
+          },
+          "to": {
+            "block": "pwm_sw",
+            "port": "m"
+          },
+          "signal": "m"
+        },
+        {
+          "id": "L25",
+          "from": {
+            "block": "clock_t",
+            "port": "x"
+          },
+          "to": {
+            "block": "ref_cmd",
+            "port": "t"
+          }
+        },
+        {
+          "id": "L26",
+          "from": {
+            "block": "ref_cmd",
+            "port": "y"
+          },
+          "to": {
+            "block": "err",
+            "port": "r"
+          }
+        },
+        {
+          "id": "L27",
+          "from": {
+            "block": "ref_cmd",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_r",
+            "port": "u"
+          },
+          "signal": "sig_r"
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "wn2": 16,
+          "two_zeta_wn": 5.6,
+          "r0": 0,
+          "r1": 1,
+          "r2": -0.5,
+          "t_step1": 0.2,
+          "t_step2": 3.4,
+          "t_eps": 1e-9,
+          "kp": 1.5,
+          "ki": 3,
+          "Ts": 0.05,
+          "fpwm": 60,
+          "vdc": 3
+        },
+        "outputs": [
+          {
+            "name": "sig_e"
+          },
+          {
+            "name": "sig_tri"
+          },
+          {
+            "name": "sig_vpwm"
+          },
+          {
+            "name": "sig_r"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.000025,
+          "stop": 6.8
+        }
+      }
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "err",
+          "x": 40,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "e = r − y",
+          "icon": "e"
+        },
+        {
+          "id": "pi_integral",
+          "x": 260,
+          "y": 100,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "I[k] = I[k−1] + Ki·Ts·e",
+          "icon": "∫d"
+        },
+        {
+          "id": "hold_i",
+          "x": 260,
+          "y": 300,
+          "w": 160,
+          "h": 80,
+          "style": "ode-zoh",
+          "label": "积分状态保持",
+          "icon": "ZOH"
+        },
+        {
+          "id": "pi_output",
+          "x": 480,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "u_cmd[k] = Kp·e + I[k]",
+          "icon": "PI"
+        },
+        {
+          "id": "hold_u",
+          "x": 700,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-zoh",
+          "label": "控制指令保持",
+          "icon": "ZOH"
+        },
+        {
+          "id": "pwm_sw",
+          "x": 920,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "PWM 比较: u_cmd>tri ? +Vdc : −Vdc",
+          "icon": "PWM"
+        },
+        {
+          "id": "plant_dyn",
+          "x": 1360,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "y'' = ωn²(v_pwm−y) − 2ζωn·v",
+          "icon": "ƒ"
+        },
+        {
+          "id": "plant_i_v",
+          "x": 1580,
+          "y": 300,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "速度 v",
+          "icon": "1/s"
+        },
+        {
+          "id": "plant_i_x",
+          "x": 1580,
+          "y": 100,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "位置 y",
+          "icon": "1/s"
+        },
+        {
+          "id": "obs_y",
+          "x": 1800,
+          "y": 100,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 位置 y"
+        },
+        {
+          "id": "obs_v",
+          "x": 1800,
+          "y": 300,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 速度 v"
+        },
+        {
+          "id": "obs_e",
+          "x": 40,
+          "y": 320,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 误差 e"
+        },
+        {
+          "id": "obs_u",
+          "x": 700,
+          "y": 320,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 控制指令 u_cmd"
+        },
+        {
+          "id": "clock_one",
+          "x": 40,
+          "y": 480,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "时钟源 dx/dt = 1",
+          "icon": "1"
+        },
+        {
+          "id": "clock_t",
+          "x": 260,
+          "y": 480,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "时间 t = ∫1 dt",
+          "icon": "1/s"
+        },
+        {
+          "id": "carrier",
+          "x": 480,
+          "y": 480,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "三角载波 tri(t)，±Vdc，fpwm",
+          "icon": "Δ"
+        },
+        {
+          "id": "ref_cmd",
+          "x": 260,
+          "y": 680,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "给定阶跃指令 r(t)",
+          "icon": "r"
+        },
+        {
+          "id": "mod_res",
+          "x": 920,
+          "y": 480,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "调制余量 m = u_cmd − tri",
+          "icon": "m"
+        },
+        {
+          "id": "obs_carrier",
+          "x": 480,
+          "y": 600,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 三角载波 tri"
+        },
+        {
+          "id": "obs_pwm",
+          "x": 920,
+          "y": 320,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 PWM 输出电压 v_pwm"
+        },
+        {
+          "id": "obs_r",
+          "x": 480,
+          "y": 680,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 给定参考 r"
+        }
+      ],
+      "edges": [
+        {
+          "id": "L0"
+        },
+        {
+          "id": "L1"
+        },
+        {
+          "id": "L2"
+        },
+        {
+          "id": "L3"
+        },
+        {
+          "id": "L4"
+        },
+        {
+          "id": "L5"
+        },
+        {
+          "id": "L6"
+        },
+        {
+          "id": "L7"
+        },
+        {
+          "id": "L8"
+        },
+        {
+          "id": "L9"
+        },
+        {
+          "id": "L10"
+        },
+        {
+          "id": "L11"
+        },
+        {
+          "id": "L12"
+        },
+        {
+          "id": "L13"
+        },
+        {
+          "id": "L14"
+        },
+        {
+          "id": "L15"
+        },
+        {
+          "id": "L16"
+        },
+        {
+          "id": "L18"
+        },
+        {
+          "id": "L19"
+        },
+        {
+          "id": "L20"
+        },
+        {
+          "id": "L21"
+        },
+        {
+          "id": "L22"
+        },
+        {
+          "id": "L24"
+        },
+        {
+          "id": "L0b"
+        },
+        {
+          "id": "L25"
+        },
+        {
+          "id": "L26"
+        },
+        {
+          "id": "L27"
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "阶跃指令：时间积分器 t=∫1dt → Compute 生成给定参考 r(t)：0→1（t=0.2 s）→−0.5（t=3.4 s）",
+          "x": 40,
+          "y": 20
+        },
+        {
+          "id": "a2",
+          "text": "PWM 调制：时间积分器 t=∫1dt → Compute 生成三角载波 tri(t)；与 u_cmd 比较输出 ±Vdc 开关电压（载波与 PWM 输出均画出观测）",
+          "x": 40,
+          "y": 45
+        },
+        {
+          "id": "a3",
+          "text": "参数：ωn=4 rad/s，ζ=0.7；PI Kp=1.5，Ki=3，Ts=0.05 s；载波 fpwm=60 Hz，±Vdc=3 V；Euler h=0.025 ms；仿真 0–6.8 s",
+          "x": 40,
+          "y": 70
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-24T12:19:18.020Z",
+  "updatedAt": "2026-12-24T12:19:18.020Z"
+}

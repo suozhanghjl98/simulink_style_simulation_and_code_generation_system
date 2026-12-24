@@ -441,9 +441,14 @@
         "outputs": []
       },
       "config": {
-        "solver": "ode45",
-        "stopTime": 1,
-        "dt": 0.01
+        "solver": {
+          "type": "ode45",
+          "stop": 2,
+          "absTol": 0.000001,
+          "relTol": 0.001,
+          "minStep": 0.000001,
+          "maxStep": 0.01
+        }
       },
       "outputs": []
     },

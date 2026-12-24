@@ -17,7 +17,7 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['**/*.{test,spec}.{ts,tsx,js,mjs,cjs}'],
-    exclude: ['**/node_modules/**', '**/dist/**', '**/coverage/**'],
+    exclude: ['**/node_modules/**', '**/dist/**', '**/coverage/**', '**/.workbuddy/**'],
     passWithNoTests: true,
     clearMocks: true,
     // Windows 下多 worker 并发写同一 SSR 转换缓存文件会触发 EPERM；串行收集更可靠

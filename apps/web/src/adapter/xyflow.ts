@@ -674,6 +674,37 @@ export interface CanvasMoveEvaluation {
   routed: readonly RoutedEdge[];
 }
 
+function clearanceConflict(
+  nodes: readonly CanvasNode[],
+  moved: ReadonlySet<string>,
+  grid: number,
+): boolean {
+  for (const node of nodes) {
+    if (!moved.has(node.id)) continue;
+    const nodeThin = nodeIsThin(node);
+    for (const other of nodes) {
+      if (other.id === node.id) continue;
+      // 薄型参与的冲突判定额外间距为 0（仅禁止矩形相交）；普通节点之间仍保留一格净距
+      const gap = nodeThin || nodeIsThin(other) ? 0 : grid;
+      if (rectsConflict(node, other, gap)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 候选几何是否存在模块净距冲突（与 evaluateCanvasMove 同口径，不触发全量路由）。
+ * 供自动微调在候选排序阶段做廉价预筛，避免必败候选消耗路由预算。
+ */
+export function hasCanvasMoveClearanceConflict(
+  canvas: CanvasModel,
+  patches: readonly NodeGeometryPatch[],
+  grid: number = GRID_SIZE,
+): boolean {
+  const { nodes, moved } = applyNodeGeometryPatches(canvas, patches, grid);
+  return clearanceConflict(nodes, moved, grid);
+}
+
 /**
  * 候选拖动评估：净距 + 全部连线严格可路由，并复用同一次路由结果供评分使用。
  * 与 `isCanvasMoveFeasible` 完全同口径，避免「校验一遍、评分再算一遍」的重复全量路由。
@@ -684,17 +715,8 @@ export function evaluateCanvasMove(
   grid: number = GRID_SIZE,
 ): CanvasMoveEvaluation {
   const { nodes, moved } = applyNodeGeometryPatches(canvas, patches, grid);
-  for (const node of nodes) {
-    if (!moved.has(node.id)) continue;
-    const nodeThin = nodeIsThin(node);
-    for (const other of nodes) {
-      if (other.id === node.id) continue;
-      // 薄型参与的冲突判定额外间距为 0（仅禁止矩形相交）；普通节点之间仍保留一格净距
-      const gap = nodeThin || nodeIsThin(other) ? 0 : grid;
-      if (rectsConflict(node, other, gap)) {
-        return { feasible: false, nodes, routed: [] };
-      }
-    }
+  if (clearanceConflict(nodes, moved, grid)) {
+    return { feasible: false, nodes, routed: [] };
   }
   const routed = evaluateOrthogonalRouting(nodes, canvas.edges, {
     grid,

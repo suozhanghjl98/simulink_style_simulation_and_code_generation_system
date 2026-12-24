@@ -1,0 +1,530 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-pi-controller",
+  "kind": "template",
+  "name": "连续二阶系统 + 离散采样 PI 控制器（ZOH 采样保持）",
+  "description": "由示例 demo-pi-controller.json 导入的模板",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_pi_sampled_control",
+    "name": "连续二阶系统 + 离散采样 PI 控制器（ZOH 采样保持）",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "plant_i_x",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "plant_i_v",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "plant_dyn",
+          "type": "Compute",
+          "params": {
+            "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+          }
+        },
+        {
+          "id": "err",
+          "type": "Compute",
+          "params": {
+            "body": "def f(pos):\n    return const.r - pos"
+          }
+        },
+        {
+          "id": "pi_integral",
+          "type": "Compute",
+          "params": {
+            "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+          }
+        },
+        {
+          "id": "pi_output",
+          "type": "Compute",
+          "params": {
+            "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+          }
+        },
+        {
+          "id": "hold_i",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.05
+          }
+        },
+        {
+          "id": "hold_u",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.05
+          }
+        },
+        {
+          "id": "obs_y",
+          "type": "Observer",
+          "params": {
+            "name": "位置 y",
+            "group": "被控对象"
+          }
+        },
+        {
+          "id": "obs_v",
+          "type": "Observer",
+          "params": {
+            "name": "速度 v",
+            "group": "被控对象"
+          }
+        },
+        {
+          "id": "obs_e",
+          "type": "Observer",
+          "params": {
+            "name": "误差 e",
+            "group": "控制器"
+          }
+        },
+        {
+          "id": "obs_u",
+          "type": "Observer",
+          "params": {
+            "name": "控制量 u（ZOH 保持）",
+            "group": "控制器"
+          }
+        },
+        {
+          "id": "obs_i",
+          "type": "Observer",
+          "params": {
+            "name": "积分状态 I[k]（ZOH 保持）",
+            "group": "控制器"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "L0",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_i_x",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L1",
+          "from": {
+            "block": "plant_dyn",
+            "port": "y"
+          },
+          "to": {
+            "block": "plant_i_v",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "L2",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "pos"
+          }
+        },
+        {
+          "id": "L3",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "vel"
+          }
+        },
+        {
+          "id": "L4",
+          "from": {
+            "block": "hold_u",
+            "port": "y"
+          },
+          "to": {
+            "block": "plant_dyn",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L5",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "err",
+            "port": "pos"
+          }
+        },
+        {
+          "id": "L6",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_integral",
+            "port": "e"
+          }
+        },
+        {
+          "id": "L7",
+          "from": {
+            "block": "hold_i",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_integral",
+            "port": "i_prev"
+          }
+        },
+        {
+          "id": "L8",
+          "from": {
+            "block": "pi_integral",
+            "port": "y"
+          },
+          "to": {
+            "block": "hold_i",
+            "port": "u"
+          },
+          "signal": "i_new"
+        },
+        {
+          "id": "L9",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_output",
+            "port": "e"
+          }
+        },
+        {
+          "id": "L10",
+          "from": {
+            "block": "pi_integral",
+            "port": "y"
+          },
+          "to": {
+            "block": "pi_output",
+            "port": "i_new"
+          }
+        },
+        {
+          "id": "L11",
+          "from": {
+            "block": "pi_output",
+            "port": "y"
+          },
+          "to": {
+            "block": "hold_u",
+            "port": "u"
+          },
+          "signal": "u_cmd"
+        },
+        {
+          "id": "L12",
+          "from": {
+            "block": "plant_i_x",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_y",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L13",
+          "from": {
+            "block": "plant_i_v",
+            "port": "x"
+          },
+          "to": {
+            "block": "obs_v",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L14",
+          "from": {
+            "block": "err",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_e",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L15",
+          "from": {
+            "block": "hold_u",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_u",
+            "port": "u"
+          }
+        },
+        {
+          "id": "L16",
+          "from": {
+            "block": "hold_i",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_i",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "wn2": 16,
+          "two_zeta_wn": 5.6,
+          "r": 1,
+          "kp": 1.5,
+          "ki": 3,
+          "Ts": 0.05
+        }
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.00025,
+          "stop": 4
+        }
+      }
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "err",
+          "x": 40,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "e = r − y",
+          "icon": "e"
+        },
+        {
+          "id": "pi_integral",
+          "x": 260,
+          "y": 120,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "I[k] = I[k−1] + Ki·Ts·e",
+          "icon": "∫d"
+        },
+        {
+          "id": "hold_i",
+          "x": 260,
+          "y": 280,
+          "w": 160,
+          "h": 80,
+          "style": "ode-zoh",
+          "label": "积分状态保持",
+          "icon": "ZOH"
+        },
+        {
+          "id": "pi_output",
+          "x": 480,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "u[k] = Kp·e + I[k]",
+          "icon": "PI"
+        },
+        {
+          "id": "hold_u",
+          "x": 700,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-zoh",
+          "label": "控制量保持",
+          "icon": "ZOH"
+        },
+        {
+          "id": "plant_dyn",
+          "x": 920,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "y'' = ωn²(u−y) − 2ζωn·v",
+          "icon": "ƒ"
+        },
+        {
+          "id": "plant_i_v",
+          "x": 1140,
+          "y": 280,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "速度 v",
+          "icon": "1/s"
+        },
+        {
+          "id": "plant_i_x",
+          "x": 1140,
+          "y": 120,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "位置 y",
+          "icon": "1/s"
+        },
+        {
+          "id": "obs_y",
+          "x": 1360,
+          "y": 80,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 位置 y"
+        },
+        {
+          "id": "obs_v",
+          "x": 1360,
+          "y": 200,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 速度 v"
+        },
+        {
+          "id": "obs_e",
+          "x": 40,
+          "y": 360,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 误差 e"
+        },
+        {
+          "id": "obs_u",
+          "x": 700,
+          "y": 360,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 控制量 u"
+        },
+        {
+          "id": "obs_i",
+          "x": 260,
+          "y": 420,
+          "w": 160,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 积分状态 I[k]"
+        }
+      ],
+      "edges": [
+        {
+          "id": "L0"
+        },
+        {
+          "id": "L1"
+        },
+        {
+          "id": "L2"
+        },
+        {
+          "id": "L3"
+        },
+        {
+          "id": "L4"
+        },
+        {
+          "id": "L5"
+        },
+        {
+          "id": "L6"
+        },
+        {
+          "id": "L7"
+        },
+        {
+          "id": "L8"
+        },
+        {
+          "id": "L9"
+        },
+        {
+          "id": "L10"
+        },
+        {
+          "id": "L11"
+        },
+        {
+          "id": "L12"
+        },
+        {
+          "id": "L13"
+        },
+        {
+          "id": "L14"
+        },
+        {
+          "id": "L15"
+        },
+        {
+          "id": "L16"
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "被控对象：G(s)=ωn²/(s²+2ζωn·s+ωn²)，ωn=4 rad/s，ζ=0.7",
+          "x": 40,
+          "y": 40
+        },
+        {
+          "id": "a2",
+          "text": "离散 PI：Ts=0.05 s，e[k]=r−y(kTs)，I[k]=I[k−1]+Ki·Ts·e[k]，u[k]=Kp·e[k]+I[k]，ZOH 保持",
+          "x": 40,
+          "y": 70
+        },
+        {
+          "id": "a3",
+          "text": "r=1，Kp=1.5，Ki=3；连续侧 Euler h=0.25 ms（每采样周期 200 步）",
+          "x": 40,
+          "y": 100
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-24T12:19:18.004Z",
+  "updatedAt": "2026-12-24T12:19:18.004Z"
+}

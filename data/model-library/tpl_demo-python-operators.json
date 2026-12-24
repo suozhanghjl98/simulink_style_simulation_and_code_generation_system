@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-python-operators",
+  "kind": "template",
+  "name": "Python 风格运算符示例（地板模相位回绕 + 链式比较 + 逻辑偏置）",
+  "description": "由示例 demo-python-operators.json 导入的模板",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_python_operators",
+    "name": "Python 风格运算符示例（地板模相位回绕 + 链式比较 + 逻辑偏置）",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "d1",
+          "type": "UnitDelay",
+          "params": {
+            "ts": 0.1,
+            "x0": -0.9
+          }
+        },
+        {
+          "id": "c1",
+          "type": "Compute",
+          "params": {
+            "body": "def phase_map(x):\n    # Python 地板模：x + 0.8 为负时也回绕到 [0, 1)，首拍 (-0.9 + 0.8) % 1 = 0.9\n    phase = (x + 0.8) % 1.0\n    # 链式比较 + 真值逻辑\n    pulse = 0.5 <= phase < 0.75\n    # 地板除分档与幂运算\n    bucket = phase // 0.25\n    gain = 1 + 2 * (not pulse)\n    # and/or 返回值语义：bucket==1 取 0.25，否则 0 or -0.5 取 -0.5\n    bias = (bucket == 1 and 0.25) or -0.5\n    y = phase ** 2 * gain + bias\n    return y"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "L0",
+          "from": {
+            "block": "d1",
+            "port": "y"
+          },
+          "to": {
+            "block": "c1",
+            "port": "x"
+          }
+        },
+        {
+          "id": "L1",
+          "from": {
+            "block": "c1",
+            "port": "y"
+          },
+          "to": {
+            "block": "d1",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {},
+        "outputs": [
+          {
+            "name": "y"
+          }
+        ]
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.1,
+          "stop": 0.8
+        }
+      },
+      "outputs": [
+        {
+          "name": "y"
+        }
+      ]
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "c1",
+          "x": 60,
+          "y": 120,
+          "w": 220,
+          "h": 100,
+          "style": "ode-compute",
+          "label": "phase_map(x)",
+          "icon": "py"
+        },
+        {
+          "id": "d1",
+          "x": 360,
+          "y": 120,
+          "w": 160,
+          "h": 80,
+          "style": "ode-unitdelay",
+          "label": "1/z",
+          "icon": "1/z"
+        }
+      ],
+      "edges": [
+        {
+          "id": "L0"
+        },
+        {
+          "id": "L1"
+        }
+      ],
+      "annotations": [
+        {
+          "id": "a1",
+          "text": "x[k+1] = phase_map(x[k])，x0 = -0.9，h = 0.1",
+          "x": 60,
+          "y": 40
+        }
+      ]
+    }
+  },
+  "createdAt": "2026-12-24T12:19:18.028Z",
+  "updatedAt": "2026-12-24T12:19:18.028Z"
+}

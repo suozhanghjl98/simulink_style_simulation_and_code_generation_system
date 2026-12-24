@@ -1,0 +1,1081 @@
+{
+  "schemaVersion": 1,
+  "id": "tpl_demo-pi-subsystems",
+  "kind": "template",
+  "name": "二阶对象 + 离散 PI 阶跃跟踪（子模块）",
+  "description": "由示例 demo-pi-subsystems.json 导入的模板",
+  "category": "template",
+  "tags": [
+    "seed",
+    "template"
+  ],
+  "document": {
+    "schemaVersion": "0.2",
+    "id": "mdl_demo_pi_tracking_subsystems",
+    "name": "二阶对象 + 离散 PI 阶跃跟踪（子模块）",
+    "semantic": {
+      "blocks": [
+        {
+          "id": "const_one",
+          "type": "Constant",
+          "params": {
+            "value": 1
+          }
+        },
+        {
+          "id": "step_clock",
+          "type": "Integrator",
+          "params": {
+            "x0": 0
+          }
+        },
+        {
+          "id": "goto_T",
+          "type": "Goto",
+          "params": {
+            "tag": "T"
+          }
+        },
+        {
+          "id": "from_T",
+          "type": "From",
+          "params": {
+            "tag": "T"
+          }
+        },
+        {
+          "id": "const_tstep",
+          "type": "Compute",
+          "params": {
+            "body": "def f():\n    return 1.0"
+          }
+        },
+        {
+          "id": "step_cmd",
+          "type": "Compute",
+          "params": {
+            "body": "def f(t, t_step):\n    return ge(t, t_step)"
+          }
+        },
+        {
+          "id": "step_hold",
+          "type": "ZOH",
+          "params": {
+            "ts": 0.05
+          }
+        },
+        {
+          "id": "goto_R",
+          "type": "Goto",
+          "params": {
+            "tag": "R"
+          }
+        },
+        {
+          "id": "from_R",
+          "type": "From",
+          "params": {
+            "tag": "R"
+          }
+        },
+        {
+          "id": "from_Y",
+          "type": "From",
+          "params": {
+            "tag": "Y"
+          }
+        },
+        {
+          "id": "ctrl",
+          "type": "Subsystem",
+          "params": {
+            "definition": "def_controller"
+          }
+        },
+        {
+          "id": "goto_U",
+          "type": "Goto",
+          "params": {
+            "tag": "U"
+          }
+        },
+        {
+          "id": "from_U",
+          "type": "From",
+          "params": {
+            "tag": "U"
+          }
+        },
+        {
+          "id": "plant",
+          "type": "Subsystem",
+          "params": {
+            "definition": "def_plant"
+          }
+        },
+        {
+          "id": "goto_Y",
+          "type": "Goto",
+          "params": {
+            "tag": "Y"
+          }
+        },
+        {
+          "id": "from_R_obs",
+          "type": "From",
+          "params": {
+            "tag": "R"
+          }
+        },
+        {
+          "id": "from_U_obs",
+          "type": "From",
+          "params": {
+            "tag": "U"
+          }
+        },
+        {
+          "id": "from_Y_obs",
+          "type": "From",
+          "params": {
+            "tag": "Y"
+          }
+        },
+        {
+          "id": "obs_r",
+          "type": "Observer",
+          "params": {
+            "name": "给定参考 r（阶跃）",
+            "group": "指令"
+          }
+        },
+        {
+          "id": "obs_y",
+          "type": "Observer",
+          "params": {
+            "name": "位置输出 y",
+            "group": "被控对象"
+          }
+        },
+        {
+          "id": "obs_u",
+          "type": "Observer",
+          "params": {
+            "name": "控制量 u（ZOH 保持）",
+            "group": "控制器"
+          }
+        }
+      ],
+      "lines": [
+        {
+          "id": "l_one_to_clk",
+          "from": {
+            "block": "const_one",
+            "port": "y"
+          },
+          "to": {
+            "block": "step_clock",
+            "port": "dx/dt"
+          }
+        },
+        {
+          "id": "l_clk_to_goto_T",
+          "from": {
+            "block": "step_clock",
+            "port": "x"
+          },
+          "to": {
+            "block": "goto_T",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_from_T_to_cmd",
+          "from": {
+            "block": "from_T",
+            "port": "y"
+          },
+          "to": {
+            "block": "step_cmd",
+            "port": "t"
+          },
+          "signal": "time_t"
+        },
+        {
+          "id": "l_tstep_to_cmd",
+          "from": {
+            "block": "const_tstep",
+            "port": "y"
+          },
+          "to": {
+            "block": "step_cmd",
+            "port": "t_step"
+          }
+        },
+        {
+          "id": "l_cmd_to_hold",
+          "from": {
+            "block": "step_cmd",
+            "port": "y"
+          },
+          "to": {
+            "block": "step_hold",
+            "port": "u"
+          },
+          "signal": "r_raw"
+        },
+        {
+          "id": "l_hold_to_goto_R",
+          "from": {
+            "block": "step_hold",
+            "port": "y"
+          },
+          "to": {
+            "block": "goto_R",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_from_R_to_ctrl",
+          "from": {
+            "block": "from_R",
+            "port": "y"
+          },
+          "to": {
+            "block": "ctrl",
+            "port": "r"
+          },
+          "signal": "r_cmd"
+        },
+        {
+          "id": "l_from_Y_to_ctrl",
+          "from": {
+            "block": "from_Y",
+            "port": "y"
+          },
+          "to": {
+            "block": "ctrl",
+            "port": "y"
+          },
+          "signal": "y_meas"
+        },
+        {
+          "id": "l_ctrl_to_goto_U",
+          "from": {
+            "block": "ctrl",
+            "port": "u"
+          },
+          "to": {
+            "block": "goto_U",
+            "port": "u"
+          },
+          "signal": "u_cmd"
+        },
+        {
+          "id": "l_from_U_to_plant",
+          "from": {
+            "block": "from_U",
+            "port": "y"
+          },
+          "to": {
+            "block": "plant",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_plant_to_goto_Y",
+          "from": {
+            "block": "plant",
+            "port": "y"
+          },
+          "to": {
+            "block": "goto_Y",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_obs_r",
+          "from": {
+            "block": "from_R_obs",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_r",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_obs_u",
+          "from": {
+            "block": "from_U_obs",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_u",
+            "port": "u"
+          }
+        },
+        {
+          "id": "l_obs_y",
+          "from": {
+            "block": "from_Y_obs",
+            "port": "y"
+          },
+          "to": {
+            "block": "obs_y",
+            "port": "u"
+          }
+        }
+      ],
+      "boundaries": {
+        "inputs": [],
+        "constants": {
+          "wn2": 16,
+          "two_zeta_wn": 5.6,
+          "kp": 1.5,
+          "ki": 3,
+          "Ts": 0.05
+        }
+      },
+      "config": {
+        "solver": {
+          "type": "fixed-step-euler",
+          "h": 0.00025,
+          "stop": 5
+        }
+      },
+      "subsystems": {
+        "def_controller": {
+          "name": "离散采样 PI 跟踪控制器",
+          "blocks": [
+            {
+              "id": "ctrl_in_r",
+              "type": "Inport",
+              "params": {
+                "name": "r"
+              }
+            },
+            {
+              "id": "ctrl_in_y",
+              "type": "Inport",
+              "params": {
+                "name": "y"
+              }
+            },
+            {
+              "id": "ctrl_err",
+              "type": "Compute",
+              "params": {
+                "body": "def f(r_k, y_k):\n    return r_k - y_k"
+              }
+            },
+            {
+              "id": "from_i",
+              "type": "From",
+              "params": {
+                "tag": "I"
+              }
+            },
+            {
+              "id": "ctrl_pi_integral",
+              "type": "Compute",
+              "params": {
+                "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+              }
+            },
+            {
+              "id": "ctrl_hold_i",
+              "type": "ZOH",
+              "params": {
+                "ts": 0.05
+              }
+            },
+            {
+              "id": "goto_I",
+              "type": "Goto",
+              "params": {
+                "tag": "I"
+              }
+            },
+            {
+              "id": "ctrl_pi_output",
+              "type": "Compute",
+              "params": {
+                "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+              }
+            },
+            {
+              "id": "ctrl_hold_u",
+              "type": "ZOH",
+              "params": {
+                "ts": 0.05
+              }
+            },
+            {
+              "id": "ctrl_out_u",
+              "type": "Outport",
+              "params": {
+                "name": "u"
+              }
+            }
+          ],
+          "lines": [
+            {
+              "id": "ctrl_lr",
+              "from": {
+                "block": "ctrl_in_r",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_err",
+                "port": "r_k"
+              }
+            },
+            {
+              "id": "ctrl_ly",
+              "from": {
+                "block": "ctrl_in_y",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_err",
+                "port": "y_k"
+              }
+            },
+            {
+              "id": "ctrl_l_err_to_integral",
+              "from": {
+                "block": "ctrl_err",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_pi_integral",
+                "port": "e"
+              }
+            },
+            {
+              "id": "ctrl_l_err_to_output",
+              "from": {
+                "block": "ctrl_err",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_pi_output",
+                "port": "e"
+              }
+            },
+            {
+              "id": "ctrl_l_from_i",
+              "from": {
+                "block": "from_i",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_pi_integral",
+                "port": "i_prev"
+              }
+            },
+            {
+              "id": "ctrl_l_integral_to_hold",
+              "from": {
+                "block": "ctrl_pi_integral",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_hold_i",
+                "port": "u"
+              },
+              "signal": "i_new"
+            },
+            {
+              "id": "ctrl_l_integral_to_out",
+              "from": {
+                "block": "ctrl_pi_integral",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_pi_output",
+                "port": "i_new"
+              }
+            },
+            {
+              "id": "ctrl_l_hold_to_goto_I",
+              "from": {
+                "block": "ctrl_hold_i",
+                "port": "y"
+              },
+              "to": {
+                "block": "goto_I",
+                "port": "u"
+              }
+            },
+            {
+              "id": "ctrl_l_out_to_hold",
+              "from": {
+                "block": "ctrl_pi_output",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_hold_u",
+                "port": "u"
+              },
+              "signal": "u_pi"
+            },
+            {
+              "id": "ctrl_l_hold_to_outport",
+              "from": {
+                "block": "ctrl_hold_u",
+                "port": "y"
+              },
+              "to": {
+                "block": "ctrl_out_u",
+                "port": "u"
+              }
+            }
+          ]
+        },
+        "def_plant": {
+          "name": "连续二阶被控对象",
+          "blocks": [
+            {
+              "id": "plant_in_u",
+              "type": "Inport",
+              "params": {
+                "name": "u"
+              }
+            },
+            {
+              "id": "from_v",
+              "type": "From",
+              "params": {
+                "tag": "V"
+              }
+            },
+            {
+              "id": "from_x",
+              "type": "From",
+              "params": {
+                "tag": "X"
+              }
+            },
+            {
+              "id": "plant_dyn",
+              "type": "Compute",
+              "params": {
+                "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+              }
+            },
+            {
+              "id": "plant_i_v",
+              "type": "Integrator",
+              "params": {
+                "x0": 0
+              }
+            },
+            {
+              "id": "goto_V",
+              "type": "Goto",
+              "params": {
+                "tag": "V"
+              }
+            },
+            {
+              "id": "plant_i_x",
+              "type": "Integrator",
+              "params": {
+                "x0": 0
+              }
+            },
+            {
+              "id": "goto_X",
+              "type": "Goto",
+              "params": {
+                "tag": "X"
+              }
+            },
+            {
+              "id": "plant_out_y",
+              "type": "Outport",
+              "params": {
+                "name": "y"
+              }
+            }
+          ],
+          "lines": [
+            {
+              "id": "plant_l1",
+              "from": {
+                "block": "plant_in_u",
+                "port": "y"
+              },
+              "to": {
+                "block": "plant_dyn",
+                "port": "u"
+              }
+            },
+            {
+              "id": "plant_l2",
+              "from": {
+                "block": "from_x",
+                "port": "y"
+              },
+              "to": {
+                "block": "plant_dyn",
+                "port": "pos"
+              }
+            },
+            {
+              "id": "plant_l3",
+              "from": {
+                "block": "from_v",
+                "port": "y"
+              },
+              "to": {
+                "block": "plant_dyn",
+                "port": "vel"
+              }
+            },
+            {
+              "id": "plant_l4",
+              "from": {
+                "block": "plant_dyn",
+                "port": "y"
+              },
+              "to": {
+                "block": "plant_i_v",
+                "port": "dx/dt"
+              }
+            },
+            {
+              "id": "plant_l5",
+              "from": {
+                "block": "plant_i_v",
+                "port": "x"
+              },
+              "to": {
+                "block": "plant_i_x",
+                "port": "dx/dt"
+              }
+            },
+            {
+              "id": "plant_l6",
+              "from": {
+                "block": "plant_i_v",
+                "port": "x"
+              },
+              "to": {
+                "block": "goto_V",
+                "port": "u"
+              }
+            },
+            {
+              "id": "plant_l7",
+              "from": {
+                "block": "plant_i_x",
+                "port": "x"
+              },
+              "to": {
+                "block": "goto_X",
+                "port": "u"
+              }
+            },
+            {
+              "id": "plant_l8",
+              "from": {
+                "block": "plant_i_x",
+                "port": "x"
+              },
+              "to": {
+                "block": "plant_out_y",
+                "port": "u"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "view": {
+      "nodes": [
+        {
+          "id": "const_one",
+          "x": 20,
+          "y": 40,
+          "w": 120,
+          "h": 40,
+          "label": "时钟速率 1",
+          "icon": "C"
+        },
+        {
+          "id": "step_clock",
+          "x": 260,
+          "y": 40,
+          "w": 160,
+          "h": 80,
+          "style": "ode-integrator",
+          "label": "时间 t = ∫1 dt",
+          "icon": "1/s"
+        },
+        {
+          "id": "goto_T",
+          "x": 500,
+          "y": 65,
+          "w": 120,
+          "h": 30,
+          "label": "时间 t"
+        },
+        {
+          "id": "from_T",
+          "x": 20,
+          "y": 165,
+          "w": 120,
+          "h": 30,
+          "label": "时间 t"
+        },
+        {
+          "id": "const_tstep",
+          "x": 20,
+          "y": 200,
+          "w": 120,
+          "h": 40,
+          "label": "阶跃时刻 1 s 发生器"
+        },
+        {
+          "id": "step_cmd",
+          "x": 280,
+          "y": 160,
+          "w": 240,
+          "h": 80,
+          "style": "ode-compute",
+          "label": "阶跃指令 r = 1(t ≥ 1 s)",
+          "icon": "step"
+        },
+        {
+          "id": "step_hold",
+          "x": 580,
+          "y": 160,
+          "w": 160,
+          "h": 80,
+          "style": "ode-zoh",
+          "label": "指令采样保持 ZOH",
+          "icon": "ZOH"
+        },
+        {
+          "id": "goto_R",
+          "x": 820,
+          "y": 185,
+          "w": 120,
+          "h": 30,
+          "label": "指令 r"
+        },
+        {
+          "id": "from_R",
+          "x": 20,
+          "y": 365,
+          "w": 120,
+          "h": 30,
+          "label": "指令 r"
+        },
+        {
+          "id": "from_Y",
+          "x": 20,
+          "y": 405,
+          "w": 120,
+          "h": 30,
+          "label": "输出 y"
+        },
+        {
+          "id": "ctrl",
+          "x": 280,
+          "y": 300,
+          "w": 260,
+          "h": 200,
+          "style": "ode-subsystem",
+          "label": "离散 PI 跟踪控制器",
+          "icon": "PI",
+          "portLabelsVisible": true
+        },
+        {
+          "id": "goto_U",
+          "x": 620,
+          "y": 385,
+          "w": 120,
+          "h": 30,
+          "label": "控制 u"
+        },
+        {
+          "id": "from_U",
+          "x": 20,
+          "y": 645,
+          "w": 120,
+          "h": 30,
+          "label": "控制 u"
+        },
+        {
+          "id": "plant",
+          "x": 280,
+          "y": 580,
+          "w": 260,
+          "h": 180,
+          "style": "ode-subsystem",
+          "label": "连续二阶对象",
+          "icon": "G(s)",
+          "portLabelsVisible": true
+        },
+        {
+          "id": "goto_Y",
+          "x": 620,
+          "y": 645,
+          "w": 120,
+          "h": 30,
+          "label": "输出 y"
+        },
+        {
+          "id": "from_R_obs",
+          "x": 20,
+          "y": 825,
+          "w": 120,
+          "h": 30,
+          "label": "参考 r"
+        },
+        {
+          "id": "obs_r",
+          "x": 240,
+          "y": 800,
+          "w": 180,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 参考 r",
+          "icon": "r"
+        },
+        {
+          "id": "from_U_obs",
+          "x": 460,
+          "y": 825,
+          "w": 120,
+          "h": 30,
+          "label": "控制 u"
+        },
+        {
+          "id": "obs_u",
+          "x": 680,
+          "y": 800,
+          "w": 180,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 控制量 u",
+          "icon": "u"
+        },
+        {
+          "id": "from_Y_obs",
+          "x": 900,
+          "y": 825,
+          "w": 120,
+          "h": 30,
+          "label": "输出 y"
+        },
+        {
+          "id": "obs_y",
+          "x": 1120,
+          "y": 800,
+          "w": 180,
+          "h": 80,
+          "style": "ode-observer",
+          "label": "观测 输出 y",
+          "icon": "y"
+        }
+      ],
+      "edges": [],
+      "subsystems": {
+        "def_controller": {
+          "nodes": [
+            {
+              "id": "ctrl_in_r",
+              "x": 20,
+              "y": 125,
+              "w": 120,
+              "h": 30,
+              "label": "输入 r",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "ctrl_in_y",
+              "x": 20,
+              "y": 165,
+              "w": 120,
+              "h": 30,
+              "label": "输入 y",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "ctrl_err",
+              "x": 240,
+              "y": 120,
+              "w": 140,
+              "h": 80,
+              "style": "ode-compute",
+              "label": "e = r − y",
+              "icon": "e",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "from_i",
+              "x": 240,
+              "y": 305,
+              "w": 120,
+              "h": 30,
+              "label": "积分 I"
+            },
+            {
+              "id": "ctrl_pi_integral",
+              "x": 470,
+              "y": 300,
+              "w": 160,
+              "h": 80,
+              "style": "ode-compute",
+              "label": "I[k] = I[k−1] + Ki·Ts·e",
+              "icon": "∫d",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "ctrl_hold_i",
+              "x": 720,
+              "y": 300,
+              "w": 130,
+              "h": 80,
+              "style": "ode-zoh",
+              "label": "积分状态保持 I[k]",
+              "icon": "ZOH"
+            },
+            {
+              "id": "goto_I",
+              "x": 960,
+              "y": 325,
+              "w": 120,
+              "h": 30,
+              "label": "积分 I"
+            },
+            {
+              "id": "ctrl_pi_output",
+              "x": 680,
+              "y": 120,
+              "w": 150,
+              "h": 80,
+              "style": "ode-compute",
+              "label": "u[k] = Kp·e + I[k]",
+              "icon": "PI",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "ctrl_hold_u",
+              "x": 890,
+              "y": 120,
+              "w": 140,
+              "h": 80,
+              "style": "ode-zoh",
+              "label": "控制量保持 u[k]",
+              "icon": "ZOH"
+            },
+            {
+              "id": "ctrl_out_u",
+              "x": 1120,
+              "y": 145,
+              "w": 120,
+              "h": 30,
+              "label": "输出 u",
+              "portLabelsVisible": true
+            }
+          ],
+          "edges": []
+        },
+        "def_plant": {
+          "nodes": [
+            {
+              "id": "plant_in_u",
+              "x": 20,
+              "y": 205,
+              "w": 120,
+              "h": 30,
+              "label": "输入 u",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "from_v",
+              "x": 20,
+              "y": 165,
+              "w": 120,
+              "h": 30,
+              "label": "速度 v"
+            },
+            {
+              "id": "from_x",
+              "x": 20,
+              "y": 125,
+              "w": 120,
+              "h": 30,
+              "label": "位置 x"
+            },
+            {
+              "id": "plant_dyn",
+              "x": 280,
+              "y": 140,
+              "w": 260,
+              "h": 100,
+              "style": "ode-compute",
+              "label": "y″ = ωn²(u−y) − 2ζωn·v",
+              "icon": "ƒ",
+              "portLabelsVisible": true
+            },
+            {
+              "id": "plant_i_v",
+              "x": 640,
+              "y": 280,
+              "w": 160,
+              "h": 80,
+              "style": "ode-integrator",
+              "label": "速度 v",
+              "icon": "1/s"
+            },
+            {
+              "id": "goto_V",
+              "x": 900,
+              "y": 305,
+              "w": 120,
+              "h": 30,
+              "label": "速度 v"
+            },
+            {
+              "id": "plant_i_x",
+              "x": 640,
+              "y": 440,
+              "w": 160,
+              "h": 80,
+              "style": "ode-integrator",
+              "label": "位置 y",
+              "icon": "1/s"
+            },
+            {
+              "id": "goto_X",
+              "x": 900,
+              "y": 465,
+              "w": 120,
+              "h": 30,
+              "label": "位置 x"
+            },
+            {
+              "id": "plant_out_y",
+              "x": 1100,
+              "y": 465,
+              "w": 120,
+              "h": 30,
+              "label": "输出 y",
+              "portLabelsVisible": true
+            }
+          ],
+          "edges": []
+        }
+      }
+    }
+  },
+  "createdAt": "2026-12-24T12:19:18.012Z",
+  "updatedAt": "2026-12-24T12:19:18.012Z"
+}
