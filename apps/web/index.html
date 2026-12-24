@@ -283,17 +283,25 @@
         background: #2f6fd6;
         box-shadow: 0 0 0 4px rgba(75, 131, 214, .32);
       }
-      /* Signal Write / Signal Read：双线边框矩形（高度同薄型 1.5 格） */
+      /* Signal Write / Signal Read：双线边框矩形（高度同薄型 1.5 格）。
+         双线边框由内缩伪元素绘制、模块盒自身 border 为 0，
+         避免 3px 边框把按锚点绝对定位的端口三角与端口标签挤离格点 */
       .ode-block[data-block-type="SignalWrite"],
       .ode-block[data-block-type="SignalRead"] {
-        border-style: double;
-        border-width: 3px;
+        border: 0;
+      }
+      .ode-block[data-block-type="SignalWrite"]::before,
+      .ode-block[data-block-type="SignalRead"]::before {
+        content: ''; position: absolute; inset: 0; pointer-events: none;
+        box-sizing: border-box; border: 3px double; border-color: inherit;
       }
       /* 右键拖动复制预览：半透明虚线 ghost 节点（不拦截指针；非法落点沿用红色覆盖层） */
       .react-flow__node.ode-ghost-node { pointer-events: none; opacity: .62; z-index: 1000 !important; }
       .ode-block[data-ghost="true"] { border-style: dashed; box-shadow: none; }
       .ode-block[data-ghost="true"][data-block-type="Goto"],
       .ode-block[data-ghost="true"][data-block-type="From"] { border: 0; }
+      .ode-block[data-ghost="true"][data-block-type="SignalWrite"]::before,
+      .ode-block[data-ghost="true"][data-block-type="SignalRead"]::before { border-style: dashed; }
       .react-flow__edge.ode-ghost-edge { pointer-events: none; opacity: .55; }
       .react-flow__edge.ode-ghost-edge .react-flow__edge-path { stroke-dasharray: 6 4; }
       .ode-block[data-block-type="Integrator"] { background: #eaf3ff; border-color: #4b83d6; }

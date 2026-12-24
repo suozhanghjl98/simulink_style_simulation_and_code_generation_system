@@ -971,8 +971,12 @@ describe('Signal Write / Signal Read：薄型双线矩形 + 居中显示变量�
 
   it('双线边框 CSS 与按块类型默认配色；自定义颜色经 view 透传到画布节点', () => {
     const css = readFileSync(HTML_PATH, 'utf8');
+    // 双线边框由内缩伪元素绘制、模块盒 border 为 0，端口锚点/标签不被边框挤偏
     expect(css).toMatch(
-      /\.ode-block\[data-block-type="SignalWrite"\],\s*\.ode-block\[data-block-type="SignalRead"\]\s*\{[^}]*border-style:\s*double/,
+      /\.ode-block\[data-block-type="SignalWrite"\],\s*\.ode-block\[data-block-type="SignalRead"\]\s*\{\s*border:\s*0;\s*\}/,
+    );
+    expect(css).toMatch(
+      /\.ode-block\[data-block-type="SignalWrite"\]::before,\s*\.ode-block\[data-block-type="SignalRead"\]::before\s*\{[^}]*border:\s*3px\s+double/,
     );
     expect(css).toMatch(/\.ode-block\[data-block-type="SignalWrite"\]\s*\{[^}]*background:\s*#e8f5e9/);
     expect(css).toMatch(/\.ode-block\[data-block-type="SignalRead"\]\s*\{[^}]*background:\s*#e3f2fd/);
