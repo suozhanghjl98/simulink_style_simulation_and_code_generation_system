@@ -166,6 +166,7 @@ describe('T27 装配层接线', () => {
       expect(q('[data-testid="app-nav"] a')).not.toBeNull();
       expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(5);
       expect(q('[data-testid="nav-library"]')?.textContent).toBe('模型库');
+      expect(q('[data-testid="nav-results"]')?.textContent).toBe('仿真结果');
 
       // 建模页：块库 / 画布 / 检查器，且不混入另外两页的面板
       expect(q('[data-testid="page-model"]')).not.toBeNull();
@@ -472,6 +473,55 @@ describe('T27 装配层接线', () => {
       await fireClick(q('[data-testid="expand-results-right-panel-button"]'));
       expect(q('[data-testid="panel-settings"]')).not.toBeNull();
       expect(page?.style.gridTemplateColumns).toContain('280px');
+      expect(app.plotWorkspace.getActivePanel().curves).toHaveLength(3);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('结果展示页两侧可拖动调整宽度并保持约束，折叠再展开保留已调宽度', async () => {
+    const { app, q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    const drag = async (testId: string, startX: number, endX: number): Promise<void> => {
+      const handle = q(`[data-testid="${testId}"]`);
+      expect(handle).not.toBeNull();
+      await act(async () => {
+        handle?.dispatchEvent(
+          new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: startX }),
+        );
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('pointermove', { clientX: endX }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('pointerup', { clientX: endX }));
+      });
+      expect(document.body.classList.contains('is-resizing-panel')).toBe(false);
+    };
+    try {
+      await act(async () => { app.route.set('results'); });
+      const page = q<HTMLElement>('[data-testid="page-results"]');
+      expect(q('[data-testid="results-panel-resize-left"]')?.getAttribute('aria-label')).toBe('调整波形选择宽度');
+      expect(q('[data-testid="results-panel-resize-right"]')?.getAttribute('aria-label')).toBe('调整面板设置宽度');
+
+      await drag('results-panel-resize-left', 100, 180);
+      expect(page?.style.gridTemplateColumns).toContain('300px');
+      await drag('results-panel-resize-left', 100, 1100);
+      expect(page?.style.gridTemplateColumns).toContain('480px');
+      await drag('results-panel-resize-left', 100, -900);
+      expect(page?.style.gridTemplateColumns).toContain('160px');
+
+      await drag('results-panel-resize-right', 500, 420);
+      expect(page?.style.gridTemplateColumns).toContain('360px');
+      await drag('results-panel-resize-right', 500, 1500);
+      expect(page?.style.gridTemplateColumns).toContain('220px');
+      await drag('results-panel-resize-right', 500, -900);
+      expect(page?.style.gridTemplateColumns).toContain('520px');
+
+      await fireClick(q('[data-testid="collapse-results-left-panel-button"]'));
+      await fireClick(q('[data-testid="expand-results-left-panel-button"]'));
+      expect(page?.style.gridTemplateColumns).toContain('160px');
+      expect(page?.style.gridTemplateColumns).toContain('520px');
       expect(app.plotWorkspace.getActivePanel().curves).toHaveLength(3);
     } finally {
       await act(async () => { app.route.set('model'); });

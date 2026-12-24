@@ -254,4 +254,66 @@ describe('代码生成页', () => {
       });
     }
   });
+
+  it('左右侧栏可折叠为窄条、重新展开并拖动调整宽度（含上下限）', async () => {
+    const { app, q } = await mountApp(makeDocument());
+    const page = q<HTMLElement>('[data-testid="page-codegen"]');
+    const drag = async (testId: string, startX: number, endX: number): Promise<void> => {
+      const handle = q(`[data-testid="${testId}"]`);
+      expect(handle).not.toBeNull();
+      await act(async () => {
+        handle?.dispatchEvent(
+          new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: startX }),
+        );
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('pointermove', { clientX: endX }));
+      });
+      await act(async () => {
+        window.dispatchEvent(new MouseEvent('pointerup', { clientX: endX }));
+      });
+      expect(document.body.classList.contains('is-resizing-panel')).toBe(false);
+    };
+    try {
+      expect(page?.style.gridTemplateColumns).toContain('270px');
+      expect(page?.style.gridTemplateColumns).toContain('300px');
+      expect(q('[data-testid="codegen-panel-resize-left"]')?.getAttribute('aria-label')).toBe('调整生成设置宽度');
+      expect(q('[data-testid="codegen-panel-resize-right"]')?.getAttribute('aria-label')).toBe('调整报告与诊断宽度');
+
+      await drag('codegen-panel-resize-left', 100, 180);
+      expect(page?.style.gridTemplateColumns).toContain('350px');
+      await drag('codegen-panel-resize-left', 100, 1100);
+      expect(page?.style.gridTemplateColumns).toContain('480px');
+      await drag('codegen-panel-resize-left', 100, -900);
+      expect(page?.style.gridTemplateColumns).toContain('160px');
+
+      await drag('codegen-panel-resize-right', 500, 420);
+      expect(page?.style.gridTemplateColumns).toContain('380px');
+      await drag('codegen-panel-resize-right', 500, 1500);
+      expect(page?.style.gridTemplateColumns).toContain('220px');
+      await drag('codegen-panel-resize-right', 500, -900);
+      expect(page?.style.gridTemplateColumns).toContain('520px');
+
+      await click(q('[data-testid="collapse-codegen-left-panel-button"]'));
+      expect(q('[data-testid="codegen-settings"]')).toBeNull();
+      expect(q('[data-testid="expand-codegen-left-panel-button"]')?.textContent).toBe('生成设置');
+      expect(page?.style.gridTemplateColumns).toContain('28px');
+      expect(q('[data-testid="codegen-main"]')).not.toBeNull();
+
+      await click(q('[data-testid="collapse-codegen-right-panel-button"]'));
+      expect(q('[data-testid="codegen-diagnostics"]')).toBeNull();
+      expect(q('[data-testid="expand-codegen-right-panel-button"]')?.textContent).toBe('报告与诊断');
+
+      await click(q('[data-testid="expand-codegen-left-panel-button"]'));
+      expect(q('[data-testid="codegen-settings"]')).not.toBeNull();
+      expect(page?.style.gridTemplateColumns).toContain('160px');
+      await click(q('[data-testid="expand-codegen-right-panel-button"]'));
+      expect(q('[data-testid="codegen-diagnostics"]')).not.toBeNull();
+      expect(page?.style.gridTemplateColumns).toContain('520px');
+    } finally {
+      await act(async () => {
+        app.dispose();
+      });
+    }
+  });
 });

@@ -15,7 +15,6 @@ import {
   useSyncExternalStore,
   type ChangeEvent as ReactChangeEvent,
   type DragEvent as ReactDragEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactElement,
   type ReactNode,
   type RefCallback,
@@ -82,6 +81,12 @@ import {
   type ScopeStore,
   type SelectionState,
 } from './store';
+import {
+  CollapsedPanelRail,
+  CollapsiblePanelHead,
+  PANEL_RAIL_WIDTH,
+  PanelResizeHandle,
+} from './ui/panelResize';
 import { Palette, createPaletteItems, readBlockDrag, type DragTransferLike } from './ui/palette';
 import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
@@ -2800,100 +2805,6 @@ const MODEL_LEFT_MAX_WIDTH = 480;
 const MODEL_RIGHT_DEFAULT_WIDTH = 300;
 const MODEL_RIGHT_MIN_WIDTH = 220;
 const MODEL_RIGHT_MAX_WIDTH = 520;
-const MODEL_PANEL_RAIL_WIDTH = 28;
-
-function clampPanelWidth(width: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, Math.round(width)));
-}
-
-/** 侧栏拖拽调宽手柄：direction=1 表示手柄位于面板右侧（向右拖变宽），-1 表示位于左侧 */
-function PanelResizeHandle(props: {
-  width: number;
-  min: number;
-  max: number;
-  direction: 1 | -1;
-  side: 'left' | 'right';
-  onResize: (width: number) => void;
-}): ReactElement {
-  const { width, min, max, direction, side, onResize } = props;
-  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = width;
-    const body = document.body;
-    body.classList.add('is-resizing-panel');
-    const onMove = (moveEvent: PointerEvent): void => {
-      onResize(clampPanelWidth(startWidth + direction * (moveEvent.clientX - startX), min, max));
-    };
-    const onEnd = (): void => {
-      body.classList.remove('is-resizing-panel');
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onEnd);
-      window.removeEventListener('pointercancel', onEnd);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onEnd);
-    window.addEventListener('pointercancel', onEnd);
-  };
-  return createElement('div', {
-    className: `panel-resize-handle panel-resize-handle-${side}`,
-    'data-testid': `panel-resize-${side}`,
-    role: 'separator',
-    'aria-orientation': 'vertical',
-    'aria-label': side === 'left' ? '调整块库宽度' : '调整检查器宽度',
-    title: '拖动调整宽度',
-    onPointerDown,
-  });
-}
-
-/** 可折叠侧栏标题栏：标题 + 折叠按钮 */
-function CollapsiblePanelHead(props: {
-  title: string;
-  arrow: string;
-  collapseLabel: string;
-  testId: string;
-  onCollapse: () => void;
-}): ReactElement {
-  return createElement(
-    'div',
-    { className: 'panel-head' },
-    createElement('h2', { className: 'panel-title' }, props.title),
-    createElement(
-      'button',
-      {
-        type: 'button',
-        className: 'panel-collapse-button',
-        'data-testid': props.testId,
-        title: props.collapseLabel,
-        'aria-label': props.collapseLabel,
-        onClick: props.onCollapse,
-      },
-      props.arrow,
-    ),
-  );
-}
-
-/** 折叠后的侧栏窄条：点击重新展开 */
-function CollapsedPanelRail(props: {
-  label: string;
-  expandLabel: string;
-  testId: string;
-  onExpand: () => void;
-}): ReactElement {
-  return createElement(
-    'button',
-    {
-      type: 'button',
-      className: 'panel-rail',
-      'data-testid': props.testId,
-      title: props.expandLabel,
-      'aria-label': props.expandLabel,
-      onClick: props.onExpand,
-    },
-    props.label,
-  );
-}
 
 /** 建模页：块库 / 受控画布（工具条 + 悬浮提示 + 诊断） / 检查器 */
 function ModelPage(props: { services: AppServices }): ReactElement {
@@ -2947,7 +2858,7 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       className: 'page page-model',
       'data-testid': 'page-model',
       style: {
-        gridTemplateColumns: `${String(leftCollapsed ? MODEL_PANEL_RAIL_WIDTH : leftWidth)}px minmax(320px, 1fr) ${String(rightCollapsed ? MODEL_PANEL_RAIL_WIDTH : rightWidth)}px`,
+        gridTemplateColumns: `${String(leftCollapsed ? PANEL_RAIL_WIDTH : leftWidth)}px minmax(320px, 1fr) ${String(rightCollapsed ? PANEL_RAIL_WIDTH : rightWidth)}px`,
       },
     },
     leftCollapsed
@@ -3104,30 +3015,36 @@ function RunPage(props: { services: AppServices; current: ModelDocument }): Reac
           createElement('li', null, '先点「编译」，确认「编译与诊断」面板无诊断错误。'),
           createElement('li', null, '设置「停止时间 t」（留空为不限），点「运行」开始仿真；「暂停 / 继续 / 单帧 / 停止」控制推进。'),
           createElement('li', null, '「设置参数」修改可调输入源，变更在帧边界生效。'),
-          createElement('li', null, '切到「结果展示」页查看示波器波形；波形保留全部数据，直到下一次运行，切换页面不丢失。'),
+          createElement('li', null, '切到「仿真结果」页查看示波器波形；波形保留全部数据，直到下一次运行，切换页面不丢失。'),
         ),
       ),
     ),
   );
 }
 
-/** 结果展示页侧栏宽度（px）：与建模页一致支持折叠为窄条 */
+/** 结果展示页侧栏宽度与约束（px）：与建模页一致支持折叠与拖拽调宽 */
 const RESULTS_LEFT_DEFAULT_WIDTH = 220;
+const RESULTS_LEFT_MIN_WIDTH = 160;
+const RESULTS_LEFT_MAX_WIDTH = 480;
 const RESULTS_RIGHT_DEFAULT_WIDTH = 280;
+const RESULTS_RIGHT_MIN_WIDTH = 220;
+const RESULTS_RIGHT_MAX_WIDTH = 520;
 
-/** 结果展示页：左侧波形选择树 / 中间多绘图面板 / 右侧面板设置（两侧均可折叠） */
+/** 结果展示页：左侧波形选择树 / 中间多绘图面板 / 右侧面板设置（两侧均可折叠、拖宽） */
 function ResultsPage(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const plotServices = { scope: services.scope, plotWorkspace: services.plotWorkspace };
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(RESULTS_LEFT_DEFAULT_WIDTH);
+  const [rightWidth, setRightWidth] = useState(RESULTS_RIGHT_DEFAULT_WIDTH);
   return createElement(
     'main',
     {
       className: 'page page-results',
       'data-testid': 'page-results',
       style: {
-        gridTemplateColumns: `${String(leftCollapsed ? MODEL_PANEL_RAIL_WIDTH : RESULTS_LEFT_DEFAULT_WIDTH)}px minmax(420px, 1fr) ${String(rightCollapsed ? MODEL_PANEL_RAIL_WIDTH : RESULTS_RIGHT_DEFAULT_WIDTH)}px`,
+        gridTemplateColumns: `${String(leftCollapsed ? PANEL_RAIL_WIDTH : leftWidth)}px minmax(420px, 1fr) ${String(rightCollapsed ? PANEL_RAIL_WIDTH : rightWidth)}px`,
       },
     },
     leftCollapsed
@@ -3138,16 +3055,30 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
           onExpand: () => setLeftCollapsed(false),
         })
       : createElement(
-          'section',
-          { className: 'panel scope-sidebar' },
-          createElement(CollapsiblePanelHead, {
-            title: '波形选择',
-            arrow: '«',
-            collapseLabel: '折叠波形选择',
-            testId: 'collapse-results-left-panel-button',
-            onCollapse: () => setLeftCollapsed(true),
+          'div',
+          { className: 'panel-column' },
+          createElement(
+            'section',
+            { className: 'panel scope-sidebar' },
+            createElement(CollapsiblePanelHead, {
+              title: '波形选择',
+              arrow: '«',
+              collapseLabel: '折叠波形选择',
+              testId: 'collapse-results-left-panel-button',
+              onCollapse: () => setLeftCollapsed(true),
+            }),
+            createElement(ScopeSidebar, { services: plotServices }),
+          ),
+          createElement(PanelResizeHandle, {
+            width: leftWidth,
+            min: RESULTS_LEFT_MIN_WIDTH,
+            max: RESULTS_LEFT_MAX_WIDTH,
+            direction: 1,
+            side: 'left',
+            label: '调整波形选择宽度',
+            testId: 'results-panel-resize-left',
+            onResize: setLeftWidth,
           }),
-          createElement(ScopeSidebar, { services: plotServices }),
         ),
     createElement(
       'section',
@@ -3172,16 +3103,30 @@ function ResultsPage(props: { services: AppServices }): ReactElement {
           onExpand: () => setRightCollapsed(false),
         })
       : createElement(
-          'section',
-          { className: 'panel scope-settings' },
-          createElement(CollapsiblePanelHead, {
-            title: '面板设置',
-            arrow: '»',
-            collapseLabel: '折叠面板设置',
-            testId: 'collapse-results-right-panel-button',
-            onCollapse: () => setRightCollapsed(true),
+          'div',
+          { className: 'panel-column' },
+          createElement(
+            'section',
+            { className: 'panel scope-settings' },
+            createElement(CollapsiblePanelHead, {
+              title: '面板设置',
+              arrow: '»',
+              collapseLabel: '折叠面板设置',
+              testId: 'collapse-results-right-panel-button',
+              onCollapse: () => setRightCollapsed(true),
+            }),
+            createElement(PanelSettings, { services: plotServices }),
+          ),
+          createElement(PanelResizeHandle, {
+            width: rightWidth,
+            min: RESULTS_RIGHT_MIN_WIDTH,
+            max: RESULTS_RIGHT_MAX_WIDTH,
+            direction: -1,
+            side: 'right',
+            label: '调整面板设置宽度',
+            testId: 'results-panel-resize-right',
+            onResize: setRightWidth,
           }),
-          createElement(PanelSettings, { services: plotServices }),
         ),
   );
 }

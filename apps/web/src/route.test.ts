@@ -12,8 +12,13 @@ import {
 } from './route';
 
 describe('页面路由', () => {
-  it('页头主导航包含建模、模型库、仿真操作、结果展示与代码生成，建模子页不占用一级入口', () => {
+  it('页头主导航包含建模、模型库、仿真操作、仿真结果与代码生成，建模子页不占用一级入口', () => {
     expect(ROUTE_LINKS.map((link) => link.id)).toEqual(['model', 'library', 'run', 'results', 'codegen']);
+    expect(ROUTE_LINKS.find((link) => link.id === 'results')).toMatchObject({
+      hash: '#/results',
+      label: '仿真结果',
+      hint: '示波器 / 波形',
+    });
     expect(ROUTE_LINKS.find((link) => link.id === 'library')).toMatchObject({
       hash: '#/library',
       label: '模型库',

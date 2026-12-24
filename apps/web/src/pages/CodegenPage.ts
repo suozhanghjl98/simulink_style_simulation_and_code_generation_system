@@ -6,8 +6,14 @@
  * - 生成结果、报告与诊断一律来自后端生成作业，本页不推导语义、不本地生成代码；
  * - 生成前由装配层执行「同步模型 → 编译门禁 → 提交生成作业」。
  */
-import { createElement, useSyncExternalStore, type ChangeEvent, type ReactElement } from 'react';
+import { createElement, useState, useSyncExternalStore, type ChangeEvent, type ReactElement } from 'react';
 import type { CodegenConfig, ModelDocument } from '@ode/contracts';
+import {
+  CollapsedPanelRail,
+  CollapsiblePanelHead,
+  PANEL_RAIL_WIDTH,
+  PanelResizeHandle,
+} from '../ui/panelResize';
 import type { AppStoreHandle } from '../store';
 import type { ModelUiState, ModelUiStore } from '../ui/diagnostics';
 import type { CodegenState, CodegenStore } from '../ui/codegen';
@@ -70,8 +76,9 @@ function SettingsPanel(props: {
   config: CodegenConfig;
   needsCompile: boolean;
   compile: string;
+  onCollapse: () => void;
 }): ReactElement {
-  const { services, document, config, needsCompile, compile } = props;
+  const { services, document, config, needsCompile, compile, onCollapse } = props;
   const targets = new Set(config.targets);
   const options = targetOptions(document);
   const selected = options.find((option) => targets.has(option.id));
@@ -86,7 +93,13 @@ function SettingsPanel(props: {
   return createElement(
     'section',
     { className: 'panel codegen-settings', 'data-testid': 'codegen-settings' },
-    createElement('h2', { className: 'panel-title' }, '生成设置'),
+    createElement(CollapsiblePanelHead, {
+      title: '生成设置',
+      arrow: '«',
+      collapseLabel: '折叠生成设置',
+      testId: 'collapse-codegen-left-panel-button',
+      onCollapse,
+    }),
     createElement('div', { className: 'codegen-field' },
       createElement('span', { className: 'codegen-label' }, '生成目标（子模块）'),
       createElement(
@@ -309,6 +322,14 @@ function DiagnosticsPanel(props: { state: CodegenState }): ReactElement {
   );
 }
 
+/** 代码生成页侧栏宽度与约束（px）：与建模页一致支持折叠与拖拽调宽 */
+const CODEGEN_LEFT_DEFAULT_WIDTH = 270;
+const CODEGEN_LEFT_MIN_WIDTH = 160;
+const CODEGEN_LEFT_MAX_WIDTH = 480;
+const CODEGEN_RIGHT_DEFAULT_WIDTH = 300;
+const CODEGEN_RIGHT_MIN_WIDTH = 220;
+const CODEGEN_RIGHT_MAX_WIDTH = 520;
+
 /** 代码生成页：设置 / 执行与代码预览 / 报告与诊断 */
 export function CodegenPage(props: CodegenPageProps): ReactElement {
   const { services } = props;
@@ -319,19 +340,48 @@ export function CodegenPage(props: CodegenPageProps): ReactElement {
   const config: CodegenConfig = current.semantic.config.codegen ?? { targets: [] };
   const generating = state.status === 'generating';
   const noTarget = config.targets.length === 0;
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(CODEGEN_LEFT_DEFAULT_WIDTH);
+  const [rightWidth, setRightWidth] = useState(CODEGEN_RIGHT_DEFAULT_WIDTH);
   return createElement(
     'main',
     {
       className: 'page page-codegen',
       'data-testid': 'page-codegen',
+      style: {
+        gridTemplateColumns: `${String(leftCollapsed ? PANEL_RAIL_WIDTH : leftWidth)}px minmax(420px, 1fr) ${String(rightCollapsed ? PANEL_RAIL_WIDTH : rightWidth)}px`,
+      },
     },
-    createElement(SettingsPanel, {
-      services,
-      document: current,
-      config,
-      needsCompile,
-      compile: compileText(modelUi),
-    }),
+    leftCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '生成设置',
+          expandLabel: '展开生成设置',
+          testId: 'expand-codegen-left-panel-button',
+          onExpand: () => setLeftCollapsed(false),
+        })
+      : createElement(
+          'div',
+          { className: 'panel-column' },
+          createElement(SettingsPanel, {
+            services,
+            document: current,
+            config,
+            needsCompile,
+            compile: compileText(modelUi),
+            onCollapse: () => setLeftCollapsed(true),
+          }),
+          createElement(PanelResizeHandle, {
+            width: leftWidth,
+            min: CODEGEN_LEFT_MIN_WIDTH,
+            max: CODEGEN_LEFT_MAX_WIDTH,
+            direction: 1,
+            side: 'left',
+            label: '调整生成设置宽度',
+            testId: 'codegen-panel-resize-left',
+            onResize: setLeftWidth,
+          }),
+        ),
     createElement(
       'section',
       { className: 'panel codegen-main', 'data-testid': 'codegen-main' },
@@ -403,30 +453,57 @@ export function CodegenPage(props: CodegenPageProps): ReactElement {
         '生成前自动同步模型并执行编译门禁；仅输出纯离散子模块 C99，不含连续积分器与探针。',
       ),
     ),
-    createElement(
-      'aside',
-      { className: 'codegen-side' },
-      createElement(
-        'section',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '生成报告'),
-        noTarget && state.status === 'idle'
-          ? createElement('p', { className: 'codegen-hint' }, '未配置生成目标，执行将返回跳过状态。')
-          : createElement(ReportPanel, { state }),
-      ),
-      createElement(
-        'section',
-        { className: 'panel' },
-        createElement('h2', { className: 'panel-title' }, '诊断与说明'),
-        createElement(DiagnosticsPanel, { state }),
-        createElement(
-          'ul',
-          { className: 'help-list codegen-help' },
-          createElement('li', null, '在左侧选择一个根层子模块作为生成目标，并设置缺省整数/浮点类型；设置写入语义文档，可撤销重做。'),
-          createElement('li', null, '点击「生成 C99 代码」将同步模型、执行编译门禁，编译失败时阻断生成并列出诊断。'),
-          createElement('li', null, '生成成功后可切换 .h / .c 文件预览并下载，报告与诊断来自后端权威作业。'),
+    rightCollapsed
+      ? createElement(CollapsedPanelRail, {
+          label: '报告与诊断',
+          expandLabel: '展开报告与诊断',
+          testId: 'expand-codegen-right-panel-button',
+          onExpand: () => setRightCollapsed(false),
+        })
+      : createElement(
+          'div',
+          { className: 'panel-column' },
+          createElement(
+            'aside',
+            { className: 'codegen-side' },
+            createElement(
+              'section',
+              { className: 'panel' },
+              createElement(CollapsiblePanelHead, {
+                title: '生成报告',
+                arrow: '»',
+                collapseLabel: '折叠报告与诊断',
+                testId: 'collapse-codegen-right-panel-button',
+                onCollapse: () => setRightCollapsed(true),
+              }),
+              noTarget && state.status === 'idle'
+                ? createElement('p', { className: 'codegen-hint' }, '未配置生成目标，执行将返回跳过状态。')
+                : createElement(ReportPanel, { state }),
+            ),
+            createElement(
+              'section',
+              { className: 'panel' },
+              createElement('h2', { className: 'panel-title' }, '诊断与说明'),
+              createElement(DiagnosticsPanel, { state }),
+              createElement(
+                'ul',
+                { className: 'help-list codegen-help' },
+                createElement('li', null, '在左侧选择一个根层子模块作为生成目标，并设置缺省整数/浮点类型；设置写入语义文档，可撤销重做。'),
+                createElement('li', null, '点击「生成 C99 代码」将同步模型、执行编译门禁，编译失败时阻断生成并列出诊断。'),
+                createElement('li', null, '生成成功后可切换 .h / .c 文件预览并下载，报告与诊断来自后端权威作业。'),
+              ),
+            ),
+          ),
+          createElement(PanelResizeHandle, {
+            width: rightWidth,
+            min: CODEGEN_RIGHT_MIN_WIDTH,
+            max: CODEGEN_RIGHT_MAX_WIDTH,
+            direction: -1,
+            side: 'right',
+            label: '调整报告与诊断宽度',
+            testId: 'codegen-panel-resize-right',
+            onResize: setRightWidth,
+          }),
         ),
-      ),
-    ),
   );
 }

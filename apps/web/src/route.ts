@@ -21,7 +21,7 @@ export const ROUTE_LINKS: readonly RouteLink[] = Object.freeze([
   { id: 'model', hash: '#/model', label: '建模', hint: '块库 / 画布 / 检查器' },
   { id: 'library', hash: '#/library', label: '模型库', hint: '可复用子模块 / 示例模板' },
   { id: 'run', hash: '#/run', label: '仿真操作', hint: '编译 / 运行 / 参数' },
-  { id: 'results', hash: '#/results', label: '结果展示', hint: '示波器 / 波形' },
+  { id: 'results', hash: '#/results', label: '仿真结果', hint: '示波器 / 波形' },
   { id: 'codegen', hash: '#/codegen', label: '代码生成', hint: '目标 / 类型 / C99 生成' },
 ]);
 
