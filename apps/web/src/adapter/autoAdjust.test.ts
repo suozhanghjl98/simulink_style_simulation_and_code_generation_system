@@ -6,7 +6,11 @@ import { blockRegistry } from '../../../../packages/blockspecs/src/index';
 import { buildCanvasModel } from './selector';
 import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, GRID_SIZE, portAnchors } from './geometry';
 import { evaluateOrthogonalRouting, isRoutingFeasible } from './routing';
-import { evaluateCanvasMove, isCanvasMoveFeasible } from './xyflow';
+import {
+  evaluateCanvasMove,
+  hasCanvasMoveClearanceConflict,
+  isCanvasMoveFeasible,
+} from './xyflow';
 import { planAutoAdjust } from './autoAdjust';
 
 type Pt = readonly [number, number];
@@ -173,16 +177,13 @@ describe('planAutoAdjust', () => {
     expect(evaluateOrthogonalRouting(nodes, edges, { stopOnInfeasible: true }).feasible).toBe(full);
   });
 
-  it('优化布线演示模型：基线严格可路由，微调后弯折下降且已对齐/手工折点区域不动', () => {
+  it('优化布线演示模型：基线严格可路由，微调后弯折下降且已对齐/超阈值区域不动', () => {
     const doc = JSON.parse(
       readFileSync(resolve(process.cwd(), 'examples/demo-auto-adjust.json'), 'utf8'),
     ) as ModelDocument;
     const canvas = buildCanvasModel(doc.semantic, doc.view, blockRegistry);
-    const manualEdgeIds = new Set(
-      (doc.view?.edges ?? []).filter((edge) => edge.points && edge.points.length > 0).map((edge) => edge.id),
-    );
     expect(isRoutingFeasible(canvas.nodes, canvas.edges)).toBe(true);
-    const plan = planAutoAdjust(canvas, { manualEdgeIds });
+    const plan = planAutoAdjust(canvas);
     expect(plan.changed).toBe(true);
     expect(plan.bendsAfter).toBeLessThan(plan.bendsBefore);
     expect(plan.mismatchAfter).toBeLessThan(plan.mismatchBefore);
@@ -210,7 +211,39 @@ describe('planAutoAdjust', () => {
     expect(plan.bendsAfter).toBeLessThan(plan.bendsBefore);
   });
 
-  it('较大画布受评估预算约束，且结果仍保持严格可路由与位移上限', () => {
+  it('净距预筛与候选评估同口径：冲突候选被剪除且不触发全量路由', () => {
+    const canvas = {
+      nodes: [node('src', 40, 100), node('dst', 200, 300)],
+      edges: [edge('L0', 'src', 'dst')],
+    };
+    const patches = [{ id: 'dst', y: 100 }]; // 与 src 同 y 且横向净距不足一格
+    expect(hasCanvasMoveClearanceConflict(canvas, patches)).toBe(true);
+    const evaluated = evaluateCanvasMove(canvas, patches);
+    expect(evaluated.feasible).toBe(false);
+    expect(evaluated.routed).toEqual([]);
+    expect(hasCanvasMoveClearanceConflict(canvas, [{ id: 'dst', y: 220 }])).toBe(false);
+  });
+
+  it('多个独立分量在一次求解中均获得改善，且严格可路由', () => {
+    const nodes: CanvasNode[] = [];
+    const edges: CanvasEdge[] = [];
+    for (let g = 0; g < 3; g += 1) {
+      nodes.push(node(`g${g}_0`, 40, 100 + g * 160));
+      nodes.push(node(`g${g}_1`, 260, 120 + g * 160));
+      nodes.push(node(`g${g}_2`, 480, 100 + g * 160));
+      edges.push(edge(`L${g}_0`, `g${g}_0`, `g${g}_1`));
+      edges.push(edge(`L${g}_1`, `g${g}_1`, `g${g}_2`));
+    }
+    const canvas = { nodes, edges };
+    const plan = planAutoAdjust(canvas);
+    expect(plan.activeComponents).toBe(3);
+    expect(plan.patches.map((patch) => patch.id).sort()).toEqual(['g0_1', 'g1_1', 'g2_1']);
+    expect(plan.bendsAfter).toBe(0);
+    expect(isCanvasMoveFeasible(canvas, plan.patches)).toBe(true);
+    expect(isRoutingFeasible(applyPatches(nodes, plan.patches), edges)).toBe(true);
+  });
+
+  it('较大画布受简化评估预算约束，且结果仍保持严格可路由与位移上限', () => {
     const nodes: CanvasNode[] = [];
     const edges: CanvasEdge[] = [];
     for (let c = 0; c < 6; c += 1) {
@@ -226,11 +259,73 @@ describe('planAutoAdjust', () => {
     }
     const canvas = { nodes, edges };
     const plan = planAutoAdjust(canvas);
-    expect(plan.evaluations).toBeLessThanOrEqual(Math.min(240, Math.max(32, 16 + 4 * edges.length)));
+    expect(plan.evaluations).toBeLessThanOrEqual(16);
     expect(isCanvasMoveFeasible(canvas, plan.patches)).toBe(true);
+    expect(isRoutingFeasible(applyPatches(nodes, plan.patches), edges)).toBe(true);
     expect(plan.bendsAfter).toBeLessThanOrEqual(plan.bendsBefore);
     for (const patch of plan.patches) {
       expect(Math.abs(patch.y! - nodes.find((n) => n.id === patch.id)!.y))
+        .toBeLessThanOrEqual(2 * GRID_SIZE);
+    }
+  });
+
+  it('对齐约束一次求解：4 节点串联交替 20px 偏差，少量评估内弯折归零', () => {
+    const nodes = [
+      node('n0', 40, 200),
+      node('n1', 260, 220),
+      node('n2', 480, 200),
+      node('n3', 700, 220),
+    ];
+    const edges = [edge('L0', 'n0', 'n1'), edge('L1', 'n1', 'n2'), edge('L2', 'n2', 'n3')];
+    const canvas = { nodes, edges };
+    expect(totalBends(nodes, edges)).toBeGreaterThan(0);
+
+    const plan = planAutoAdjust(canvas);
+    expect(plan.changed).toBe(true);
+    expect(plan.bendsAfter).toBe(0);
+    expect(plan.mismatchAfter).toBe(0);
+    expect(plan.evaluations).toBeLessThanOrEqual(6);
+    expect(isCanvasMoveFeasible(canvas, plan.patches)).toBe(true);
+    expect(isRoutingFeasible(applyPatches(nodes, plan.patches), edges)).toBe(true);
+    for (const patch of plan.patches) {
+      expect(Math.abs(patch.y! - nodes.find((n) => n.id === patch.id)!.y))
+        .toBeLessThanOrEqual(2 * GRID_SIZE);
+    }
+  });
+
+  it('共享源扇出不被恶化：对齐不会抬高二分支总弯折', () => {
+    const nodes = [node('src', 40, 200), node('t1', 260, 200), node('t2', 480, 220)];
+    const edges = [edge('L0', 'src', 't1'), edge('L1', 'src', 't2')];
+    const canvas = { nodes, edges };
+    const bendsBefore = totalBends(nodes, edges);
+
+    const plan = planAutoAdjust(canvas);
+    expect(plan.bendsBefore).toBe(bendsBefore);
+    expect(plan.bendsAfter).toBeLessThanOrEqual(bendsBefore);
+    expect(totalBends(applyPatches(nodes, plan.patches), edges)).toBe(plan.bendsAfter);
+    expect(isCanvasMoveFeasible(canvas, plan.patches)).toBe(true);
+    expect(isRoutingFeasible(applyPatches(nodes, plan.patches), edges)).toBe(true);
+  });
+
+  it('性能回归：演示画布一次性求解，评估次数与耗时均受控', () => {
+    const doc = JSON.parse(
+      readFileSync(resolve(process.cwd(), 'examples/demo-auto-adjust.json'), 'utf8'),
+    ) as ModelDocument;
+    const canvas = buildCanvasModel(doc.semantic, doc.view, blockRegistry);
+    expect(canvas.nodes.length).toBeGreaterThanOrEqual(24);
+    expect(canvas.edges.length).toBeGreaterThanOrEqual(20);
+
+    const start = performance.now();
+    const plan = planAutoAdjust(canvas);
+    const elapsed = performance.now() - start;
+
+    expect(plan.evaluations).toBeLessThanOrEqual(16);
+    expect(elapsed).toBeLessThan(1000);
+    expect(isCanvasMoveFeasible(canvas, plan.patches)).toBe(true);
+    expect(isRoutingFeasible(applyPatches(canvas.nodes, plan.patches), canvas.edges)).toBe(true);
+    expect(plan.bendsAfter).toBeLessThanOrEqual(plan.bendsBefore);
+    for (const patch of plan.patches) {
+      expect(Math.abs(patch.y! - canvas.nodes.find((n) => n.id === patch.id)!.y))
         .toBeLessThanOrEqual(2 * GRID_SIZE);
     }
   });
