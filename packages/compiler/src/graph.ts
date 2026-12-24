@@ -388,22 +388,28 @@ function buildAliasBlocks(ctx: Ctx): void {
 
 /* ------------------------------ 函数体展开为算子 DAG --------------------------- */
 
-function collectLocals(statements: readonly IRStatement[], blockId: string, out: Map<string, string>): void {
-  for (const st of statements) {
-    if (st.kind === 'local_assign') {
-      out.set(st.name, `${blockId}:local:${st.name}`);
-    } else if (st.kind === 'if_else') {
-      collectLocals(st.then, blockId, out);
-      collectLocals(st.else, blockId, out);
-    } else if (st.kind === 'for_loop') {
-      collectLocals(st.body, blockId, out);
-    }
-  }
+/** 定界循环在图上展开的次数上限；超出时保持通用循环节点（与静态展开上界一致） */
+const MAX_UNROLLED_LOOP = 4096;
+
+interface LowerState {
+  /** 局部临时变量 → 当前值引用（`@lit:` / `@const:` / 端点键 / 算子节点 id） */
+  env: Map<string, string>;
+  /** 已返回路径的条件标志引用；undefined 表示尚未有任何 return 被求值 */
+  ret: string | undefined;
+  /** 各返回输出槽位在当前路径上的累计值引用 */
+  outputs: Array<string | undefined>;
+  /** 动态 for 循环体内沿用旧的局部变量别名边，避免未选路径/循环体节点被优化消除 */
+  materializeLocals: boolean;
 }
 
+/**
+ * 把受限函数体降级为纯算子 DAG（SSA 条件选择）：
+ *  - 静态可判定 if_else 只展开选中分支；
+ *  - 动态 if_else 以 mux(sel, then, else) 合并局部变量与各返回路径（speculative evaluation，
+ *    函数体无状态副作用，语义等价）；嵌套 / elif / 提前 return 均按路径标志级联；
+ *  - 定界 for 按 boundValue 展开并绑定循环索引为字面量；动态 for 保留通用语句节点。
+ */
 function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
-  const locals = new Map<string, string>();
-  collectLocals(body.statements, blockId, locals);
   const period = periodFor(ctx, [blockId, ...body.inputs], defaultDiscretePeriod(ctx));
   let counter = 0;
   let stmtCounter = 0;
@@ -415,13 +421,16 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
       kind,
     });
 
-  const operand = (e: IRExpr): string => {
+  const litRef = (value: number): string => {
+    const key = `@lit:${value}`;
+    constantNode(ctx, key, 'literal');
+    return key;
+  };
+
+  const operand = (e: IRExpr, env: Map<string, string>): string => {
     switch (e.kind) {
-      case 'literal': {
-        const key = `@lit:${e.value}`;
-        constantNode(ctx, key, 'literal');
-        return key;
-      }
+      case 'literal':
+        return litRef(e.value);
       case 'constant': {
         const key = resolve(ctx, `const:${e.name}`);
         const finalKey = key === `const:${e.name}` || !key.startsWith('@const:') ? `@const:${e.name}` : key;
@@ -431,12 +440,12 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
       case 'input':
         return resolve(ctx, { id: blockId, port: e.port });
       case 'local':
-        return locals.get(e.name) ?? `${blockId}:local:${e.name}`;
+        return env.get(e.name) ?? `${blockId}:local:${e.name}`;
       case 'unary':
       case 'binary':
       case 'call': {
         const args = e.kind === 'unary' ? [e.arg] : e.kind === 'binary' ? [e.left, e.right] : e.args;
-        const ins = args.map(operand);
+        const ins = args.map((arg) => operand(arg, env));
         const id = `${blockId}:op${counter++}`;
         addF(ctx, { id, op: e.op, in: ins, out: id, blockId, period, kind: 'operator' });
         for (const src of ins) wire(src, id);
@@ -445,45 +454,158 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
     }
   };
 
-  const statement = (st: IRStatement): void => {
+  /** 条件选择算子：sel !== 0 取 a，否则取 b；两侧引用相同则直接复用 */
+  const mux = (sel: string, a: string, b: string): string => {
+    if (a === b) return a;
+    const id = `${blockId}:op${counter++}`;
+    addF(ctx, { id, op: 'mux', in: [sel, a, b], out: id, blockId, period, kind: 'operator' });
+    wire(sel, id);
+    wire(a, id);
+    wire(b, id);
+    return id;
+  };
+
+  const cloneState = (state: LowerState): LowerState => ({
+    env: new Map(state.env),
+    ret: state.ret,
+    outputs: state.outputs.slice(),
+    materializeLocals: state.materializeLocals,
+  });
+
+  const isAlwaysReturned = (state: LowerState): boolean => state.ret === '@lit:1';
+
+  const execute = (list: readonly IRStatement[], state: LowerState): void => {
+    for (const st of list) {
+      if (isAlwaysReturned(state)) break; // return 之后同块不可达
+      statement(st, state);
+    }
+  };
+
+  const statement = (st: IRStatement, state: LowerState): void => {
     switch (st.kind) {
       case 'local_assign': {
-        const target = locals.get(st.name) ?? `${blockId}:local:${st.name}`;
-        wire(operand(st.expr), target, 'alias');
-        break;
-      }
-      case 'return': {
-        st.values.forEach((value, index) => {
-          const src = operand(value);
-          const out = body.outputs[index];
-          if (out !== undefined) wire(src, resolve(ctx, { id: blockId, port: out }));
-        });
+        const value = operand(st.expr, state.env);
+        if (state.materializeLocals) {
+          const key = `${blockId}:local:${st.name}`;
+          wire(value, key, 'alias');
+          state.env.set(st.name, key);
+        } else {
+          state.env.set(st.name, value);
+          // 局部变量赋值原先发一条 alias 边并占据一个生成计数；SSA 环境不再发边，
+          // 仍保留该计数占位以维持既有节点/边 ID 序列与计划哈希稳定。
+          counter += 1;
+        }
         break;
       }
       case 'expr':
-        operand(st.expr);
+        operand(st.expr, state.env);
         break;
+      case 'return': {
+        const refs = st.values.map((value) => operand(value, state.env));
+        const prevFlag = state.ret;
+        for (let i = 0; i < state.outputs.length && i < refs.length; i += 1) {
+          const next = refs[i]!;
+          if (prevFlag === undefined) {
+            state.outputs[i] = next;
+          } else {
+            const prev = state.outputs[i] ?? litRef(0);
+            state.outputs[i] = mux(prevFlag, prev, next);
+          }
+        }
+        state.ret = litRef(1);
+        break;
+      }
       case 'if_else': {
-        const cond = operand(st.condition);
-        const id = `${blockId}:stmt${stmtCounter++}`;
-        addF(ctx, { id, op: 'if_else', in: [cond], out: id, blockId, period, kind: 'statement' });
-        wire(cond, id);
-        for (const s of st.then) statement(s);
-        for (const s of st.else) statement(s);
+        if (st.staticallyDecidable === true && typeof st.branchValue === 'number') {
+          execute(st.branchValue !== 0 ? st.then : st.else, state);
+          break;
+        }
+        const cond = operand(st.condition, state.env);
+        const thenState = cloneState(state);
+        const elseState = cloneState(state);
+        execute(st.then, thenState);
+        execute(st.else, elseState);
+
+        // 合并局部变量环境：分支未赋值时回退到进入 if 前的值
+        const merged = new Map<string, string>();
+        const names = new Set<string>([
+          ...state.env.keys(),
+          ...thenState.env.keys(),
+          ...elseState.env.keys(),
+        ]);
+        for (const name of names) {
+          const fallback = state.env.get(name) ?? `${blockId}:local:${name}`;
+          const a = thenState.env.get(name) ?? fallback;
+          const b = elseState.env.get(name) ?? fallback;
+          merged.set(name, a === b ? a : mux(cond, a, b));
+        }
+        state.env = merged;
+
+        // 合并返回标志
+        if (thenState.ret === undefined && elseState.ret === undefined) {
+          state.ret = undefined;
+        } else {
+          const tf = thenState.ret ?? litRef(0);
+          const ef = elseState.ret ?? litRef(0);
+          state.ret = tf === ef ? tf : mux(cond, tf, ef);
+        }
+        // 合并各输出端口的路径值
+        for (let i = 0; i < state.outputs.length; i += 1) {
+          const t = thenState.outputs[i];
+          const e = elseState.outputs[i];
+          if (t === undefined && e === undefined) {
+            state.outputs[i] = undefined;
+            continue;
+          }
+          const tv = t ?? litRef(0);
+          const ev = e ?? litRef(0);
+          state.outputs[i] = tv === ev ? tv : mux(cond, tv, ev);
+        }
         break;
       }
       case 'for_loop': {
-        const bound = operand(st.bound);
+        if (
+          st.staticallyBounded === true &&
+          typeof st.boundValue === 'number' &&
+          Number.isInteger(st.boundValue) &&
+          st.boundValue >= 0 &&
+          st.boundValue <= MAX_UNROLLED_LOOP
+        ) {
+          const prevIndex = state.env.get(st.index);
+          for (let k = 0; k < st.boundValue; k += 1) {
+            if (isAlwaysReturned(state)) break;
+            state.env.set(st.index, litRef(k));
+            execute(st.body, state);
+          }
+          if (prevIndex === undefined) state.env.delete(st.index);
+          else state.env.set(st.index, prevIndex);
+          break;
+        }
+        const bound = operand(st.bound, state.env);
         const id = `${blockId}:stmt${stmtCounter++}`;
         addF(ctx, { id, op: 'for_loop', in: [bound], out: id, blockId, period, kind: 'statement' });
         wire(bound, id);
-        for (const s of st.body) statement(s);
+        const prevMaterialize = state.materializeLocals;
+        state.materializeLocals = true;
+        execute(st.body, state);
+        state.materializeLocals = prevMaterialize;
         break;
       }
     }
   };
 
-  for (const st of body.statements) statement(st);
+  const state: LowerState = {
+    env: new Map(),
+    ret: undefined,
+    outputs: new Array<string | undefined>(body.outputs.length).fill(undefined),
+    materializeLocals: false,
+  };
+  execute(body.statements, state);
+  state.outputs.forEach((src, index) => {
+    if (src === undefined) return;
+    const out = body.outputs[index];
+    if (out !== undefined) wire(src, resolve(ctx, { id: blockId, port: out }));
+  });
 }
 
 /**

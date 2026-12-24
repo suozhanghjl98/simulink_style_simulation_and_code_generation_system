@@ -99,6 +99,7 @@ export function analyzeFlow(
             then: thenR.ir,
             else: elseR.ir,
             staticallyDecidable: decidable,
+            ...(decidable && value !== undefined ? { branchValue: value } : {}),
           };
           ir.push(marked);
           if (decidable) {

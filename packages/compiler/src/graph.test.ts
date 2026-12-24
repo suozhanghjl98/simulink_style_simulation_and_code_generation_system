@@ -368,7 +368,14 @@ describe('T06：Goto/From 展平后与表达式展开后的图', () => {
     const bodies: BodyIRMap = {
       C: body('C', ['u'], ['y'], [
         { kind: 'local_assign', name: 't', expr: { kind: 'unary', op: 'abs', arg: inp('u') } },
-        { kind: 'if_else', condition: lit(1), then: [{ kind: 'expr', expr: lit(0) }], else: [] },
+        {
+          kind: 'if_else',
+          condition: lit(1),
+          then: [{ kind: 'expr', expr: lit(0) }],
+          else: [{ kind: 'expr', expr: lit(99) }],
+          staticallyDecidable: true,
+          branchValue: 1,
+        },
         { kind: 'for_loop', index: 'i', bound: lit(2), staticallyBounded: true, body: [] },
         { kind: 'return', values: [expr] },
       ]),
@@ -378,7 +385,10 @@ describe('T06：Goto/From 展平后与表达式展开后的图', () => {
     const g = r.graph!;
     const ops = g.F.filter((f) => f.kind === 'operator').map((f) => f.op).sort();
     expect(ops).toEqual(['+', 'abs', 'sat']);
-    expect(g.F.some((f) => f.kind === 'statement' && f.op === 'if_else')).toBe(true);
+    // 静态可判定分支只展开选中分支：不生成 if_else 语句节点，未选分支不产生任何节点
+    expect(g.F.some((f) => f.kind === 'statement' && f.op === 'if_else')).toBe(false);
+    expect(g.F.some((f) => f.id === '@lit:0')).toBe(true);
+    expect(g.F.some((f) => f.id === '@lit:99')).toBe(false);
     expect(g.F.some((f) => f.kind === 'statement' && f.op === 'for_loop')).toBe(true);
     expect(g.F.every((f) => typeof f.period === 'string' && f.period.length > 0)).toBe(true);
     expect(g.E.every((e) => typeof e.period === 'string' && e.period.length > 0)).toBe(true);

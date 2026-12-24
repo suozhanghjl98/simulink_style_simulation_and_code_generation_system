@@ -114,6 +114,8 @@ export type IRStatement =
       then: IRStatement[];
       else: IRStatement[];
       staticallyDecidable?: boolean;
+      /** 静态可判定分支在编译期已选定的条件值（非 0 选 then）；仅 staticallyDecidable 时有效 */
+      branchValue?: number;
     }
   | {
       kind: 'for_loop';
