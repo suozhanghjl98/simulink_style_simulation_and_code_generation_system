@@ -437,7 +437,8 @@ describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 
   it('CSS：固定 CSS 点阵/网格已移除，底色/边框/圆角/overflow 保留', () => {
     expect(css).not.toMatch(/background-image:\s*(?:radial|linear|repeating-linear)-gradient/);
     expect(css).not.toMatch(/background-size:\s*20px/);
-    const block = css.match(/\.editor-canvas\s*\{[^}]*\}/)?.[0] ?? '';
+    // 仅匹配独立的 .editor-canvas 规则（排除 .canvas-stage > .editor-canvas 等组合选择器）
+    const block = css.match(/(?:^|\n)\s*\.editor-canvas\s*\{[^}]*\}/)?.[0] ?? '';
     expect(block).toContain('background: #fbfcff');
     expect(block).toContain('border: 1px solid var(--line)');
     expect(block).toContain('border-radius: 6px');
