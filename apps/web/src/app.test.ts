@@ -1192,7 +1192,7 @@ describe('P0 删除选中连线与检查器装配', () => {
     }
   });
 
-  it('检查器端口标签开关：默认仅 Compute 勾选，切换走 set-port-labels 只写 view 且可撤销', async () => {
+  it('检查器端口标签开关：Compute 与 Subsystem 默认勾选，切换走 set-port-labels 只写 view 且可撤销', async () => {
     const base = emptyModelDocument();
     const initial: ModelDocument = {
       ...base,
@@ -1205,12 +1205,23 @@ describe('P0 删除选中连线与检查器装配', () => {
             params: { body: 'def f(u):\n    return u' },
           },
           { id: 'Integrator-1', type: 'Integrator', params: { x0: 0 } },
+          { id: 'Subsystem-1', type: 'Subsystem', params: { definition: 'd' } },
         ],
+        subsystems: {
+          d: {
+            blocks: [
+              { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+              { id: 'o1', type: 'Outport', params: { name: 'out1' } },
+            ],
+            lines: [],
+          },
+        },
       },
       view: {
         nodes: [
           { id: 'Compute-1', x: 40, y: 40 },
           { id: 'Integrator-1', x: 240, y: 40 },
+          { id: 'Subsystem-1', x: 440, y: 40 },
         ],
         edges: [],
       },
@@ -1246,6 +1257,11 @@ describe('P0 删除选中连线与检查器装配', () => {
       expect(
         app.store.getView()?.nodes?.find((node) => node.id === 'Compute-1')?.portLabelsVisible,
       ).toBeUndefined();
+      expect((q('[data-testid="block-port-labels-input"]') as HTMLInputElement).checked).toBe(true);
+
+      await act(async () => {
+        app.adapter.handleEvent({ type: 'select', ids: ['Subsystem-1'] });
+      });
       expect((q('[data-testid="block-port-labels-input"]') as HTMLInputElement).checked).toBe(true);
     } finally {
       await dispose();

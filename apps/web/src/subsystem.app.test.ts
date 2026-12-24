@@ -84,6 +84,19 @@ async function fireClick(target: Element | null | undefined): Promise<void> {
   });
 }
 
+async function setSelectValue(target: HTMLSelectElement | null, value: string): Promise<void> {
+  expect(target).toBeTruthy();
+  const select = target as HTMLSelectElement;
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+  await act(async () => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
 async function fireDblClick(target: Element | null | undefined): Promise<void> {
   expect(target).toBeTruthy();
   await act(async () => {
@@ -728,7 +741,7 @@ describe('模块设置精简（检查器）', () => {
 
       await select(app, [outLabel.id]);
       expect(q('#root_dtype')).toBeNull();
-      expect(q('#root_order')).not.toBeNull();
+      expect(q('select#root_order')).not.toBeNull();
       expect(q('#root_name')).not.toBeNull();
       expect(q('[data-testid="param-panel"]')?.textContent).toContain('输出标签参数');
       expect(q<HTMLInputElement>('#root_name')?.value).toBe('out1');
@@ -763,7 +776,7 @@ describe('模块设置精简（检查器）', () => {
       )!;
       await select(app, [outLabel.id]);
       expect(q('[data-testid="param-panel"]')?.hidden).toBe(false);
-      expect(q('#root_order')).not.toBeNull();
+      expect(q('select#root_order')).not.toBeNull();
       expect(q('#root_name')).not.toBeNull();
 
       // Inport 同时保留 dtype 与 order
@@ -773,21 +786,24 @@ describe('模块设置精简（检查器）', () => {
       await select(app, [inLabel.id]);
       expect(q('[data-testid="param-panel"]')?.hidden).toBe(false);
       expect(q('#root_dtype')).not.toBeNull();
-      expect(q('#root_order')).not.toBeNull();
+      expect(q('select#root_order')).not.toBeNull();
     } finally {
       await dispose();
     }
   });
 
-  it('输入/输出标签可通过「端口排序」改变子模块封装端口顺序，撤销可恢复', async () => {
+  it('「端口排序」为下拉菜单；修改位次按插入式顺移同向端口，一步撤销恢复', async () => {
     const doc = baseDoc();
     doc.semantic.subsystems = {
       dOrder: {
         blocks: [
-          { id: 'i_b', type: 'Inport', params: { name: 'inB', order: 2 } },
-          { id: 'i_a', type: 'Inport', params: { name: 'inA', order: 1 } },
-          { id: 'o_b', type: 'Outport', params: { name: 'outB', order: 2 } },
-          { id: 'o_a', type: 'Outport', params: { name: 'outA', order: 1 } },
+          ...[1, 2, 3, 4, 5].map((n) => ({
+            id: `i${n}`,
+            type: 'Inport' as const,
+            params: { name: `in${n}`, order: n },
+          })),
+          { id: 'o1', type: 'Outport', params: { name: 'out1', order: 1 } },
+          { id: 'o2', type: 'Outport', params: { name: 'out2', order: 2 } },
         ],
         lines: [],
       },
@@ -798,34 +814,77 @@ describe('模块设置精简（检查器）', () => {
     try {
       const portsOfSub = () =>
         app.adapter.getCanvas().nodes.find((n) => n.id === 'sub')!.ports.map((p) => p.name);
-      expect(portsOfSub()).toEqual(['inA', 'inB', 'outA', 'outB']);
+      expect(portsOfSub()).toEqual(['in1', 'in2', 'in3', 'in4', 'in5', 'out1', 'out2']);
 
       await act(async () => {
         expect(app.enterSubsystem('sub')).toBe(true);
       });
-      await select(app, ['i_b']);
-      await setInputValue(q<HTMLInputElement>('#root_order'), '1');
-      await select(app, ['i_a']);
-      await setInputValue(q<HTMLInputElement>('#root_order'), '2');
-      await select(app, ['o_b']);
-      await setInputValue(q<HTMLInputElement>('#root_order'), '1');
-      await select(app, ['o_a']);
-      await setInputValue(q<HTMLInputElement>('#root_order'), '2');
+      await select(app, ['i4']);
+      const orderSelect = q<HTMLSelectElement>('#root_order');
+      expect(orderSelect?.tagName).toBe('SELECT');
+      expect(Array.from(orderSelect!.options).map((o) => o.value)).toEqual(['1', '2', '3', '4', '5']);
+      expect(orderSelect!.value).toBe('4');
 
+      // 原第 4 位改到第 2 位：原编号顺序 1,4,2,3,5
+      await setSelectValue(orderSelect, '2');
+      expect(
+        app.store.getDocument().semantic.subsystems!.dOrder.blocks
+          .filter((b) => b.type === 'Inport')
+          .sort((a, b) => Number(a.params.order) - Number(b.params.order))
+          .map((b) => b.params.name),
+      ).toEqual(['in1', 'in4', 'in2', 'in3', 'in5']);
       await fireClick(q('[data-testid="scope-crumb-0"]'));
-      expect(portsOfSub()).toEqual(['inB', 'inA', 'outB', 'outA']);
+      expect(portsOfSub()).toEqual(['in1', 'in4', 'in2', 'in3', 'in5', 'out1', 'out2']);
       const anchors = (app.adapter.getCanvas().nodes.find((n) => n.id === 'sub')?.data
         ?.anchors ?? {}) as Record<string, { y: number }>;
-      expect(anchors.inB.y).toBeLessThan(anchors.inA.y);
-      expect(anchors.outB.y).toBeLessThan(anchors.outA.y);
-      expect(
-        app.store.getDocument().semantic.subsystems!.dOrder.blocks.find((b) => b.id === 'i_b')?.params.order,
-      ).toBe(1);
+      expect(anchors.in4.y).toBeLessThan(anchors.in2.y);
 
+      // 一步撤销恢复整次重排
       await act(async () => {
         app.store.undo();
       });
-      expect(portsOfSub()).toEqual(['inB', 'inA', 'outA', 'outB']);
+      expect(portsOfSub()).toEqual(['in1', 'in2', 'in3', 'in4', 'in5', 'out1', 'out2']);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('新增接口标签总是排在同向端口最后，下拉选项随端口数量更新', async () => {
+    const doc = baseDoc();
+    doc.semantic.subsystems = {
+      dOrder: {
+        blocks: [
+          { id: 'i1', type: 'Inport', params: { name: 'inA', order: 1 } },
+          { id: 'i2', type: 'Inport', params: { name: 'inB', order: 2 } },
+          { id: 'o1', type: 'Outport', params: { name: 'outA', order: 1 } },
+        ],
+        lines: [],
+      },
+    };
+    doc.semantic.blocks.push({ id: 'sub', type: 'Subsystem', params: { definition: 'dOrder' } });
+    doc.view?.nodes?.push({ id: 'sub', x: 240, y: 200 });
+    const { app, q, qAll, dispose } = await mountApp(createAppStore(doc));
+    try {
+      await act(async () => {
+        expect(app.enterSubsystem('sub')).toBe(true);
+      });
+      const addInport = qAll('[data-testid="palette-interface-item"]').find(
+        (el) => el.getAttribute('data-block-type') === 'Inport',
+      );
+      await fireDblClick(addInport);
+      const def = app.store.getDocument().semantic.subsystems!.dOrder;
+      const added = def.blocks.find(
+        (b) => b.type === 'Inport' && !['i1', 'i2'].includes(b.id),
+      )!;
+      expect(added.params.order).toBe(3);
+      expect(Array.from(q<HTMLSelectElement>('#root_order')!.options).map((o) => o.value)).toEqual([
+        '1', '2', '3',
+      ]);
+      expect(q<HTMLSelectElement>('#root_order')!.value).toBe('3');
+      await fireClick(q('[data-testid="scope-crumb-0"]'));
+      expect(
+        app.adapter.getCanvas().nodes.find((n) => n.id === 'sub')!.ports.map((p) => p.name).slice(0, 3),
+      ).toEqual(['inA', 'inB', String(added.params.name)]);
     } finally {
       await dispose();
     }

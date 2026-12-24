@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Command, ModelDocument } from '@ode/contracts';
 import { INPORT_OUTPUT_PORT, OUTPORT_INPUT_PORT } from '../../../../packages/blockspecs/src/blockPorts';
-import { blockRegistry } from '../../../../packages/blockspecs/src/index';
+import { blockRegistry, reorderPortLabels } from '../../../../packages/blockspecs/src/index';
 import { selectCanvasModel } from '../adapter/selector';
 import { isRoutingFeasible } from '../adapter/routing';
 import { createAppStore } from './appStore';
@@ -439,6 +439,48 @@ describe('set-port-label：端口标签改名（原子更新父级连线）', ()
     const doc = store.getDocument();
     expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'beta' && l.to.block === 'dst')).toBe(true);
     expect(doc.semantic.lines.some((l) => l.from.port === 'out1')).toBe(false);
+  });
+});
+
+describe('set-port-order：同向端口位次原子重排', () => {
+  it('一次命令写入全部同向标签的稠密位次，一步撤销/重做恢复', () => {
+    const base = baseDoc();
+    base.semantic.subsystems = {
+      d1: {
+        blocks: [
+          ...[1, 2, 3, 4, 5].map((n) => ({
+            id: `i${n}`,
+            type: 'Inport' as const,
+            params: { name: `in${n}`, order: n },
+          })),
+          { id: 'o1', type: 'Outport', params: { name: 'out1', order: 1 } },
+        ],
+        lines: [],
+      },
+    };
+    const store = createAppStore(base);
+    const before = structuredClone(store.getDocument());
+    const historyBefore = store.getHistory().undo.length;
+    store.dispatch({
+      kind: 'set-port-order',
+      target: 'semantic',
+      scope: 'd1',
+      payload: {
+        definitionId: 'd1',
+        updates: reorderPortLabels(store.getDocument().semantic.subsystems!.d1, 'Inport', 'i4', 2),
+      },
+    });
+    expect(store.getHistory().undo).toHaveLength(historyBefore + 1);
+    const orders = () =>
+      store.getDocument().semantic.subsystems!.d1.blocks
+        .filter((b) => b.type === 'Inport')
+        .sort((a, b) => Number(a.params.order) - Number(b.params.order))
+        .map((b) => b.params.name);
+    expect(orders()).toEqual(['in1', 'in4', 'in2', 'in3', 'in5']);
+    store.undo();
+    expect(store.getDocument()).toEqual(before);
+    store.redo();
+    expect(orders()).toEqual(['in1', 'in4', 'in2', 'in3', 'in5']);
   });
 });
 

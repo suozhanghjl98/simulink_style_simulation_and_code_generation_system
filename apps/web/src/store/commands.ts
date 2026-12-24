@@ -115,7 +115,7 @@ export function assertKindTarget(cmd: Command): void {
     cmd.kind === 'set-param' || cmd.kind === 'set-function-body' || cmd.kind === 'set-signal' ||
     cmd.kind === 'set-probe' ||
     cmd.kind === 'set-solver-config' || cmd.kind === 'set-codegen-config' ||
-    cmd.kind === 'set-port-label' ||
+    cmd.kind === 'set-port-label' || cmd.kind === 'set-port-order' ||
     cmd.kind === 'set-goto-tag' ||
     cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters';
   if (viewOnly && !writesView(cmd.target)) {
@@ -1522,6 +1522,25 @@ export function commandRecipe(cmd: Command): CommandRecipe {
               }
             }
           }
+        }
+        break;
+      }
+      case 'set-port-order': {
+        // 原子写入同向接口标签的稠密位次（1..N），保证一次撤销恢复整次重排
+        if (!sem) break;
+        const defId = scopeId ?? stringField(payload, 'definitionId');
+        if (!defId) break;
+        const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+        const def = defs?.[defId] as unknown as { blocks: BlockDraft[] } | undefined;
+        if (!def || !Array.isArray(def.blocks)) break;
+        for (const raw of asArray(payload.updates)) {
+          if (!isRecordLike(raw)) continue;
+          const blockId = stringField(raw, 'blockId', 'id');
+          const order = raw.order;
+          if (!blockId || typeof order !== 'number' || !Number.isInteger(order) || order < 1) continue;
+          const target = def.blocks.find((block) => block.id === blockId);
+          if (!target || (target.type !== 'Inport' && target.type !== 'Outport')) continue;
+          writableRecord(target.params).order = order;
         }
         break;
       }

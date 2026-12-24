@@ -76,14 +76,19 @@ export interface CanvasNodeData extends Record<string, unknown> {
 }
 
 /**
- * 端口名文字默认可见性：仅 Compute 类模块默认显示，其余模块默认隐藏。
+ * 端口名文字默认可见性：Compute 类模块与子模块（Subsystem）默认显示，其余模块默认隐藏。
  * 视图节点显式设置 `portLabelsVisible` 时以视图设置为准。
  */
 export function defaultPortLabelsVisible(
   blockType: string,
   spec?: { kind?: string },
 ): boolean {
-  return spec?.kind === 'compute' || blockType === 'Compute';
+  return (
+    spec?.kind === 'compute' ||
+    spec?.kind === 'subsystem' ||
+    blockType === 'Compute' ||
+    blockType === 'Subsystem'
+  );
 }
 
 const EMPTY_REGISTRY: BlockRegistry = {

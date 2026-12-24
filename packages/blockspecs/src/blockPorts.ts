@@ -79,6 +79,46 @@ export function subsystemOutputLabels(def: SubsystemDef | undefined): SubsystemL
   return collectLabels(def, 'Outport');
 }
 
+/** 同向标签按当前显示顺序排列后的块 ID 列表 */
+export function orderedPortLabelIds(
+  def: SubsystemDef | undefined,
+  type: 'Inport' | 'Outport',
+): string[] {
+  return (type === 'Inport' ? subsystemInputLabels(def) : subsystemOutputLabels(def)).map(
+    (label) => label.id,
+  );
+}
+
+/** 标签当前显示位次（1..N）；不存在返回 undefined */
+export function portLabelRank(
+  def: SubsystemDef | undefined,
+  type: 'Inport' | 'Outport',
+  blockId: string,
+): number | undefined {
+  const index = orderedPortLabelIds(def, type).indexOf(blockId);
+  return index < 0 ? undefined : index + 1;
+}
+
+/**
+ * 插入排序式重排：将 blockId 移至目标位次（1..N），其余同向标签顺移，
+ * 返回重排后全部同向标签应写入的稠密序号 1..N。
+ * 例：原顺序 1,2,3,4,5 中把第 4 位改到第 2 位 → 原编号顺序 1,4,2,3,5。
+ */
+export function reorderPortLabels(
+  def: SubsystemDef | undefined,
+  type: 'Inport' | 'Outport',
+  blockId: string,
+  targetRank: number,
+): Array<{ blockId: string; order: number }> {
+  const ids = orderedPortLabelIds(def, type);
+  const from = ids.indexOf(blockId);
+  if (from < 0 || !Number.isInteger(targetRank) || targetRank < 1) return [];
+  const to = Math.min(ids.length - 1, Math.max(0, targetRank - 1));
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  return ids.map((id, index) => ({ blockId: id, order: index + 1 }));
+}
+
 /** 子模块定义 → 父级 Subsystem 实例端口（Inport → 输入端口，Outport → 输出端口） */
 export function subsystemPorts(def: SubsystemDef | undefined): PortSpec[] {
   if (!def) return [];

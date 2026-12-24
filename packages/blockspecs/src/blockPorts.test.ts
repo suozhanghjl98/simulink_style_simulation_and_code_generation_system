@@ -6,7 +6,10 @@ import { BLOCK_SPEC_LIST } from './blocks';
 import {
   INPORT_OUTPUT_PORT,
   OUTPORT_INPUT_PORT,
+  orderedPortLabelIds,
   portLabelName,
+  portLabelRank,
+  reorderPortLabels,
   resolveBlockPorts,
   subsystemPorts,
 } from './blockPorts';
@@ -133,5 +136,58 @@ describe('resolveBlockPorts', () => {
     const custom = createBlockRegistry(BLOCK_SPEC_LIST);
     expect(custom.has('Subsystem')).toBe(false);
     expect(custom.get('Subsystem')).toBeUndefined();
+  });
+
+  it('端口位次重排采用插入式顺移：1,2,3,4,5 中把第 4 位移到第 2 位 → 1,4,2,3,5', () => {
+    const def: SubsystemDef = {
+      blocks: [
+        { id: 'p1', type: 'Inport', params: { name: 'in1', order: 1 } },
+        { id: 'p2', type: 'Inport', params: { name: 'in2', order: 2 } },
+        { id: 'p3', type: 'Inport', params: { name: 'in3', order: 3 } },
+        { id: 'p4', type: 'Inport', params: { name: 'in4', order: 4 } },
+        { id: 'p5', type: 'Inport', params: { name: 'in5', order: 5 } },
+        { id: 'o1', type: 'Outport', params: { name: 'out1', order: 1 } },
+        { id: 'o2', type: 'Outport', params: { name: 'out2', order: 2 } },
+      ],
+      lines: [],
+    };
+    expect(orderedPortLabelIds(def, 'Inport')).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
+    expect(portLabelRank(def, 'Inport', 'p4')).toBe(4);
+    expect(reorderPortLabels(def, 'Inport', 'p4', 2)).toEqual([
+      { blockId: 'p1', order: 1 },
+      { blockId: 'p4', order: 2 },
+      { blockId: 'p2', order: 3 },
+      { blockId: 'p3', order: 4 },
+      { blockId: 'p5', order: 5 },
+    ]);
+    // 向后移动同样顺移中间端口；Outport 独立不受影响
+    expect(reorderPortLabels(def, 'Inport', 'p2', 4).map((u) => u.blockId)).toEqual([
+      'p1', 'p3', 'p4', 'p2', 'p5',
+    ]);
+    expect(reorderPortLabels(def, 'Outport', 'o2', 1)).toEqual([
+      { blockId: 'o2', order: 1 },
+      { blockId: 'o1', order: 2 },
+    ]);
+    expect(portLabelRank(def, 'Outport', 'o1')).toBe(1);
+    expect(portLabelRank(def, 'Inport', 'o1')).toBeUndefined();
+    expect(reorderPortLabels(def, 'Inport', 'ghost', 1)).toEqual([]);
+    expect(reorderPortLabels(def, 'Inport', 'p1', 0)).toEqual([]);
+  });
+
+  it('未设置 order 的稀疏模型按当前显示位次重排为 1..N，新增端口取最大 order + 1 排在最后', () => {
+    const def: SubsystemDef = {
+      blocks: [
+        { id: 'p1', type: 'Inport', params: { name: 'in1' } },
+        { id: 'p2', type: 'Inport', params: { name: 'in2', order: 10 } },
+        { id: 'p3', type: 'Inport', params: { name: 'in3', order: 20 } },
+      ],
+      lines: [],
+    };
+    expect(orderedPortLabelIds(def, 'Inport')).toEqual(['p2', 'p3', 'p1']);
+    expect(reorderPortLabels(def, 'Inport', 'p1', 2)).toEqual([
+      { blockId: 'p2', order: 1 },
+      { blockId: 'p1', order: 2 },
+      { blockId: 'p3', order: 3 },
+    ]);
   });
 });

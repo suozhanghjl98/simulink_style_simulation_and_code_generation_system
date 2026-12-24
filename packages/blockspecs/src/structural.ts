@@ -17,10 +17,10 @@ const LABEL_NAME_PROPERTY: JsonSchema = {
   minLength: 1,
 };
 
-/** 封装端口显示顺序：数值越小越靠前；未设置排在已设置之后，同值按块 ID 稳定裁决 */
+/** 封装端口显示位次：1..N 稠密序号，修改时其余同向端口顺移；未设置排在已设置之后 */
 const PORT_ORDER_PROPERTY: JsonSchema = {
   title: '端口排序',
-  description: '在子模块封装上显示的输入/输出节点顺序（正整数，数值越小越靠前）',
+  description: '在子模块封装上的显示位次（1 起）；修改后其余同向端口顺移，新端口排在最后',
   type: 'integer',
   minimum: 1,
 };

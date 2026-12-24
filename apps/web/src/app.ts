@@ -39,7 +39,12 @@ import type {
   SubsystemDef,
   View,
 } from '@ode/contracts';
-import { blockRegistry } from '../../../packages/blockspecs/src/index';
+import {
+  blockRegistry,
+  portLabelOrder,
+  portLabelRank,
+  reorderPortLabels,
+} from '../../../packages/blockspecs/src/index';
 import {
   buildCanvasModel,
   buildDuplicatePlan,
@@ -606,6 +611,14 @@ function initialParamsFor(
   if (spec.id === 'Inport' || spec.id === 'Outport') {
     // 接口标签默认名称在定义内输入输出合计唯一：in1/in2… 或 out1/out2…
     params.name = nextPortLabelName(blocks, spec.id);
+    // 新增端口固定排在同向端口最后：位次取现有最大 order + 1
+    let maxOrder = 0;
+    for (const block of blocks) {
+      if (block.type !== spec.id) continue;
+      const order = portLabelOrder(block);
+      if (order !== undefined && order > maxOrder) maxOrder = order;
+    }
+    params.order = maxOrder + 1;
   }
   return params;
 }
@@ -2610,6 +2623,21 @@ function pickFormFields(
   return picked;
 }
 
+/** 接口标签检查器参数：order 归一为同向端口当前显示位次（1..N），供下拉选择 */
+function portLabelInspectorParams(
+  params: Record<string, unknown>,
+  fields: readonly string[] | null,
+  def: SubsystemDef | undefined,
+  blockId: string,
+  type: string,
+): Record<string, unknown> {
+  const picked = pickFormFields(params, fields);
+  if (type !== 'Inport' && type !== 'Outport') return picked;
+  const rank = portLabelRank(def, type, blockId);
+  if (rank !== undefined && fields !== null && fields.includes('order')) picked.order = rank;
+  return picked;
+}
+
 /** 选中块 → 检查器；诊断激活时只做字段/字符高亮，不重建检查器 */
 function InspectorHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
@@ -2763,8 +2791,20 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (block?.type === 'Inport' && spec?.params.properties?.dtype !== undefined) {
       labelProperties.dtype = spec.params.properties.dtype;
     }
-    if (spec?.params.properties?.order !== undefined) {
-      labelProperties.order = spec.params.properties.order;
+    if (isLabelBlock && spec?.params.properties?.order !== undefined && block) {
+      const def = defId !== undefined ? current.semantic.subsystems?.[defId] : undefined;
+      const count = def?.blocks.filter((item) => item.type === block.type).length ?? 0;
+      const rank = portLabelRank(def, block.type === 'Inport' ? 'Inport' : 'Outport', blockId);
+      // 下拉选项为当前同向端口的 1..N 位次（rjsf 由 enum 渲染 <select>）；
+      // default 取当前位次，仅为消除 rjsf 的空占位项，初始值仍来自权威参数
+      labelProperties.order =
+        count > 0
+          ? {
+              ...spec.params.properties.order,
+              enum: Array.from({ length: count }, (_, index) => index + 1),
+              ...(rank !== undefined ? { default: rank } : {}),
+            }
+          : spec.params.properties.order;
     }
     const subsystemProperties: Record<string, JsonSchema> =
       isSubsystemBlock && subsystemParamSchema !== undefined
@@ -2802,7 +2842,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     const observerBlock = block?.type === 'Observer';
     const initialParams = isSubsystemBlock
       ? subsystemInspectorParams({ ...snapshot.params }, subsystemDeclarations)
-      : pickFormFields({ ...snapshot.params }, formFieldsRef.current);
+      : portLabelInspectorParams(
+          { ...snapshot.params },
+          formFieldsRef.current,
+          isLabelBlock && defId !== undefined ? current.semantic.subsystems?.[defId] : undefined,
+          blockId,
+          String(block?.type ?? ''),
+        );
     /** 检查器权威请求：语法检查 / 外部脚本文件读取；失败抛出带 body.error 的 Error */
     const inspectorApiFetch = async <T>(url: string, init?: RequestInit): Promise<T> => {
       const fetchFn = (globalThis as { fetch?: typeof fetch }).fetch;
@@ -2826,15 +2872,20 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       params: initialParams,
       adapter: services.adapter,
       dispatch: (cmd: Command) => {
-        if (isLabelBlock && cmd.kind === 'set-param') {
+        if (isLabelBlock && cmd.kind === 'set-param' && block) {
           const payload = (cmd.payload ?? {}) as Record<string, unknown>;
           const params = (payload.params ?? {}) as Record<string, unknown>;
+          const type = block.type === 'Inport' ? 'Inport' : 'Outport';
+          const def = defId !== undefined
+            ? services.store.getDocument().semantic.subsystems?.[defId]
+            : undefined;
           const nextName = typeof params.name === 'string' ? params.name : undefined;
           const currentName = String(latest.current.params.name ?? '');
           if (nextName !== undefined && nextName !== currentName) {
             const ok = services.renamePortLabel(blockId, nextName);
             const rest = { ...params };
             delete rest.name;
+            delete rest.order;
             if (Object.keys(rest).length > 0) {
               services.store.dispatch({
                 ...cmd,
@@ -2844,12 +2895,35 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
             }
             // 非法/重名未改 store，或仅去掉首尾空白后与原值相同：回写权威参数，避免表单停留在非法值
             if (!ok || nextName.trim() === currentName) {
-              const authoritative = pickFormFields(
+              const authoritative = portLabelInspectorParams(
                 { ...latest.current.params },
                 formFieldsRef.current,
+                def,
+                blockId,
+                type,
               );
               // 直接回写 paramPanel，绕过 Inspector 层的 lastParams 同值去重（store 未变）
               queueMicrotask(() => services.holder.inspector?.paramPanel.setParams(authoritative));
+            }
+            return;
+          }
+          // 端口排序：选择目标位次后按插入排序顺移同向端口，一条命令完成、一步撤销
+          const nextOrder = typeof params.order === 'number' ? params.order : undefined;
+          const currentRank = portLabelRank(def, type, blockId);
+          if (
+            nextOrder !== undefined &&
+            currentRank !== undefined &&
+            nextOrder !== currentRank &&
+            defId !== undefined
+          ) {
+            const updates = reorderPortLabels(def, type, blockId, nextOrder);
+            if (updates.length > 0) {
+              services.store.dispatch({
+                kind: 'set-port-order',
+                target: 'semantic',
+                scope: defId,
+                payload: { definitionId: defId, updates },
+              });
             }
             return;
           }
@@ -3002,7 +3076,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (!inspector || !block) return;
     const nextParams = isSubsystemBlock
       ? subsystemInspectorParams(block.params, subsystemDeclarations)
-      : pickFormFields(block.params, formFieldsRef.current);
+      : portLabelInspectorParams(
+          block.params,
+          formFieldsRef.current,
+          defId !== undefined ? current.semantic.subsystems?.[defId] : undefined,
+          blockId,
+          String(block.type),
+        );
     inspector.setParams(nextParams);
   }, [services, block, blockId, subsystemParamsKey]);
 

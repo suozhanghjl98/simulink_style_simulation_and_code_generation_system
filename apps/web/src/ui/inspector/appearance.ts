@@ -91,6 +91,10 @@ export function appearanceUiSchema(spec: BlockSpec): UiSchema {
       if (names.some((label, index) => label !== String(enumValues[index]))) {
         fieldUi['ui:enumNames'] = names;
       }
+      // 数值枚举（如端口排序 1..N）下拉值直接用真实数值，而非 rjsf 默认的选项下标
+      if (property.type === 'integer') {
+        fieldUi['ui:options'] = { optionValueFormat: 'realValue' };
+      }
     }
     if (Array.isArray(property.oneOf)) {
       fieldUi.oneOf = property.oneOf.map((branch) => {

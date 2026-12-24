@@ -538,6 +538,33 @@ describe('输入输出端口标签文字隐藏', () => {
     expect(flow.find((node) => node.id === 'i')!.data.portLabelsVisible).toBe(false);
   });
 
+  it('Subsystem 默认显示端口标签，视图显式隐藏时优先', () => {
+    const semantic: ModelDocument['semantic'] = {
+      ...base.semantic,
+      blocks: [...base.semantic.blocks, { id: 'sub', type: 'Subsystem', params: { definition: 'd' } }],
+      subsystems: {
+        d: {
+          blocks: [
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+            { id: 'o1', type: 'Outport', params: { name: 'out1' } },
+          ],
+          lines: [],
+        },
+      },
+    };
+    const canvas = buildCanvasModel(semantic, undefined, blockRegistry);
+    expect(canvas.nodes.find((n) => n.id === 'sub')!.data?.portLabelsVisible).toBe(true);
+    const flow = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
+    expect(flow.find((n) => n.id === 'sub')!.data.portLabelsVisible).toBe(true);
+
+    const hidden = buildCanvasModel(
+      semantic,
+      { nodes: [{ id: 'sub', x: 40, y: 40, portLabelsVisible: false }], edges: [] },
+      blockRegistry,
+    );
+    expect(hidden.nodes.find((n) => n.id === 'sub')!.data?.portLabelsVisible).toBe(false);
+  });
+
   it('view 节点可显式设置显示/隐藏，覆盖类型默认值', () => {
     const view = {
       nodes: [
