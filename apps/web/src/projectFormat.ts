@@ -25,6 +25,7 @@ import {
   type IntDataType,
   type Line,
   type LocalParameterDecl,
+  type EnableSpec,
   type ModelDocument,
   type NodeAppearance,
   type OutputDecl,
@@ -299,6 +300,7 @@ export function serializeOdem(doc: ModelDocument): string {
       const encodedDef: Record<string, unknown> = {};
       if (def.name !== undefined) encodedDef.name = def.name;
       if (def.parameters !== undefined) encodedDef.parameters = def.parameters;
+      if (def.enable !== undefined) encodedDef.enable = def.enable;
       encodedDef.blocks = def.blocks.map((block, index) =>
         encodeBlock(block, defPair, `${defPath}.blocks[${index}]`),
       );
@@ -359,7 +361,11 @@ const PROBE_KEYS = ['id', 'signal', 'name', 'enabled', 'group'] as const;
 const CODEGEN_KEYS = ['targets', 'defaultInt', 'defaultFloat'] as const;
 const PARAMETER_DECL_KEYS = ['value', 'type', 'tunable'] as const;
 const LOCAL_PARAMETER_DECL_KEYS = ['type', 'default', 'external'] as const;
-const SUBSYSTEM_DEF_KEYS = ['name', 'parameters', 'blocks'] as const;
+const SUBSYSTEM_DEF_KEYS = ['name', 'parameters', 'enable', 'blocks'] as const;
+const ENABLE_SPEC_KEYS = [
+  'portName', 'statesWhenEnabling', 'disabledOutput', 'initialOutput',
+] as const;
+const ENABLE_POLICIES = ['hold', 'reset'] as const;
 const VIEW_KEYS = ['nodes', 'edges', 'annotations', 'subsystems'] as const;
 const VIEW_NODE_KEYS = [
   'id',
@@ -722,6 +728,31 @@ function parseLocalParameters(
   return out;
 }
 
+function parseEnableSpec(value: unknown, path: string): EnableSpec {
+  const obj = requireRecord(value, path);
+  checkKeys(obj, ENABLE_SPEC_KEYS, path);
+  const out: EnableSpec = {};
+  if (obj.portName !== undefined) {
+    const name = requireString(obj.portName, `${path}.portName`);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) fail(`${path}.portName 必须是合法标识符`);
+    out.portName = name;
+  }
+  if (obj.statesWhenEnabling !== undefined) {
+    out.statesWhenEnabling = checkEnum(
+      obj.statesWhenEnabling, ENABLE_POLICIES, `${path}.statesWhenEnabling`,
+    );
+  }
+  if (obj.disabledOutput !== undefined) {
+    out.disabledOutput = checkEnum(
+      obj.disabledOutput, ENABLE_POLICIES, `${path}.disabledOutput`,
+    );
+  }
+  if (obj.initialOutput !== undefined) {
+    out.initialOutput = requireNumber(obj.initialOutput, `${path}.initialOutput`);
+  }
+  return out;
+}
+
 function parseSubsystems(
   value: unknown,
   path: string,
@@ -742,10 +773,12 @@ function parseSubsystems(
     if (def.parameters !== undefined) {
       parsed.parameters = parseLocalParameters(def.parameters, `${defPath}.parameters`);
     }
-    // 固定输出键顺序：name → parameters → blocks → lines
+    if (def.enable !== undefined) parsed.enable = parseEnableSpec(def.enable, `${defPath}.enable`);
+    // 固定输出键顺序：name → parameters → enable → blocks → lines
     out[defId] = {
       ...(parsed.name !== undefined ? { name: parsed.name } : {}),
       ...(parsed.parameters !== undefined ? { parameters: parsed.parameters } : {}),
+      ...(parsed.enable !== undefined ? { enable: parsed.enable } : {}),
       blocks: parsed.blocks,
       lines: parsed.lines,
     };
@@ -1006,6 +1039,15 @@ function canonicalizeLocalParameters(
   return out;
 }
 
+function canonicalizeEnableSpec(spec: EnableSpec): EnableSpec {
+  const out: EnableSpec = {};
+  if (spec.portName !== undefined) out.portName = spec.portName;
+  if (spec.statesWhenEnabling !== undefined) out.statesWhenEnabling = spec.statesWhenEnabling;
+  if (spec.disabledOutput !== undefined) out.disabledOutput = spec.disabledOutput;
+  if (spec.initialOutput !== undefined) out.initialOutput = spec.initialOutput;
+  return out;
+}
+
 function canonicalizeSubsystem(def: SubsystemDef): SubsystemDef {
   const out: SubsystemDef = {
     blocks: (def.blocks ?? []).map(canonicalizeBlock),
@@ -1015,9 +1057,11 @@ function canonicalizeSubsystem(def: SubsystemDef): SubsystemDef {
   if (def.parameters !== undefined && Object.keys(def.parameters).length > 0) {
     out.parameters = canonicalizeLocalParameters(def.parameters);
   }
+  if (def.enable !== undefined) out.enable = canonicalizeEnableSpec(def.enable);
   return {
     ...(out.name !== undefined ? { name: out.name } : {}),
     ...(out.parameters !== undefined ? { parameters: out.parameters } : {}),
+    ...(out.enable !== undefined ? { enable: out.enable } : {}),
     blocks: out.blocks,
     lines: out.lines,
   };

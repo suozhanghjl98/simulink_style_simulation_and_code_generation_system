@@ -708,4 +708,59 @@ describe('projectFormat 子模块递归、params 任意值与严格模式', () =
     expect(r2.ok).toBe(false);
     if (!r2.ok) expect(r2.error).toContain('数值');
   });
+
+  it('enable 子配置与 Outport 禁用输出策略在 .odem-1 往返中完整保留', () => {
+    const doc = minimalDoc({
+      semantic: {
+        blocks: [],
+        lines: [],
+        boundaries: { inputs: [], constants: {} },
+        config: { solver: { type: 'fixed-step-euler' } },
+        subsystems: {
+          def_ctrl: {
+            enable: {
+              portName: 'en',
+              statesWhenEnabling: 'reset',
+              disabledOutput: 'reset',
+              initialOutput: 2.5,
+            },
+            blocks: [
+              { id: 'in_en', type: 'Inport', params: { name: 'en', dtype: 'bool' } },
+              {
+                id: 'out_y',
+                type: 'Outport',
+                params: { name: 'y', disabledOutput: 'hold', initialOutput: 1 },
+              },
+            ],
+            lines: [],
+          },
+        },
+      },
+    });
+    const text = serializeOdem(doc);
+    expect(text).toContain('"enable":{');
+    const parsed = roundtrip(doc);
+    expect(parsed.document.semantic.subsystems?.def_ctrl.enable).toEqual({
+      portName: 'en',
+      statesWhenEnabling: 'reset',
+      disabledOutput: 'reset',
+      initialOutput: 2.5,
+    });
+    expect(parsed.document.semantic.subsystems?.def_ctrl.blocks[1].params).toEqual({
+      name: 'y', disabledOutput: 'hold', initialOutput: 1,
+    });
+
+    const injected = JSON.parse(text) as {
+      semantic: { subsystems: Record<string, { enable: Record<string, unknown> }> };
+    };
+    injected.semantic.subsystems.def_ctrl.enable.statesWhenEnabling = 'held';
+    const badPolicy = parseOdem(JSON.stringify(injected));
+    expect(badPolicy.ok).toBe(false);
+    if (!badPolicy.ok) expect(badPolicy.error).toContain('statesWhenEnabling');
+
+    injected.semantic.subsystems.def_ctrl.enable = { ...injected.semantic.subsystems.def_ctrl.enable, extra: 1 };
+    const badKey = parseOdem(JSON.stringify(injected));
+    expect(badKey.ok).toBe(false);
+    if (!badKey.ok) expect(badKey.error).toContain('未知字段');
+  });
 });
