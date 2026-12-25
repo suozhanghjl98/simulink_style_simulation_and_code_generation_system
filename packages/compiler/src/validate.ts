@@ -996,7 +996,7 @@ const ENABLE_PORT_CODE = ENABLE_DIAGNOSTIC_CODES.E_ENABLE_PORT;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** 校验 SubsystemDef.enable 配置、Outport 策略与使能端口连线基数 */
-function enableDiagnostics(semantic: Semantic): Diagnostic[] {
+function enableDiagnostics(semantic: Semantic, exempt?: Set<string>): Diagnostic[] {
   const out: Diagnostic[] = [];
   if (isRecord(semantic as unknown as UnknownRecord) && 'enable' in semantic) {
     out.push(diag(ENABLE_PORT_CODE, '根层语义不得声明 enable 使能端口', '/semantic/enable'));
@@ -1134,6 +1134,7 @@ function enableDiagnostics(semantic: Semantic): Diagnostic[] {
           String(line.to.port ?? '') === portName,
       );
       if (matching.length === 1) return;
+      if (matching.length > 1) exempt?.add(`${scope.base}\u0000${subId}\u0000${portName}`);
       const path = matching.length > 1
         ? under(scope.base, 'lines', lines.indexOf(matching[1]), 'to')
         : under(scope.base, 'blocks', index, 'params', 'definition');
@@ -1168,7 +1169,11 @@ export const validate: ValidateStage = (semantic: Semantic, registry: BlockRegis
     diagnostics.push(...portDiagnostics(scope, semantic, registry));
   }
   diagnostics.push(...boundaryDiagnostics(semantic));
-  diagnostics.push(...enableDiagnostics(semantic));
+  const multiDriveExempt = new Set<string>();
+  diagnostics.push(...enableDiagnostics(semantic, multiDriveExempt));
+  for (const scope of scopes) {
+    diagnostics.push(...multiDriveDiagnostics(scope, multiDriveExempt));
+  }
   if (hasErrors(diagnostics)) return { ok: false, diagnostics };
   return { ok: true, diagnostics, normalized: normalizeSemantic(semantic) };
 };
