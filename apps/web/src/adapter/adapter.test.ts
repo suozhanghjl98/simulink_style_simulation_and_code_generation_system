@@ -33,6 +33,7 @@ import {
   flowEventFromConnection,
   flowEventsFromEdgeChanges,
   flowEventsFromNodeChanges,
+  isTargetPortOccupied,
   isValidFlowConnection,
   toFlowEdges,
   toFlowNodes,
@@ -656,6 +657,20 @@ describe('T17 改接 / coalesce 透传 / 聚焦标记 / 桥接', () => {
     expect(
       isValidFlowConnection(empty, { source: 'b2', sourceHandle: 'y', target: 'b3', targetHandle: 'u' }),
     ).toBe(false);
+  });
+
+  it('连接合法性：输入端口单驱动，已占用端口拒绝第二条入线；改接排除原线', () => {
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    const second = { source: 'b3', sourceHandle: 'y', target: 'b2', targetHandle: 'u' };
+    // makeDocument 已有 l1: b1.y -> b2.u
+    expect(isTargetPortOccupied(canvas, second)).toBe(true);
+    expect(isValidFlowConnection(canvas, second)).toBe(false);
+    expect(
+      isValidFlowConnection(canvas, { ...second, targetHandle: 'v' }),
+    ).toBe(true);
+    // 改接 l1 本身时排除原线即合法
+    expect(isValidFlowConnection(canvas, second, 'l1')).toBe(true);
+    expect(isTargetPortOccupied(canvas, second, 'l1')).toBe(false);
   });
 
   it('headless FlowBridge：toFlowPosition 安全返回 undefined，聚焦/更新/销毁静默', () => {

@@ -128,12 +128,13 @@ export function nextLineId(document: ModelDocument, prefix = 'line'): string {
 }
 
 /**
- * 连接合法性：端口名必须由 `BlockSpec.ports` 提供，方向也必须匹配。
- * 这里只做"不自行编造端口名"的守卫，权威拓扑校验仍由编译器负责。
+ * 连接合法性：端口名必须由 `BlockSpec.ports` 提供、方向必须匹配，且输入端口单驱动。
+ * 这里只做"不自行编造端口名、不产生多驱动"的守卫，其余权威拓扑校验仍由编译器负责。
  */
 export function isValidConnection(
   connection: ConnectionEvent,
   context: FoldContext,
+  excludeLineId?: string,
 ): boolean {
   const { document, registry } = context;
   if (!connection.source || !connection.target) return false;
@@ -150,13 +151,19 @@ export function isValidConnection(
     document.semantic.blocks.find((block) => block.id === id);
   const sourcePorts = resolveBlockPorts(blockOf(connection.source), document.semantic, registry);
   const targetPorts = resolveBlockPorts(blockOf(connection.target), document.semantic, registry);
-  return (
+  const directionsValid =
     sourcePorts.some(
       (port) => port.name === connection.sourceHandle && port.direction === 'out',
     ) &&
     targetPorts.some(
       (port) => port.name === connection.targetHandle && port.direction === 'in',
-    )
+    );
+  if (!directionsValid) return false;
+  return !document.semantic.lines.some(
+    (line) =>
+      line.id !== excludeLineId &&
+      line.to.block === connection.target &&
+      line.to.port === connection.targetHandle,
   );
 }
 
@@ -247,7 +254,7 @@ export function foldEvent(event: AdapterEvent, options: FoldOptions = {}): Comma
       const id = event.id;
       if (typeof id !== 'string' || id.length === 0) return [];
       const connection = event.connection;
-      if (!context || !isValidConnection(connection, context)) return [];
+      if (!context || !isValidConnection(connection, context, id)) return [];
       return [
         command('connect', 'both', {
           id,

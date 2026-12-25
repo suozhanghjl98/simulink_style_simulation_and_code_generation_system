@@ -117,7 +117,7 @@ describe('expandSubsystems：基本展开', () => {
     expect(edges).toEqual(['src.y->sub/a.u', 'src.y->sub/b.u']);
   });
 
-  it('扇入：多个内部源驱动同一 Outport，父级下游收到全部来源', () => {
+  it('扇入：多个内部源经 Compute 求和后驱动同一 Outport，父级下游收到全部来源', () => {
     const fanin = baseSemantic({
       blocks: [
         compute('s1', 'def f(u):\n    return u'),
@@ -137,13 +137,15 @@ describe('expandSubsystems：基本展开', () => {
             inport('i2', 'in2'),
             compute('a', 'def f(u):\n    return u'),
             compute('b', 'def f(u):\n    return u'),
+            compute('c', 'def f(p, q):\n    return add(p, q)'),
             outport('o1', 'out1'),
           ],
           lines: [
             line('l1', 'i1', 'y', 'a', 'u'),
             line('l2', 'i2', 'y', 'b', 'u'),
-            line('l3', 'a', 'y', 'o1', 'u'),
-            line('l4', 'b', 'y', 'o1', 'u'),
+            line('l3', 'a', 'y', 'c', 'p'),
+            line('l4', 'b', 'y', 'c', 'q'),
+            line('l5', 'c', 'y', 'o1', 'u'),
           ],
         },
       },
@@ -153,8 +155,9 @@ describe('expandSubsystems：基本展开', () => {
     expect(edges).toEqual([
       's1.y->sub/a.u',
       's2.y->sub/b.u',
-      'sub/a.y->dst.u',
-      'sub/b.y->dst.u',
+      'sub/a.y->sub/c.p',
+      'sub/b.y->sub/c.q',
+      'sub/c.y->dst.u',
     ]);
   });
 

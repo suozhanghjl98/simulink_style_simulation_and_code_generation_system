@@ -417,6 +417,92 @@ describe('validate：使能子系统 E_ENABLE_PORT', () => {
 
     const s2 = makeEnabled({});
     s2.lines.push({ id: 'r_en_2', from: { block: 'src', port: 'y' }, to: { block: 'sub', port: 'en' } });
-    expect(findCode(validate(s2, mockRegistry).diagnostics, 'E_ENABLE_PORT')?.message).toContain('当前 2 条');
+    const d2 = validate(s2, mockRegistry).diagnostics;
+    expect(findCode(d2, 'E_ENABLE_PORT')?.message).toContain('当前 2 条');
+    // 使能端口多驱动由 E_ENABLE_PORT 专门报告，不与通用 E_MULTI_DRIVE 重复
+    expect(findCode(d2, 'E_MULTI_DRIVE')).toBeUndefined();
+  });
+});
+
+describe('validate：输入端口单驱动 E_MULTI_DRIVE', () => {
+  const base = {
+    boundaries: { inputs: [], constants: {} },
+    config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+  } as const;
+
+  it('普通块输入端口多条入线被拒绝，定位到第二条连线的 to 端点', () => {
+    const semantic: Semantic = {
+      ...base,
+      blocks: [
+        { id: 'c1', type: 'Compute', params: { expr: 'u' } },
+        { id: 's1', type: 'Compute', params: { expr: 'u' } },
+        { id: 's2', type: 'Compute', params: { expr: 'u' } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 's1', port: 'y' }, to: { block: 'c1', port: 'u' } },
+        { id: 'l2', from: { block: 's2', port: 'y' }, to: { block: 'c1', port: 'u' } },
+      ],
+    } as unknown as Semantic;
+    const result = validate(semantic, mockRegistry);
+    expect(result.ok).toBe(false);
+    const d = findCode(result.diagnostics, 'E_MULTI_DRIVE');
+    expect(d?.path).toBe('/semantic/lines/1/to');
+    expect(d?.origin).toMatchObject({ lineId: 'l2', blockId: 'c1', port: 'u' });
+    expect(d?.message).toContain('2 条连线驱动');
+  });
+
+  it('子模块实例的普通输入端口同样拒绝多驱动', () => {
+    const semantic: Semantic = {
+      ...base,
+      blocks: [
+        { id: 's1', type: 'Compute', params: { expr: 'u' } },
+        { id: 's2', type: 'Compute', params: { expr: 'u' } },
+        { id: 'sub', type: 'Subsystem', params: { definition: 'd1' } },
+      ],
+      lines: [
+        { id: 'l1', from: { block: 's1', port: 'y' }, to: { block: 'sub', port: 'in1' } },
+        { id: 'l2', from: { block: 's2', port: 'y' }, to: { block: 'sub', port: 'in1' } },
+      ],
+      subsystems: {
+        d1: {
+          blocks: [
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+            { id: 'o1', type: 'Outport', params: { name: 'out1' } },
+          ],
+          lines: [{ id: 's0', from: { block: 'i1', port: 'y' }, to: { block: 'o1', port: 'u' } }],
+        },
+      },
+    } as unknown as Semantic;
+    const result = validate(semantic, mockRegistry);
+    expect(result.ok).toBe(false);
+    expect(findCode(result.diagnostics, 'E_MULTI_DRIVE')?.origin).toMatchObject({
+      blockId: 'sub', port: 'in1',
+    });
+  });
+
+  it('子模块定义内部的 Outport 输入端口同样拒绝多驱动', () => {
+    const semantic: Semantic = {
+      ...base,
+      blocks: [{ id: 'sub', type: 'Subsystem', params: { definition: 'd1' } }],
+      lines: [],
+      subsystems: {
+        d1: {
+          blocks: [
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+            { id: 'i2', type: 'Inport', params: { name: 'in2' } },
+            { id: 'o1', type: 'Outport', params: { name: 'out1' } },
+          ],
+          lines: [
+            { id: 's1', from: { block: 'i1', port: 'y' }, to: { block: 'o1', port: 'u' } },
+            { id: 's2', from: { block: 'i2', port: 'y' }, to: { block: 'o1', port: 'u' } },
+          ],
+        },
+      },
+    } as unknown as Semantic;
+    const result = validate(semantic, mockRegistry);
+    expect(result.ok).toBe(false);
+    const d = findCode(result.diagnostics, 'E_MULTI_DRIVE');
+    expect(d?.path).toBe('/semantic/subsystems/d1/lines/1/to');
+    expect(d?.origin).toMatchObject({ lineId: 's2', blockId: 'o1', port: 'u' });
   });
 });

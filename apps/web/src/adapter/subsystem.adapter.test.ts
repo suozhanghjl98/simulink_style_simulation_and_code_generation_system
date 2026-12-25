@@ -32,7 +32,6 @@ function doc(): ModelDocument {
           ],
           lines: [
             { id: 'm1', from: { block: 'i1', port: 'y' }, to: { block: 'g1', port: 'u' } },
-            { id: 'm2', from: { block: 'g1', port: 'y' }, to: { block: 'o1', port: 'u' } },
           ],
         },
       },
@@ -62,8 +61,8 @@ describe('适配层：Subsystem / Inport / Outport 端口与事件', () => {
   it('isValidConnection 支持 Subsystem 派生端口（方向正确）与标签固定端口', () => {
     const document = doc();
     const ctx = { document, registry: blockRegistry };
-    expect(isValidConnection({ source: 'sub', sourceHandle: 'out1', target: 'dst', targetHandle: 'u' }, ctx)).toBe(true);
-    expect(isValidConnection({ source: 'src', sourceHandle: 'y', target: 'sub', targetHandle: 'in1' }, ctx)).toBe(true);
+    expect(isValidConnection({ source: 'sub', sourceHandle: 'out1', target: 'dst', targetHandle: 'u' }, ctx, 'l2')).toBe(true);
+    expect(isValidConnection({ source: 'src', sourceHandle: 'y', target: 'sub', targetHandle: 'in1' }, ctx, 'l1')).toBe(true);
     // 方向/端口名不符
     expect(isValidConnection({ source: 'sub', sourceHandle: 'in1', target: 'dst', targetHandle: 'u' }, ctx)).toBe(false);
     expect(isValidConnection({ source: 'src', sourceHandle: 'y', target: 'sub', targetHandle: 'out1' }, ctx)).toBe(false);
@@ -76,7 +75,7 @@ describe('适配层：Subsystem / Inport / Outport 端口与事件', () => {
       view: document.view?.subsystems?.d1,
     };
     const scopeCtx = { document: scoped, registry: blockRegistry };
-    expect(isValidConnection({ source: 'i1', sourceHandle: 'y', target: 'g1', targetHandle: 'u' }, scopeCtx)).toBe(true);
+    expect(isValidConnection({ source: 'i1', sourceHandle: 'y', target: 'g1', targetHandle: 'u' }, scopeCtx, 'm1')).toBe(true);
     expect(isValidConnection({ source: 'g1', sourceHandle: 'y', target: 'o1', targetHandle: 'u' }, scopeCtx)).toBe(true);
     expect(isValidConnection({ source: 'i1', sourceHandle: 'u', target: 'g1', targetHandle: 'u' }, scopeCtx)).toBe(false);
     expect(isValidConnection({ source: 'g1', sourceHandle: 'y', target: 'o1', targetHandle: 'y' }, scopeCtx)).toBe(false);

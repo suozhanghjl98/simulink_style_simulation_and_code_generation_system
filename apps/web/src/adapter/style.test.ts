@@ -34,7 +34,7 @@ import {
   resolveNodeAppearance,
   sanitizeNodeAppearance,
 } from './nodeAppearance';
-import { isValidConnection } from './events';
+import { foldEvent, isValidConnection } from './events';
 import {
   applyFlowDragPreview,
   isCanvasMoveFeasible,
@@ -93,6 +93,56 @@ describe('默认类型显示名与 Compute 动态端口', () => {
     expect(isValidConnection({ source: 'c', sourceHandle: 'ghost', target: 'd', targetHandle: 'u' }, ctx)).toBe(false);
     expect(isValidConnection({ source: 'c', sourceHandle: 's', target: 'c', targetHandle: 'u' }, ctx)).toBe(true);
     expect(isValidConnection({ source: 'c', sourceHandle: 's', target: 'c', targetHandle: 's' }, ctx)).toBe(false);
+  });
+
+  it('输入端口单驱动：连接折合拒绝第二条入线，改接排除原线', () => {
+    const doc: ModelDocument = {
+      schemaVersion: '0.2',
+      id: 'm',
+      name: 'single-drive',
+      semantic: {
+        blocks: [
+          { id: 'i', type: 'Integrator', params: { x0: 0 } },
+          { id: 'z', type: 'ZOH', params: { ts: 'default' } },
+          { id: 'c', type: 'Compute', params: { body: 'def f(u, v):\n    return add(u, v)' } },
+        ],
+        lines: [{ id: 'L1', from: { block: 'i', port: 'y' }, to: { block: 'c', port: 'u' } }],
+        boundaries: { inputs: [], constants: {} },
+        config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+      },
+    };
+    const options = { context: { document: doc, registry: blockRegistry } };
+    expect(
+      foldEvent(
+        { type: 'connect', connection: { source: 'z', sourceHandle: 'y', target: 'c', targetHandle: 'u' } },
+        options,
+      ),
+    ).toEqual([]);
+    expect(
+      foldEvent(
+        { type: 'connect', connection: { source: 'z', sourceHandle: 'y', target: 'c', targetHandle: 'v' } },
+        options,
+      ),
+    ).toHaveLength(1);
+    expect(
+      foldEvent(
+        { type: 'reconnect', id: 'L1', connection: { source: 'z', sourceHandle: 'y', target: 'c', targetHandle: 'u' } },
+        options,
+      ),
+    ).toHaveLength(1);
+    expect(
+      isValidConnection(
+        { source: 'z', sourceHandle: 'y', target: 'c', targetHandle: 'u' },
+        options.context,
+      ),
+    ).toBe(false);
+    expect(
+      isValidConnection(
+        { source: 'z', sourceHandle: 'y', target: 'c', targetHandle: 'u' },
+        options.context,
+        'L1',
+      ),
+    ).toBe(true);
   });
 });
 

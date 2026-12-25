@@ -628,12 +628,21 @@ function portDiagnostics(scope: ScopeInfo, semantic: Semantic, registry: BlockRe
  */
 function multiDriveDiagnostics(scope: ScopeInfo, exempt: ReadonlySet<string>): Diagnostic[] {
   const out: Diagnostic[] = [];
+  const byId = new Map<string, SemanticBlock>();
+  for (const block of asArray<SemanticBlock>(scope.blocks)) {
+    if (isRecord(block) && typeof block.id === 'string' && !byId.has(block.id)) {
+      byId.set(block.id, block);
+    }
+  }
   const lines = asArray<Line>(scope.lines);
   const groups = new Map<string, { block: string; port: string; indices: number[] }>();
   lines.forEach((line, index) => {
     if (!isRecord(line)) return;
     const { block, port } = cleanRef(line.to);
     if (!block || !port) return;
+    // Goto 单入由 flatten 以 E_GOTO_TAG 专门校验，避免重复诊断
+    const target = byId.get(block);
+    if (target?.type === 'Goto') return;
     if (exempt.has(`${scope.base}\u0000${block}\u0000${port}`)) return;
     const key = `${block}\u0000${port}`;
     const group = groups.get(key);

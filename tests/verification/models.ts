@@ -93,17 +93,17 @@ export function mixedSemantic(options: { zohPeriod?: number; delayPeriod?: numbe
       {
         id: 'c1',
         type: 'Compute',
-        params: { body: 'def f(u):\n    return add(u, 1)' },
+        params: { body: 'def f(a, b):\n    return add(a, b)' },
       },
     ],
     lines: [
       { id: 'L0', from: { block: 'i1', port: 'x' }, to: { block: 'cc', port: 'u' } },
       { id: 'L1', from: { block: 'cc', port: 'y' }, to: { block: 'i1', port: 'dx/dt' } },
       { id: 'L2', from: { block: 'i1', port: 'x' }, to: { block: 'z1', port: 'u' } },
-      { id: 'L3', from: { block: 'z1', port: 'y' }, to: { block: 'c1', port: 'u' } },
+      { id: 'L3', from: { block: 'z1', port: 'y' }, to: { block: 'c1', port: 'a' } },
       { id: 'L4', from: { block: 'c1', port: 'y' }, to: { block: 'd1', port: 'u' } },
       { id: 'L5', from: { block: 'd1', port: 'y' }, to: { block: 'd2', port: 'u' } },
-      { id: 'L6', from: { block: 'd2', port: 'y' }, to: { block: 'c1', port: 'u' }, signal: 'feedback' },
+      { id: 'L6', from: { block: 'd2', port: 'y' }, to: { block: 'c1', port: 'b' }, signal: 'feedback' },
     ],
     boundaries: { inputs: [], constants: {}, outputs: [{ name: 'y' }] },
     config: {

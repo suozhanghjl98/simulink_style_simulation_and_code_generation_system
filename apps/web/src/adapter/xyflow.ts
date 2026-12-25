@@ -566,13 +566,30 @@ export interface FlowConnectionLike {
   targetHandle?: string | null;
 }
 
+/** 目标输入端口是否已被其它连线占用（excludeEdgeId 用于改接时排除正在拖动的原线） */
+export function isTargetPortOccupied(
+  canvas: CanvasModel,
+  connection: FlowConnectionLike,
+  excludeEdgeId?: string,
+): boolean {
+  const targetHandle = connection.targetHandle ?? undefined;
+  return canvas.edges.some(
+    (edge) =>
+      edge.id !== excludeEdgeId &&
+      edge.target === connection.target &&
+      (edge.targetHandle ?? undefined) === targetHandle,
+  );
+}
+
 /**
  * 画布连接合法性：sourceHandle 必须是 source 节点的 out 端口、targetHandle 必须是
- * target 节点的 in 端口；节点不存在或无端口数据时一律为 false。
+ * target 节点的 in 端口，且目标输入端口不得已有其它入线（单驱动）；
+ * 节点不存在或无端口数据时一律为 false。
  */
 export function isValidFlowConnection(
   canvas: CanvasModel,
   connection: FlowConnectionLike,
+  excludeEdgeId?: string,
 ): boolean {
   const sourceHandle = connection.sourceHandle ?? undefined;
   const targetHandle = connection.targetHandle ?? undefined;
@@ -582,7 +599,8 @@ export function isValidFlowConnection(
   if (!sourceNode || !targetNode) return false;
   const outPort = (sourceNode.ports ?? []).find((port) => port.name === sourceHandle);
   const inPort = (targetNode.ports ?? []).find((port) => port.name === targetHandle);
-  return outPort?.direction === 'out' && inPort?.direction === 'in';
+  if (outPort?.direction !== 'out' || inPort?.direction !== 'in') return false;
+  return !isTargetPortOccupied(canvas, connection, excludeEdgeId);
 }
 
 export interface FlowBridge {
@@ -602,6 +620,7 @@ export interface FlowBridge {
 }
 
 const INVALID_CONNECTION_NOTICE = '只能从输出端口连接到输入端口';
+const MULTI_DRIVE_CONNECTION_NOTICE = '输入端口只能连接一条信号线';
 
 /**
  * 两节点矩形是否重叠或相距不足 `gap` 净距：
@@ -954,7 +973,7 @@ const NOTICE_CONNECTION_EXISTS = '该连接已存在';
  *
  * 交互约束全部在桥内完成：
  * - 连接有效性：sourceHandle 必须是 source 节点的 out 端口、targetHandle 必须是
- *   target 节点的 in 端口（端口数据只来自 CanvasNode.ports）；
+ *   target 节点的 in 端口（端口数据只来自 CanvasNode.ports），且目标输入端口单驱动；
  * - 非法连接/非法改接仅经 onNotice 发提示，不产生 AdapterEvent（不写 store）；
  * - 每次拖拽在 onNodeDragStart 分配新 token，随该次 position change 透传 coalesce；
  * - 改接（onReconnect）把 oldEdge.id + 新 Connection 折成 reconnect 事件；
@@ -974,6 +993,7 @@ export function createFlowBridge(
   let dragSeq = 0;
   let activeDragToken: string | undefined;
   let reconnecting = false;
+  let reconnectingEdgeId: string | undefined;
   let resizing = false;
   let handledConnectionState: unknown;
   /** 当前非法拖动/缩放候选的本地预览；为空表示跟随最新合法 canvas */
@@ -1000,9 +1020,32 @@ export function createFlowBridge(
     }
   };
 
-  /** 连接合法性只由当前 canvas 的端口方向决定；无端口数据一律拒绝 */
-  const connectionIsValid = (connection: Connection | FlowEdge): boolean =>
-    isValidFlowConnection(latestCanvas, connection);
+  /** 连接合法性由当前 canvas 的端口方向与目标端口单驱动决定；改接时排除原线 */
+  const connectionIsValid = (
+    connection: Connection | FlowEdge,
+    excludeEdgeId?: string,
+  ): boolean => isValidFlowConnection(latestCanvas, connection, excludeEdgeId ?? reconnectingEdgeId);
+
+  const rejectionNoticeOf = (
+    connection: FlowConnectionLike,
+    excludeEdgeId?: string,
+  ): string =>
+    isTargetPortOccupied(latestCanvas, connection, excludeEdgeId ?? reconnectingEdgeId)
+      ? MULTI_DRIVE_CONNECTION_NOTICE
+      : INVALID_CONNECTION_NOTICE;
+
+  const rejectionNoticeForHandle = (
+    handle: { nodeId: string; id?: string | null } | null | undefined,
+    excludeEdgeId?: string,
+  ): string =>
+    handle &&
+    isTargetPortOccupied(
+      latestCanvas,
+      { source: '', target: handle.nodeId, targetHandle: handle.id ?? undefined },
+      excludeEdgeId ?? reconnectingEdgeId,
+    )
+      ? MULTI_DRIVE_CONNECTION_NOTICE
+      : INVALID_CONNECTION_NOTICE;
 
   const handleNodesChange: OnNodesChange<FlowNode> = (changes) => {
     const list = changes.toArray();
@@ -1075,7 +1118,7 @@ export function createFlowBridge(
   const handleConnect: OnConnect = (connection) => {
     // React Flow 已由 isValidConnection 拦截非法连接；此处再守卫一次避免写入 store
     if (!connectionIsValid(connection)) {
-      notify(INVALID_CONNECTION_NOTICE);
+      notify(rejectionNoticeOf(connection));
       return;
     }
     onEvent(flowEventFromConnection(connection));
@@ -1112,7 +1155,7 @@ export function createFlowBridge(
     if (state === handledConnectionState) return;
     handledConnectionState = state;
     if (isRejectedHandleDrop(state)) {
-      notify(INVALID_CONNECTION_NOTICE);
+      notify(rejectionNoticeForHandle(state.toHandle));
       return;
     }
     if (state.isValid === false) {
@@ -1122,18 +1165,29 @@ export function createFlowBridge(
           ? document.elementFromPoint(point.x, point.y)
           : null;
       const handle = element?.closest?.('.react-flow__handle');
-      if (handle && handle.closest('.react-flow__node')) notify(INVALID_CONNECTION_NOTICE);
+      if (handle && handle.closest('.react-flow__node')) {
+        notify(
+          rejectionNoticeForHandle({
+            nodeId: handle.closest('.react-flow__node')?.getAttribute('data-id') ?? '',
+            id:
+              handle.getAttribute('data-handleid') ??
+              handle.getAttribute('data-handle') ??
+              null,
+          }),
+        );
+      }
     }
   };
 
   const handleReconnectStart: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onReconnectStart']> =
-    () => {
+    (_event, edge) => {
       reconnecting = true;
+      reconnectingEdgeId = edge.id;
     };
 
   const handleReconnect: OnReconnect<FlowEdge> = (oldEdge, connection) => {
-    if (!connectionIsValid(connection)) {
-      notify(INVALID_CONNECTION_NOTICE);
+    if (!connectionIsValid(connection, oldEdge.id)) {
+      notify(rejectionNoticeOf(connection, oldEdge.id));
       return;
     }
     onEvent({
@@ -1155,6 +1209,7 @@ export function createFlowBridge(
     state,
   ) => {
     reconnecting = false;
+    reconnectingEdgeId = undefined;
     if (state === handledConnectionState) return;
     handledConnectionState = state;
     if (!isRejectedHandleDrop(state)) return;
@@ -1167,7 +1222,11 @@ export function createFlowBridge(
           : toHandle.nodeId === edge.source && (toHandle.id ?? null) === (edge.sourceHandle ?? null);
       if (sameEndpoint) return;
     }
-    notify(INVALID_CONNECTION_NOTICE);
+    notify(
+      handleType === 'target'
+        ? rejectionNoticeForHandle(toHandle, edge.id)
+        : INVALID_CONNECTION_NOTICE,
+    );
   };
 
   const handleNodeDragStart: NonNullable<ReactFlowProps<FlowNode, FlowEdge>['onNodeDragStart']> =
@@ -1689,7 +1748,16 @@ export function createFlowBridge(
       typeof element.closest === 'function' &&
       element.closest('.react-flow__handle, .react-flow__node')
     ) {
-      notify(INVALID_CONNECTION_NOTICE);
+      const handleEl = element.closest('.react-flow__handle');
+      const nodeEl = element.closest('.react-flow__node');
+      notify(
+        handleEl && nodeEl
+          ? rejectionNoticeForHandle({
+              nodeId: nodeEl.getAttribute('data-id') ?? '',
+              id: handleEl.getAttribute('data-handleid') ?? handleEl.getAttribute('data-handle') ?? null,
+            })
+          : INVALID_CONNECTION_NOTICE,
+      );
     }
   };
 
