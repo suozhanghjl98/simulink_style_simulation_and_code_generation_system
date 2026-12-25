@@ -130,12 +130,14 @@ import {
   type RunControlPanel,
 } from './ui/controls';
 import {
+  ODEM_FILE_EXTENSION,
   createBlankProject,
   normalizeProjectFilename,
-  parseProject,
+  parseProjectByFormat,
   serializeProject,
   suggestProjectFilename,
 } from './projectFile';
+import { ODEM_FORMAT, serializeOdem } from './projectFormat';
 import {
   createProjectFilePickers,
   writeProjectFile,
@@ -1429,19 +1431,45 @@ export function createAppServices(
 
   /* --------------------------- 工程保存 / 加载 --------------------------- */
 
-  /** 当前工程文件名：初始由模型名派生，加载 / 另存为后跟随实际文件名 */
+  /** 旧版 .json 后缀判定；其余统一走 .odem 新格式 */
+  const isLegacyJsonFilename = (filename: string | undefined): boolean =>
+    typeof filename === 'string' && /\.json$/i.test(filename.trim());
+  /** 按文件名后缀保留实际扩展名，避免 .json 句柄被改名为 .odem */
+  const targetExtensionOf = (filename: string | undefined): string =>
+    isLegacyJsonFilename(filename) ? '.json' : ODEM_FILE_EXTENSION;
+  /** 按目标文件名后缀选择序列化器：.odem 紧凑格式 / 旧 .json 格式化 JSON */
+  const serializeByFilename = (document: ModelDocument, filename: string): string =>
+    isLegacyJsonFilename(filename) ? serializeProject(document) : serializeOdem(document);
+  /** 与目标格式匹配的 MIME */
+  const mimeTypeOfFilename = (filename: string): string =>
+    isLegacyJsonFilename(filename) ? 'application/json' : 'text/plain';
+  /** 从系统文件句柄派生安全文件名（保留 .json 后缀） */
+  const filenameOfHandle = (handle: ProjectFileHandle): string => {
+    const base = handle.name ? handle.name.split(/[\\/]/).pop() : undefined;
+    return normalizeProjectFilename(base, targetExtensionOf(base));
+  };
+  /** 加载告警：控制台逐条记录并覆盖「工程已加载」提示，避免静默丢弃 */
+  const reportLoadedWarnings = (warnings: readonly string[] | undefined): void => {
+    if (!warnings || warnings.length === 0) return;
+    for (const warning of warnings) {
+      console.warn(`[${ODEM_FORMAT}] ${warning}`);
+    }
+    showNotice(`工程已加载（${warnings.length} 条格式告警）：${warnings.join('；')}`);
+  };
+
+  /** 当前工程文件名：初始由模型名派生，默认 .odem；加载 / 另存为后跟随实际文件名 */
   let currentProjectFilename = suggestProjectFilename(store.getDocument());
   /** 系统文件选择器：Chromium 系浏览器原生打开 / 另存为 / 原地覆盖 */
   const projectPickers = createProjectFilePickers(doc.defaultView ?? globalThis);
   /** 当前绑定的本地工程文件句柄（新建工程或传统文件选择时为 undefined） */
   let currentProjectFile: ProjectFileHandle | undefined;
 
-  /** 下载当前工程：格式化 JSON → Blob → 临时隐藏链接触发下载并释放 ObjectURL（降级路径） */
+  /** 下载当前工程：按文件名后缀序列化 → Blob → 临时隐藏链接触发下载并释放 ObjectURL（降级路径） */
   const downloadProject = (filename: string): boolean => {
     const current = store.getDocument();
     let text: string;
     try {
-      text = serializeProject(current);
+      text = serializeByFilename(current, filename);
     } catch (error) {
       showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
       return false;
@@ -1459,7 +1487,7 @@ export function createAppServices(
     let objectUrl: string | undefined;
     let anchor: HTMLAnchorElement | undefined;
     try {
-      const blob = new BlobCtor([text], { type: 'application/json' });
+      const blob = new BlobCtor([text], { type: mimeTypeOfFilename(filename) });
       objectUrl = UrlCtor.createObjectURL(blob);
       anchor = doc.createElement('a');
       anchor.href = objectUrl;
@@ -1490,11 +1518,16 @@ export function createAppServices(
     }
   };
 
-  /** 将序列化文本通过文件句柄直接写入磁盘，覆盖原文件；成功后绑定句柄与文件名 */
-  const saveProjectToHandle = async (
-    handle: ProjectFileHandle,
-    text: string,
-  ): Promise<boolean> => {
+  /** 按句柄实际文件名序列化并写入磁盘；成功后绑定句柄与文件名 */
+  const saveProjectToHandle = async (handle: ProjectFileHandle): Promise<boolean> => {
+    const filename = filenameOfHandle(handle);
+    let text: string;
+    try {
+      text = serializeByFilename(store.getDocument(), filename);
+    } catch (error) {
+      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
     try {
       await writeProjectFile(handle, text);
     } catch (error) {
@@ -1502,9 +1535,7 @@ export function createAppServices(
       return false;
     }
     currentProjectFile = handle;
-    currentProjectFilename = handle.name
-      ? normalizeProjectFilename(handle.name.split(/[\\/]/).pop())
-      : suggestProjectFilename(store.getDocument());
+    currentProjectFilename = filename;
     clearNotice();
     showNotice(`工程已保存：${currentProjectFilename}`);
     return true;
@@ -1513,13 +1544,6 @@ export function createAppServices(
   /** 另存为：调用系统文件保存窗口，用户取消返回 false 且不报错 */
   const saveProjectAsFile = async (): Promise<boolean> => {
     if (!projectPickers) return false;
-    let text: string;
-    try {
-      text = serializeProject(store.getDocument());
-    } catch (error) {
-      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
     let handle: ProjectFileHandle | undefined;
     try {
       handle = await projectPickers.saveAs(currentProjectFilename);
@@ -1528,26 +1552,22 @@ export function createAppServices(
       return false;
     }
     if (!handle) return false;
-    return await saveProjectToHandle(handle, text);
+    return await saveProjectToHandle(handle);
   };
 
   /** 保存工程：已绑定文件原地覆盖；新建/未绑定文件弹出系统另存为窗口 */
   const saveProject = async (): Promise<boolean> => {
     if (!projectPickers) return downloadProject(currentProjectFilename);
-    let text: string;
-    try {
-      text = serializeProject(store.getDocument());
-    } catch (error) {
-      showNotice(`保存工程失败：${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
-    if (currentProjectFile) return await saveProjectToHandle(currentProjectFile, text);
+    if (currentProjectFile) return await saveProjectToHandle(currentProjectFile);
     return await saveProjectAsFile();
   };
 
   /** 降级另存为：传统下载路径，清空文件绑定以免后续覆盖无关文件 */
   const saveProjectAs = (rawFilename: string): boolean => {
-    const filename = normalizeProjectFilename(rawFilename);
+    const filename = normalizeProjectFilename(
+      rawFilename,
+      targetExtensionOf(rawFilename),
+    );
     if (!downloadProject(filename)) return false;
     currentProjectFile = undefined;
     currentProjectFilename = filename;
@@ -1610,8 +1630,9 @@ export function createAppServices(
     adapter.render(normalized);
     currentProjectFile = handle;
     const boundName = handle?.name ?? filename;
-    currentProjectFilename = boundName
-      ? normalizeProjectFilename(boundName.split(/[\\/]/).pop())
+    const boundBase = boundName ? boundName.split(/[\\/]/).pop() : undefined;
+    currentProjectFilename = boundBase
+      ? normalizeProjectFilename(boundBase, targetExtensionOf(boundBase))
       : suggestProjectFilename(next);
     // 加载后的下一次编译/运行必须把新文档重新同步到后端，不复用旧快照缓存
     lastSyncedBody = '';
@@ -1651,7 +1672,7 @@ export function createAppServices(
       showNotice(`加载工程失败：${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
-    const parsed = parseProject(text);
+    const parsed = parseProjectByFormat(text);
     if (!parsed.ok) {
       showNotice(`加载工程失败：${parsed.error}`);
       return false;
@@ -1659,6 +1680,7 @@ export function createAppServices(
     const named = file as Blob & { name?: unknown };
     const filename = typeof named.name === 'string' ? named.name : undefined;
     applyLoadedProject(parsed.document, filename);
+    reportLoadedWarnings(parsed.warnings);
     return true;
   };
 
@@ -1674,12 +1696,13 @@ export function createAppServices(
     }
     if (!handle) return true;
     try {
-      const parsed = parseProject(await readProjectFile(await handle.getFile()));
+      const parsed = parseProjectByFormat(await readProjectFile(await handle.getFile()));
       if (!parsed.ok) {
         showNotice(`加载工程失败：${parsed.error}`);
         return true;
       }
       applyLoadedProject(parsed.document, handle.name, handle);
+      reportLoadedWarnings(parsed.warnings);
       return true;
     } catch (error) {
       showNotice(`加载工程失败：${error instanceof Error ? error.message : String(error)}`);
@@ -3116,6 +3139,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     }
   }, [services, isGotoBlock, gotoTag]);
 
+
   // 激活诊断：目标块匹配当前检查器且定位成功时高亮字段/字符区间并滚动可见
   useEffect(() => {
     const inspector = services.holder.inspector;
@@ -3316,7 +3340,7 @@ function FileMenu(props: {
               role: 'menuitem',
               className: 'file-menu-item',
               'data-testid': 'load-project-button',
-              title: '从本地 JSON 文件加载工程',
+              title: '从本地 .odem / .json 文件加载工程',
               onClick: () =>
                 run(() => {
                   if (services.supportsSystemFileDialog()) void services.openProjectFile();
@@ -3358,7 +3382,7 @@ function FileMenu(props: {
     createElement('input', {
       ref: fileInputRef,
       type: 'file',
-      accept: '.json,application/json',
+      accept: '.odem,.json,text/plain,application/json',
       className: 'project-file-input',
       'data-testid': 'load-project-input',
       'aria-hidden': 'true',
@@ -3459,7 +3483,7 @@ function GotoRenameDialog(): ReactElement | null {
   );
 }
 
-/** 另存为对话框：输入目标文件名（可省略 .json），确认后下载并切换当前工程文件名 */
+/** 另存为对话框：输入目标文件名（可省略 .odem / .json），确认后下载并切换当前工程文件名 */
 function SaveAsDialog(props: {
   initialFilename: string;
   onConfirm: (filename: string) => void;
@@ -3507,7 +3531,7 @@ function SaveAsDialog(props: {
       createElement(
         'label',
         { className: 'save-as-label', htmlFor: 'save-as-filename' },
-        '文件名（可省略 .json 后缀）',
+        '文件名（可省略 .odem / .json 后缀）',
       ),
       createElement('input', {
         id: 'save-as-filename',

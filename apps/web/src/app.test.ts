@@ -20,6 +20,8 @@ import {
 } from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
+import { serializeProject } from './projectFile';
+import { canonicalize, serializeOdem } from './projectFormat';
 import { PALETTE_DND_MIME } from './ui/palette';
 import type { AckResult } from './ui/controls';
 
@@ -1724,7 +1726,7 @@ describe('工程保存与加载', () => {
       const input = q<HTMLInputElement>('[data-testid="load-project-input"]');
       expect(input).not.toBeNull();
       expect(input?.getAttribute('type')).toBe('file');
-      expect(input?.getAttribute('accept')).toBe('.json,application/json');
+      expect(input?.getAttribute('accept')).toBe('.odem,.json,text/plain,application/json');
       expect(input?.style.display).toBe('none');
       expect(root.querySelectorAll('[data-testid^="nav-"]')).toHaveLength(5);
 
@@ -1770,7 +1772,7 @@ describe('工程保存与加载', () => {
   });
 
   it('另存为工程：规范化用户输入文件名并下载，后续保存沿用新文件名；加载工程后沿用加载文件名', async () => {
-    const { app, q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    const { app, q, dispose } = await mountApp({ store: createAppStore(loadedProjectDocument()) });
     const downloads: string[] = [];
     const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
     const hadRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
@@ -1785,7 +1787,7 @@ describe('工程保存与加载', () => {
     });
     try {
       const initialName = app.getProjectFilename();
-      expect(initialName.endsWith('.json')).toBe(true);
+      expect(initialName.endsWith('.odem')).toBe(true);
 
       await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-as-project-button"]'));
@@ -1793,17 +1795,30 @@ describe('工程保存与加载', () => {
       expect(input.value).toBe(initialName);
       await act(async () => {
         const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        valueSetter?.call(input, ' 别名/模型: v2.JSON ');
+        valueSetter?.call(input, ' 别名/模型: v2 ');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       });
       await fireClick(q('[data-testid="save-as-confirm-button"]'));
       expect(q('[data-testid="save-as-dialog"]')).toBeNull();
-      expect(app.getProjectFilename()).toBe('别名_模型_ v2.json');
-      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.json');
+      expect(app.getProjectFilename()).toBe('别名_模型_ v2.odem');
+      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.odem');
 
       await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-project-button"]'));
-      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.json');
+      expect(downloads[downloads.length - 1]).toBe('别名_模型_ v2.odem');
+
+      // 显式 .json 后缀沿用旧格式文件名，不出现 foo.odem.json
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-as-project-button"]'));
+      const input2 = q<HTMLInputElement>('[data-testid="save-as-filename-input"]')!;
+      await act(async () => {
+        const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        valueSetter?.call(input2, '  legacy/model.JSON ');
+        input2.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await fireClick(q('[data-testid="save-as-confirm-button"]'));
+      expect(app.getProjectFilename()).toBe('legacy_model.json');
+      expect(downloads[downloads.length - 1]).toBe('legacy_model.json');
 
       await chooseProjectFile(q<HTMLInputElement>('[data-testid="load-project-input"]')!, {
         name: '外部工程.json',
@@ -1823,8 +1838,8 @@ describe('工程保存与加载', () => {
     }
   });
 
-  it('保存工程：下载格式化 JSON，文件名按模型名称清理并带 .json，释放 ObjectURL 且清理临时链接', async () => {
-    const project = observerDocument();
+  it('保存工程：按后缀下载 .odem 紧凑格式 / 旧 .json 格式化 JSON，释放 ObjectURL 且清理临时链接', async () => {
+    const project = loadedProjectDocument();
     project.name = '单摆/模型: v1';
     const { app, q, dispose } = await mountApp({ store: createAppStore(project) });
     const captured: { blob?: Blob; download?: string; href?: string | null } = {};
@@ -1858,15 +1873,23 @@ describe('工程保存与加载', () => {
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(createObjectURL).toHaveBeenCalledTimes(1);
       expect(captured.blob).toBeInstanceOf(Blob);
+      expect(captured.blob?.type).toBe('text/plain');
       const text = await captured.blob!.text();
-      expect(text).toBe(JSON.stringify(app.store.getDocument(), null, 2));
-      expect(captured.download).toBe('单摆_模型_ v1.json');
-      expect(captured.download?.endsWith('.json')).toBe(true);
+      expect(text).toBe(serializeOdem(app.store.getDocument()));
+      expect(text.startsWith('{"format":"odem-1",')).toBe(true);
+      expect(captured.download).toBe('单摆_模型_ v1.odem');
       expect(captured.href).toBe('blob:fake-project-url');
       expect(clickSpy).toHaveBeenCalledTimes(1);
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:fake-project-url');
       expect(document.querySelectorAll('a[download]')).toHaveLength(0);
       expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已保存');
+
+      // 显式 .json 另存为仍输出格式化 JSON + application/json
+      expect(app.saveProjectAs('单摆_模型_ v1.json')).toBe(true);
+      expect(captured.blob?.type).toBe('application/json');
+      expect(await captured.blob!.text()).toBe(serializeProject(app.store.getDocument()));
+      expect(captured.download).toBe('单摆_模型_ v1.json');
+      expect(app.getProjectFilename()).toBe('单摆_模型_ v1.json');
     } finally {
       clickSpy.mockRestore();
       if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
@@ -1879,7 +1902,7 @@ describe('工程保存与加载', () => {
 
   it('保存工程：环境缺少下载 API 时优雅降级并提示，不抛未捕获异常', async () => {
     const { app, q, dispose } = await mountApp({
-      store: createAppStore(observerDocument()),
+      store: createAppStore(loadedProjectDocument()),
     });
     const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
     Object.defineProperty(URL, 'createObjectURL', {
@@ -2036,6 +2059,53 @@ describe('工程保存与加载', () => {
       await dispose();
     }
   });
+
+  it('加载工程：按 format 标签分派 .odem 与旧 .json；未知版本明确报错；告警不静默丢弃', async () => {
+    const target = loadedProjectDocument();
+    const { app, q, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const input = q<HTMLInputElement>('[data-testid="load-project-input"]')!;
+    try {
+      await chooseProjectFile(input, {
+        name: 'external.odem',
+        type: 'text/plain',
+        text: async () => serializeOdem(target),
+      } as unknown as File);
+      expect(canonicalize(app.store.getDocument())).toEqual(canonicalize(target));
+      expect(app.getProjectFilename()).toBe('external.odem');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已加载');
+
+      // 未知格式版本：不静默按旧格式解析，保留当前文档
+      const current = app.store.getDocument();
+      await chooseProjectFile(input, {
+        name: 'future.odem',
+        type: 'text/plain',
+        text: async () => JSON.stringify({ ...target, format: 'odem-2' }),
+      } as unknown as File);
+      expect(app.store.getDocument()).toBe(current);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('格式版本');
+
+      // 双向边不一致告警：既有 notice 又有 console.warn
+      const odem = JSON.parse(serializeOdem(target)) as {
+        semantic: { blocks: Array<{ id: string; in?: Array<Record<string, unknown>>; out?: Array<Record<string, unknown>> }> };
+      };
+      const source = odem.semantic.blocks.find((block) => block.out && block.out.length > 0)!;
+      const dest = odem.semantic.blocks.find((block) => block.id === source.out![0].tb)!;
+      dest.in![0].fp = 'half_edited_port';
+      await chooseProjectFile(input, {
+        name: 'conflict.odem',
+        type: 'text/plain',
+        text: async () => JSON.stringify(odem),
+      } as unknown as File);
+      expect(warnSpy).toHaveBeenCalled();
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('格式告警');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('half_edited_port');
+      expect(app.getProjectFilename()).toBe('conflict.odem');
+    } finally {
+      warnSpy.mockRestore();
+      await dispose();
+    }
+  });
 });
 
 describe('工程文件管理（系统文件窗口）', () => {
@@ -2078,7 +2148,15 @@ describe('工程文件管理（系统文件窗口）', () => {
     return handle;
   }
 
-  function stubPickers(openImpl: () => Promise<unknown[]>, saveImpl: () => Promise<unknown>) {
+  const FILE_TYPES = [
+    { description: 'ODE 工程文件（.odem）', accept: { 'text/plain': ['.odem'] } },
+    { description: 'ODE 工程文件（.json）', accept: { 'application/json': ['.json'] } },
+  ];
+
+  function stubPickers(
+    openImpl: () => Promise<unknown[]>,
+    saveImpl: (options?: { suggestedName?: string; types?: unknown }) => Promise<unknown>,
+  ) {
     const open = vi.fn(openImpl);
     const saveAs = vi.fn(saveImpl);
     vi.stubGlobal('showOpenFilePicker', open);
@@ -2088,9 +2166,9 @@ describe('工程文件管理（系统文件窗口）', () => {
 
   it('新建工程：清空当前文档与文件绑定；保存时调用系统另存为窗口；后续保存直接覆盖该文件', async () => {
     const doc = observerDocument();
-    const open = vi.fn(async () => [makeNativeHandle('unused.json')]);
-    const target = makeNativeHandle('新建工程.json');
-    const saveAs = vi.fn(async () => target);
+    const open = vi.fn(async () => [makeNativeHandle('unused.odem')]);
+    const target = makeNativeHandle('新建工程.odem');
+    const saveAs = vi.fn(async (_suggestedName: string, _options?: unknown) => target);
     vi.stubGlobal('showOpenFilePicker', open);
     vi.stubGlobal('showSaveFilePicker', saveAs);
     const downloadSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
@@ -2104,7 +2182,7 @@ describe('工程文件管理（系统文件窗口）', () => {
       await fireClick(q('[data-testid="new-project-button"]'));
       expect(app.store.getDocument().semantic.blocks).toEqual([]);
       expect(app.store.getDocument().semantic.lines).toEqual([]);
-      expect(app.getProjectFilename()).toBe('未命名工程.json');
+      expect(app.getProjectFilename()).toBe('未命名工程.odem');
       expect(app.hasProjectFile()).toBe(false);
       expect(app.store.getHistory().undo).toHaveLength(0);
       expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('已新建工程');
@@ -2115,12 +2193,13 @@ describe('工程文件管理（系统文件窗口）', () => {
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(saveAs).toHaveBeenCalledTimes(1);
       expect(saveAs.mock.calls[0][0]).toEqual({
-        suggestedName: '未命名工程.json',
-        types: [{ description: 'ODE 工程文件', accept: { 'application/json': ['.json'] } }],
+        suggestedName: '未命名工程.odem',
+        types: FILE_TYPES,
       });
       expect(app.hasProjectFile()).toBe(true);
-      expect(app.getProjectFilename()).toBe('新建工程.json');
+      expect(app.getProjectFilename()).toBe('新建工程.odem');
       expect(target.texts).toHaveLength(1);
+      expect(target.texts[0].startsWith('{"format":"odem-1",')).toBe(true);
       expect(JSON.parse(target.texts[0]).semantic.blocks).toHaveLength(1);
       expect(downloadSpy).not.toHaveBeenCalled();
 
@@ -2132,7 +2211,7 @@ describe('工程文件管理（系统文件窗口）', () => {
       expect(target.texts).toHaveLength(2);
       expect(JSON.parse(target.texts[1]).semantic.blocks).toHaveLength(2);
       expect(downloadSpy).not.toHaveBeenCalled();
-      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已保存：新建工程.json');
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('工程已保存：新建工程.odem');
     } finally {
       await dispose();
     }
@@ -2160,6 +2239,7 @@ describe('工程文件管理（系统文件窗口）', () => {
       await fireClick(q('[data-testid="file-menu-button"]'));
       await fireClick(q('[data-testid="save-project-button"]'));
       expect(opened.texts).toHaveLength(1);
+      expect(opened.texts[0]).toBe(serializeProject(app.store.getDocument()));
       expect(JSON.parse(opened.texts[0]).semantic.blocks).toHaveLength(4);
       expect(saveAs).not.toHaveBeenCalled();
       expect(downloadSpy).not.toHaveBeenCalled();
@@ -2170,6 +2250,7 @@ describe('工程文件管理（系统文件窗口）', () => {
       expect(saveAs).toHaveBeenCalledTimes(1);
       expect(app.getProjectFilename()).toBe('another.json');
       expect(savedAs.texts).toHaveLength(1);
+      expect(savedAs.texts[0]).toBe(serializeProject(app.store.getDocument()));
       expect(JSON.parse(savedAs.texts[0]).semantic.blocks).toHaveLength(5);
       expect(q('[data-testid="save-as-dialog"]')).toBeNull();
 
@@ -2179,6 +2260,36 @@ describe('工程文件管理（系统文件窗口）', () => {
       expect(opened.texts).toHaveLength(1);
       expect(saveAs).toHaveBeenCalledTimes(1);
       expect(downloadSpy).not.toHaveBeenCalled();
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('原生打开 .odem 工程并原地覆盖保存为 .odem，另存为 .json 时切换为旧格式序列化', async () => {
+    const doc = loadedProjectDocument();
+    const opened = makeNativeHandle('examples/demo-model.odem', serializeOdem(doc));
+    const savedAs = makeNativeHandle('copies/another.json');
+    stubPickers(async () => [opened], async () => savedAs);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { app, q, dispose } = await mountApp({ store: createAppStore(emptyModelDocument()) });
+    try {
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="load-project-button"]'));
+      expect(canonicalize(app.store.getDocument())).toEqual(canonicalize(doc));
+      expect(app.getProjectFilename()).toBe('demo-model.odem');
+
+      await act(async () => { app.addBlock(blockRegistry.get('Integrator')!); });
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-project-button"]'));
+      expect(opened.texts).toHaveLength(1);
+      expect(opened.texts[0]).toBe(serializeOdem(app.store.getDocument()));
+      expect(app.getProjectFilename()).toBe('demo-model.odem');
+
+      await fireClick(q('[data-testid="file-menu-button"]'));
+      await fireClick(q('[data-testid="save-as-project-button"]'));
+      expect(savedAs.texts).toHaveLength(1);
+      expect(savedAs.texts[0]).toBe(serializeProject(app.store.getDocument()));
+      expect(app.getProjectFilename()).toBe('another.json');
     } finally {
       await dispose();
     }

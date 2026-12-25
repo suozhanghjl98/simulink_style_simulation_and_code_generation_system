@@ -1,0 +1,903 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://ode-contracts.local/schema/OdemDocument.schema.json",
+  "title": "OdemDocument",
+  "description": ".odem（B 方案：JSON 重排版）契约。format 为新旧格式与后续扩展的唯一判别标签；semantic 邻接双向内联，view 整块隔离且原字段名不短键化。",
+  "type": "object",
+  "required": [
+    "format",
+    "schemaVersion",
+    "id",
+    "name",
+    "semantic"
+  ],
+  "properties": {
+    "format": {
+      "const": "odem-1",
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "string",
+      "minLength": 1,
+      "description": "契约版本；冻结值见 constants.schemaVersion"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "semantic": {
+      "$ref": "#/definitions/OdemSemantic"
+    },
+    "view": {
+      "$ref": "#/definitions/View"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "Semantic": {
+      "type": "object",
+      "description": "语义段：块实例、连线、边界元素、求解与探针配置。规范化按 块 ID → 端口名 排序。",
+      "required": [
+        "blocks",
+        "lines",
+        "boundaries",
+        "config"
+      ],
+      "properties": {
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SemanticBlock"
+          }
+        },
+        "lines": {
+          "type": "array",
+          "description": "信号连线；展平后由 from.block → from.port → to.block → to.port 规范化重排",
+          "items": {
+            "$ref": "#/definitions/Line"
+          }
+        },
+        "boundaries": {
+          "$ref": "#/definitions/Boundaries"
+        },
+        "config": {
+          "$ref": "#/definitions/SemanticConfig"
+        },
+        "constants": {
+          "type": "object",
+          "description": "编译器常量表（可选位置；规范来源是 boundaries.constants），编译期内联，不占槽位",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "description": "对外输出端口；C3 反向闭包的根之一",
+          "items": {
+            "$ref": "#/definitions/OutputDecl"
+          }
+        },
+        "parameters": {
+          "type": "object",
+          "description": "全局参数表：name → { value, type, tunable }；编译期常量（tunable 缺省 false），供模块参数与 Compute 直接引用",
+          "additionalProperties": {
+            "$ref": "#/definitions/ParameterDecl"
+          }
+        },
+        "subsystems": {
+          "type": "object",
+          "description": "子模块定义表：defId → 定义（P0 每个定义只属于一个实例）；旧工程缺省即可",
+          "additionalProperties": {
+            "$ref": "#/definitions/SubsystemDef"
+          }
+        }
+      }
+    },
+    "SemanticBlock": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "params"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "Integrator",
+            "ZOH",
+            "UnitDelay",
+            "Compute",
+            "Constant",
+            "Goto",
+            "From",
+            "Observer",
+            "SignalWrite",
+            "SignalRead",
+            "Subsystem",
+            "Inport",
+            "Outport",
+            "TypeSpec",
+            "Convert"
+          ],
+          "description": "块类型；Subsystem 为子模块实例（端口由定义内标签派生），Inport/Outport 为子模块接口标签（仅子模块内合法）"
+        },
+        "params": {
+          "type": "object",
+          "description": "由 BlockSpec.params 的 JSON Schema 逐块校验；不得含几何/颜色字段"
+        },
+        "ports": {
+          "type": "array",
+          "description": "可选：Compute 函数体签名导出的端口声明",
+          "items": {
+            "$ref": "#/definitions/PortRef"
+          }
+        }
+      }
+    },
+    "PortRef": {
+      "type": "object",
+      "required": [
+        "block",
+        "port"
+      ],
+      "properties": {
+        "block": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "Line": {
+      "type": "object",
+      "required": [
+        "id",
+        "from",
+        "to"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "from": {
+          "$ref": "#/definitions/PortRef"
+        },
+        "to": {
+          "$ref": "#/definitions/PortRef"
+        },
+        "type": {
+          "type": "string"
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signal": {
+          "type": "string"
+        }
+      }
+    },
+    "Boundaries": {
+      "type": "object",
+      "description": "边界元素不是块（I2）。inputs 为显式输入端口，constants 为编译器常量表。",
+      "required": [
+        "inputs",
+        "constants"
+      ],
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/InputDecl"
+          }
+        },
+        "constants": {
+          "type": "object",
+          "description": "编译器常量表：字面量内联；可调量必须作为函数输入，不得放这里",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OutputDecl"
+          }
+        }
+      }
+    },
+    "InputDecl": {
+      "type": "object",
+      "required": [
+        "name",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "dtype": {
+          "$ref": "#/definitions/DtypeChoice"
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "default": {
+          "type": "number"
+        },
+        "tunable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "OutputDecl": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "dtype": {
+          "$ref": "#/definitions/DtypeChoice"
+        },
+        "dimension": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "slot": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "DataType": {
+      "type": "string",
+      "enum": [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "uint8",
+        "uint16",
+        "uint32",
+        "float32",
+        "float64"
+      ]
+    },
+    "DtypeChoice": {
+      "type": "string",
+      "enum": [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "uint8",
+        "uint16",
+        "uint32",
+        "float32",
+        "float64",
+        "defaultFloat",
+        "defaultInt"
+      ]
+    },
+    "ParameterDecl": {
+      "type": "object",
+      "description": "全局参数声明：数值 + 数据类型（支持 defaultInt/defaultFloat 别名）+ 可调性（当前恒为编译期常量）",
+      "required": [
+        "value",
+        "type"
+      ],
+      "properties": {
+        "value": {
+          "type": "number"
+        },
+        "type": {
+          "$ref": "#/definitions/DtypeChoice"
+        },
+        "tunable": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "LocalParameterDecl": {
+      "type": "object",
+      "description": "子模块局部参数声明：类型由定义内部固定，可带缺省值；勾选 external 后才允许实例给定数值",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "$ref": "#/definitions/DtypeChoice"
+        },
+        "default": {
+          "type": "number"
+        },
+        "external": {
+          "type": "boolean",
+          "description": "是否允许在子模块实例（外部）设置数值；缺省 false 表示仅定义内局部可见"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SemanticConfig": {
+      "type": "object",
+      "required": [
+        "solver"
+      ],
+      "properties": {
+        "solver": {
+          "$ref": "#/definitions/SolverConfig"
+        },
+        "probes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Probe"
+          }
+        },
+        "codegen": {
+          "type": "object",
+          "description": "子模块 C 代码生成配置：targets 为根作用域中勾选生成的 Subsystem 块 ID",
+          "properties": {
+            "targets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "defaultInt": {
+              "type": "string",
+              "enum": [
+                "int8",
+                "int16",
+                "int32",
+                "uint8",
+                "uint16",
+                "uint32"
+              ]
+            },
+            "defaultFloat": {
+              "type": "string",
+              "enum": [
+                "float32",
+                "float64"
+              ]
+            }
+          },
+          "required": [
+            "targets"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "SolverConfig": {
+      "type": "object",
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "求解器：fixed-step-euler（兼容默认）/ odeN / ode45 / ode23 / ode113 / ode15s / ode23s / ode23t / ode23tb"
+        },
+        "h": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "仿真步长；缺省由离散模块最小采样周期自动推导"
+        },
+        "step": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "h 的兼容别名"
+        },
+        "stop": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "停止时间"
+        },
+        "tolerance": {
+          "type": "number",
+          "minimum": 0
+        },
+        "absTol": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "绝对容差"
+        },
+        "relTol": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "相对容差"
+        },
+        "minStep": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "自适应最小步长"
+        },
+        "maxStep": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "自适应最大步长"
+        },
+        "adaptiveRollback": {
+          "type": "boolean",
+          "description": "自适应求解器是否允许局部误差超限时拒绝试探步并回退重算；缺省 true"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "description": "odeN 阶数"
+        },
+        "precisionMode": {
+          "type": "string",
+          "enum": [
+            "strict",
+            "fast"
+          ]
+        }
+      }
+    },
+    "Probe": {
+      "type": "object",
+      "required": [
+        "signal",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "signal": {
+          "type": "string",
+          "minLength": 1,
+          "description": "连线 ID 或信号名"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string",
+          "description": "结果展示分组"
+        }
+      }
+    },
+    "View": {
+      "type": "object",
+      "description": "显示契约：坐标、尺寸、折点、图标、折叠、注释。不参与语义哈希与编译。",
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ViewNode"
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ViewEdge"
+          }
+        },
+        "annotations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Annotation"
+          }
+        },
+        "subsystems": {
+          "type": "object",
+          "description": "子模块内部视图：defId → View（几何/折点/显示名称），纯显示不参与语义哈希",
+          "additionalProperties": {
+            "$ref": "#/definitions/View"
+          }
+        }
+      }
+    },
+    "ViewNode": {
+      "type": "object",
+      "required": [
+        "id",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number"
+        },
+        "h": {
+          "type": "number"
+        },
+        "style": {
+          "type": "string"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "collapsed": {
+          "type": "boolean"
+        },
+        "portLabelsVisible": {
+          "type": "boolean",
+          "description": "是否显示输入/输出端口名文字；缺省时仅 Compute 类模块显示"
+        },
+        "appearance": {
+          "type": "object",
+          "description": "模块外观自定义颜色；缺省字段按块类型默认配色",
+          "additionalProperties": false,
+          "properties": {
+            "background": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "填充/背景色"
+            },
+            "border": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "边框色"
+            },
+            "text": {
+              "type": "string",
+              "pattern": "^#[0-9a-fA-F]{6}$",
+              "description": "文字色"
+            }
+          }
+        }
+      }
+    },
+    "ViewEdge": {
+      "type": "object",
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      }
+    },
+    "Annotation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      }
+    },
+    "SubsystemDef": {
+      "type": "object",
+      "description": "子模块定义：内部块/连线与根同构；接口端口由 Inport/Outport 标签块的 params.name 派生",
+      "required": [
+        "blocks",
+        "lines"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "子模块显示名称（可选）"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "局部参数声明表：name → { type, default?, external? }；作用域限于该定义内部，仅 external=true 可在实例设置",
+          "additionalProperties": {
+            "$ref": "#/definitions/LocalParameterDecl"
+          }
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SemanticBlock"
+          }
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Line"
+          }
+        }
+      }
+    },
+    "OdemSemantic": {
+      "type": "object",
+      "description": "语义段：与 Semantic 同构，但 lines 拆入各块 out/in，不设独立 lines 数组。规范化按 块 ID → 端口名 排序。",
+      "required": [
+        "blocks",
+        "boundaries",
+        "config"
+      ],
+      "properties": {
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OdemSemanticBlock"
+          }
+        },
+        "boundaries": {
+          "$ref": "#/definitions/Boundaries"
+        },
+        "config": {
+          "$ref": "#/definitions/SemanticConfig"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "全局参数表：name → { value, type, tunable }；编译期常量（tunable 缺省 false），供模块参数与 Compute 直接引用",
+          "additionalProperties": {
+            "$ref": "#/definitions/ParameterDecl"
+          }
+        },
+        "constants": {
+          "type": "object",
+          "description": "编译器常量表（可选位置；规范来源是 boundaries.constants），编译期内联，不占槽位",
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "description": "对外输出端口；C3 反向闭包的根之一",
+          "items": {
+            "$ref": "#/definitions/OutputDecl"
+          }
+        },
+        "subsystems": {
+          "type": "object",
+          "description": "子模块定义表：defId → 定义（P0 每个定义只属于一个实例）；旧工程缺省即可",
+          "additionalProperties": {
+            "$ref": "#/definitions/OdemSubsystemDef"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OdemSemanticBlock": {
+      "type": "object",
+      "description": "块声明：id/t/p/ports 沿用契约，out/in 双向内联邻接（宿主块 id 隐式提供 from.block / to.block）。",
+      "required": [
+        "id",
+        "t",
+        "p"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "t": {
+          "type": "string",
+          "enum": [
+            "Integrator",
+            "ZOH",
+            "UnitDelay",
+            "Compute",
+            "Constant",
+            "Goto",
+            "From",
+            "Observer",
+            "SignalWrite",
+            "SignalRead",
+            "Subsystem",
+            "Inport",
+            "Outport",
+            "TypeSpec",
+            "Convert"
+          ],
+          "description": "块类型；同 SemanticBlock.type，覆盖 BLOCK_TYPES 全部 15 类"
+        },
+        "p": {
+          "type": "object",
+          "description": "SemanticBlock.params；Record<string, unknown> 开放字典，JSON 原生承载任意值"
+        },
+        "ports": {
+          "type": "array",
+          "description": "可选：Compute 函数体签名导出的端口声明",
+          "items": {
+            "$ref": "#/definitions/PortRef"
+          }
+        },
+        "out": {
+          "type": "array",
+          "description": "出边数组：挂在源块下，from.block 由宿主块 id 提供",
+          "items": {
+            "$ref": "#/definitions/OdemEdgeOut"
+          }
+        },
+        "in": {
+          "type": "array",
+          "description": "入边数组：挂在目标块下，to.block 由宿主块 id 提供",
+          "items": {
+            "$ref": "#/definitions/OdemEdgeIn"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OdemSubsystemDef": {
+      "type": "object",
+      "description": "子模块定义：内部块/连线与根作用域同构，lines 拆入各块 out/in；其余字段（name?/parameters?/blocks）保持原名。",
+      "required": [
+        "blocks"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "子模块显示名称（可选）"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "局部参数声明表：name → { type, default?, external? }；作用域限于该定义内部，仅 external=true 可在实例设置",
+          "additionalProperties": {
+            "$ref": "#/definitions/LocalParameterDecl"
+          }
+        },
+        "blocks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OdemSemanticBlock"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OdemEdgeOut": {
+      "type": "object",
+      "required": [
+        "i",
+        "fp",
+        "tb",
+        "tp"
+      ],
+      "properties": {
+        "i": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tb": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sig": {
+          "type": "string"
+        },
+        "ty": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "d": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "description": "出边短键行（挂在源块 B 下）：from={block:B,port:fp}, to={block:tb,port:tp}；不写 sb。"
+    },
+    "OdemEdgeIn": {
+      "type": "object",
+      "required": [
+        "i",
+        "sb",
+        "fp",
+        "tp"
+      ],
+      "properties": {
+        "i": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sb": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tp": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sig": {
+          "type": "string"
+        },
+        "ty": {
+          "type": "string",
+          "enum": [
+            "real",
+            "vector",
+            "boolean"
+          ]
+        },
+        "d": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "description": "入边短键行（挂在目标块 B 下）：from={block:sb,port:fp}, to={block:B,port:tp}；不写 tb。"
+    }
+  }
+}

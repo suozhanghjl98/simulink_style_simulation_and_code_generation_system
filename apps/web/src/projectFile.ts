@@ -6,21 +6,26 @@
  * 加载后可直接作为当前工作台文档使用。
  */
 import { schemaVersion, type ModelDocument } from '@ode/contracts';
+import { ODEM_FILE_EXTENSION, ODEM_FORMAT, parseOdem } from './projectFormat';
 
-/** 工程文件扩展名 */
+export { ODEM_FILE_EXTENSION, ODEM_FORMAT };
+
+/** 旧版工程文件扩展名（保留兼容） */
 export const PROJECT_FILE_EXTENSION = '.json';
 /** 无法从文档名称 / ID 派生时的默认文件名主体 */
 export const PROJECT_FILENAME_FALLBACK = 'project';
 
 /** 解析成功 / 失败结果（失败时给出可读中文错误，调用方负责展示） */
 export type ParseProjectResult =
-  | { readonly ok: true; readonly document: ModelDocument }
+  | { readonly ok: true; readonly document: ModelDocument; readonly warnings?: string[] }
   | { readonly ok: false; readonly error: string };
 
 /** Windows / POSIX 文件名非法字符 + 控制字符 */
 const ILLEGAL_FILENAME_CHARS = /[<>:"/\\|?*\u0000-\u001f]/g;
 const RESERVED_WINDOWS_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const MAX_FILENAME_BASE_LENGTH = 100;
+/** 可剥离的工程文件扩展名（大小写不敏感） */
+const PROJECT_EXTENSION_SUFFIX = /\.(?:odem|json)$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -151,6 +156,52 @@ export function parseProject(text: string): ParseProjectResult {
   return { ok: true, document: value as unknown as ModelDocument };
 }
 
+/**
+ * 按顶层 `format` 标签分派解析（规划正本 §3.1）：
+ * - `"odem-1"` → `parseOdem`
+ * - 无 `format` → `parseProject`（兼容旧 `.json`）
+ * - 其他值 → 明确中文「格式版本」错误，不静默按旧格式解析
+ */
+export function parseProjectByFormat(text: string): ParseProjectResult {
+  if (typeof text !== 'string' || text.trim() === '') {
+    return { ok: false, error: '工程文件内容为空' };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text) as unknown;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: `不是有效的 JSON：${detail}` };
+  }
+  if (!isRecord(raw)) {
+    return { ok: false, error: '工程文档必须是 JSON 对象' };
+  }
+  if (!Object.prototype.hasOwnProperty.call(raw, 'format')) {
+    return parseProject(text);
+  }
+  if (raw.format === ODEM_FORMAT) {
+    return parseOdem(text);
+  }
+  const shown = typeof raw.format === 'string' ? raw.format : JSON.stringify(raw.format);
+  return { ok: false, error: `不支持的工程格式版本：${shown}` };
+}
+
+/** 剥离尾部 `.json` / `.odem`（大小写不敏感，可去重复扩展名） */
+function stripProjectExtension(raw: string): string {
+  let base = raw.trim();
+  while (PROJECT_EXTENSION_SUFFIX.test(base)) {
+    base = base.replace(PROJECT_EXTENSION_SUFFIX, '').trim();
+  }
+  return base.replace(/[. ]+$/g, '').trim();
+}
+
+/** 目标后缀规范化：默认 `.odem`，允许省略前导点号 */
+function resolveExtension(extension: string): string {
+  const trimmed = extension.trim();
+  if (!trimmed) return ODEM_FILE_EXTENSION;
+  return trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+}
+
 function sanitizeBaseName(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   let base = raw
@@ -158,6 +209,7 @@ function sanitizeBaseName(raw: unknown): string {
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/[. ]+$/g, '');
+  base = stripProjectExtension(base);
   if (base.length > MAX_FILENAME_BASE_LENGTH) {
     base = base.slice(0, MAX_FILENAME_BASE_LENGTH).replace(/[. ]+$/g, '');
   }
@@ -168,28 +220,30 @@ function sanitizeBaseName(raw: unknown): string {
 
 /**
  * 依据模型名称（回退 id / 默认值）生成安全下载文件名：
- * 清理非法字符与首尾点号空格，规避 Windows 保留名，始终以 `.json` 结尾。
+ * 清理非法字符与首尾点号空格，规避 Windows 保留名，默认以 `.odem` 结尾，
+ * 可指定 `.json` 以保留旧格式导出。
  */
 export function suggestProjectFilename(
   document: Pick<ModelDocument, 'name' | 'id'> | { name?: unknown; id?: unknown },
+  extension: string = ODEM_FILE_EXTENSION,
 ): string {
   const record = (isRecord(document) ? document : {}) as { name?: unknown; id?: unknown };
   const base =
     sanitizeBaseName(record.name) ||
     sanitizeBaseName(record.id) ||
     PROJECT_FILENAME_FALLBACK;
-  return `${base}${PROJECT_FILE_EXTENSION}`;
+  return `${base}${resolveExtension(extension)}`;
 }
 
 /**
- * 用户在「另存为」对话框输入的文件名 → 安全 .json 文件名。
- * 允许带或不带 .json 后缀（大小写不敏感），去掉尾部重复扩展名后再清理非法字符。
+ * 用户在「另存为」对话框输入的文件名 → 安全工程文件名。
+ * 允许带或不带 `.odem` / `.json` 后缀（大小写不敏感），剥离尾部重复扩展名后再清理非法字符；
+ * 目标后缀默认 `.odem`，传入 `.json` 可保留旧格式；`foo.odem` 不会被改写为 `foo.odem.json`。
  */
-export function normalizeProjectFilename(raw: unknown): string {
-  let base = typeof raw === 'string' ? raw.trim() : '';
-  const suffix = new RegExp(`${PROJECT_FILE_EXTENSION.replace('.', '\\.')}$`, 'i');
-  while (suffix.test(base)) {
-    base = base.replace(suffix, '').trim();
-  }
-  return suggestProjectFilename({ name: base });
+export function normalizeProjectFilename(
+  raw: unknown,
+  extension: string = ODEM_FILE_EXTENSION,
+): string {
+  const base = typeof raw === 'string' ? stripProjectExtension(raw) : '';
+  return suggestProjectFilename({ name: base }, extension);
 }

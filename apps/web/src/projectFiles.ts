@@ -39,8 +39,9 @@ interface FilePickerWindow {
   showSaveFilePicker?: (options?: FilePickerOptions) => Promise<unknown>;
 }
 
-const FILE_TYPES = [
-  { description: 'ODE 工程文件', accept: { 'application/json': ['.json'] } },
+const FILE_TYPES: Array<{ description?: string; accept: Record<string, string[]> }> = [
+  { description: 'ODE 工程文件（.odem）', accept: { 'text/plain': ['.odem'] } },
+  { description: 'ODE 工程文件（.json）', accept: { 'application/json': ['.json'] } },
 ];
 
 /** 用户取消选择器（AbortError）不视为失败 */

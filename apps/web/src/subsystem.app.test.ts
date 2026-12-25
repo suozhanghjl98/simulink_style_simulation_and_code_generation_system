@@ -7,7 +7,8 @@ import { blockRegistry } from '../../../packages/blockspecs/src/index';
 import { createEditorAdapter } from './adapter';
 import { createApp, createAppServices, type AppServices } from './app';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
-import { parseProject, serializeProject } from './projectFile';
+import { parseProjectByFormat } from './projectFile';
+import { canonicalize, serializeOdem } from './projectFormat';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -630,11 +631,11 @@ describe('复制子模块与保存加载', () => {
       const text = await captured.blob!.text();
       expect(text).toContain('"subsystems"');
       expect(text).toContain('"sub-1"');
-      const parsed = parseProject(text);
+      const parsed = parseProjectByFormat(text);
       expect(parsed.ok).toBe(true);
       if (!parsed.ok) return;
-      expect(parsed.document).toEqual(app.store.getDocument());
-      expect(serializeProject(parsed.document)).toBe(text);
+      expect(canonicalize(parsed.document)).toEqual(canonicalize(app.store.getDocument()));
+      expect(serializeOdem(parsed.document)).toBe(text);
 
       // 在子模块作用域加载同一工程：回到主模型，保留层级
       const loadedDoc = parsed.document;
@@ -904,4 +905,5 @@ describe('模块设置精简（检查器）', () => {
       await dispose();
     }
   });
+
 });

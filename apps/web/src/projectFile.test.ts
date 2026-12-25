@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelDocument } from '@ode/contracts';
 import {
+  ODEM_FILE_EXTENSION,
+  ODEM_FORMAT,
   PROJECT_FILENAME_FALLBACK,
   createBlankProject,
   normalizeProjectFilename,
   parseProject,
+  parseProjectByFormat,
   serializeProject,
   suggestProjectFilename,
 } from './projectFile';
+import { canonicalize, serializeOdem } from './projectFormat';
 
 function sampleProject(): ModelDocument {
   return {
@@ -183,65 +187,141 @@ describe('createBlankProject', () => {
   it('可指定工程名称，suggestProjectFilename 生成安全文件名', () => {
     const project = createBlankProject('新建/测试: v1');
     expect(project.name).toBe('新建/测试: v1');
-    expect(suggestProjectFilename(project)).toBe('新建_测试_ v1.json');
+    expect(suggestProjectFilename(project)).toBe('新建_测试_ v1.odem');
   });
 });
 
 describe('projectFile 文件名生成', () => {
-  it('基于模型名称生成 .json 文件名，并清理非法字符', () => {
+  it('基于模型名称生成 .odem 文件名，并清理非法字符', () => {
     const filename = suggestProjectFilename({
       name: 'a/b\\c:d*e?f"g<h>i|j',
       id: 'mdl_1',
     });
-    expect(filename).toBe('a_b_c_d_e_f_g_h_i_j.json');
-    expect(filename.endsWith('.json')).toBe(true);
+    expect(filename).toBe('a_b_c_d_e_f_g_h_i_j.odem');
+    expect(filename.endsWith(ODEM_FILE_EXTENSION)).toBe(true);
     expect(filename).not.toMatch(/[<>:"/\\|?*]/);
+  });
+
+  it('可指定目标后缀 .json 以兼容旧格式导出', () => {
+    expect(suggestProjectFilename({ name: 'demo', id: 'mdl_1' }, '.json')).toBe('demo.json');
+    expect(suggestProjectFilename({ name: 'demo.odem', id: 'mdl_1' }, '.json')).toBe('demo.json');
   });
 
   it('名称包含空格/中文与斜杠时保留可读内容并压缩空白', () => {
     expect(suggestProjectFilename({ name: '  单摆 / 反馈   模型  ', id: 'mdl_x' })).toBe(
-      '单摆 _ 反馈 模型.json',
+      '单摆 _ 反馈 模型.odem',
     );
   });
 
   it('去除首尾点号与空格，规避 Windows 保留设备名', () => {
-    expect(suggestProjectFilename({ name: 'demo... ', id: 'ignored' })).toBe('demo.json');
-    expect(suggestProjectFilename({ name: 'CON', id: 'ignored' })).toBe('_CON.json');
+    expect(suggestProjectFilename({ name: 'demo... ', id: 'ignored' })).toBe('demo.odem');
+    expect(suggestProjectFilename({ name: 'CON', id: 'ignored' })).toBe('_CON.odem');
   });
 
   it('名称为空时回退 id，二者皆空时回退默认主体', () => {
     expect(suggestProjectFilename({ name: '   ', id: 'mdl:fallback/1' })).toBe(
-      'mdl_fallback_1.json',
+      'mdl_fallback_1.odem',
     );
     expect(suggestProjectFilename({ name: '', id: '' })).toBe(
-      `${PROJECT_FILENAME_FALLBACK}.json`,
+      `${PROJECT_FILENAME_FALLBACK}.odem`,
     );
     expect(suggestProjectFilename({} as { name?: unknown; id?: unknown })).toBe(
-      `${PROJECT_FILENAME_FALLBACK}.json`,
+      `${PROJECT_FILENAME_FALLBACK}.odem`,
     );
   });
 
-  it('示例模型文件名安全且以 .json 结尾', () => {
+  it('示例模型文件名安全且以 .odem 结尾', () => {
     const filename = suggestProjectFilename({
       name: '小幅度单摆示例（显式 sin 块 + 1/s 反馈）',
       id: 'mdl_demo_small_pendulum',
     });
-    expect(filename).toBe('小幅度单摆示例（显式 sin 块 + 1_s 反馈）.json');
+    expect(filename).toBe('小幅度单摆示例（显式 sin 块 + 1_s 反馈）.odem');
     expect(filename).not.toMatch(/[<>:"/\\|?*]/);
   });
 });
 
 describe('normalizeProjectFilename', () => {
-  it('允许带或不带 .json 后缀，去掉重复后缀并统一为 .json', () => {
-    expect(normalizeProjectFilename('demo')).toBe('demo.json');
-    expect(normalizeProjectFilename('demo.JSON')).toBe('demo.json');
-    expect(normalizeProjectFilename('  demo.json.json  ')).toBe('demo.json');
+  it('默认统一为 .odem，剥离 .json / .odem 及重复后缀且不产生 .odem.json', () => {
+    expect(normalizeProjectFilename('demo')).toBe('demo.odem');
+    expect(normalizeProjectFilename('demo.odem')).toBe('demo.odem');
+    expect(normalizeProjectFilename('demo.ODEM')).toBe('demo.odem');
+    expect(normalizeProjectFilename('demo.JSON')).toBe('demo.odem');
+    expect(normalizeProjectFilename('  demo.json.json  ')).toBe('demo.odem');
+    expect(normalizeProjectFilename('  demo.odem.json  ')).toBe('demo.odem');
+    expect(normalizeProjectFilename('  demo.json.odem  ')).toBe('demo.odem');
+    expect(normalizeProjectFilename('demo.odem.odem')).toBe('demo.odem');
+  });
+
+  it('可指定 .json 目标后缀，旧 .json 文件名原样保留', () => {
+    expect(normalizeProjectFilename('demo', '.json')).toBe('demo.json');
+    expect(normalizeProjectFilename('demo.odem', '.json')).toBe('demo.json');
+    expect(normalizeProjectFilename('demo.JSON', '.json')).toBe('demo.json');
+    expect(normalizeProjectFilename('demo.json.json', '.json')).toBe('demo.json');
   });
 
   it('清理非法字符与 Windows 保留名，空输入回退默认文件名', () => {
-    expect(normalizeProjectFilename('单摆/模型: v1.json')).toBe('单摆_模型_ v1.json');
-    expect(normalizeProjectFilename('CON.json')).toBe('_CON.json');
-    expect(normalizeProjectFilename('   .json  ')).toBe(`${PROJECT_FILENAME_FALLBACK}.json`);
-    expect(normalizeProjectFilename(undefined)).toBe(`${PROJECT_FILENAME_FALLBACK}.json`);
+    expect(normalizeProjectFilename('单摆/模型: v1.json')).toBe('单摆_模型_ v1.odem');
+    expect(normalizeProjectFilename('单摆/模型: v1.json', '.json')).toBe('单摆_模型_ v1.json');
+    expect(normalizeProjectFilename('CON.json')).toBe('_CON.odem');
+    expect(normalizeProjectFilename('CON.json', '.json')).toBe('_CON.json');
+    expect(normalizeProjectFilename('   .json  ')).toBe(`${PROJECT_FILENAME_FALLBACK}.odem`);
+    expect(normalizeProjectFilename(undefined)).toBe(`${PROJECT_FILENAME_FALLBACK}.odem`);
+  });
+});
+
+describe('parseProjectByFormat 按顶层 format 分派', () => {
+  it('format="odem-1" 走 parseOdem，往返等价', () => {
+    const project = sampleProject();
+    const parsed = parseProjectByFormat(serializeOdem(project));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.warnings).toBeUndefined();
+    expect(canonicalize(parsed.document)).toEqual(canonicalize(project));
+  });
+
+  it('无 format 走 parseProject，兼容旧 .json 工程', () => {
+    const project = sampleProject();
+    const parsed = parseProjectByFormat(JSON.stringify(project, null, 2));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.document).toEqual(project);
+  });
+
+  it('未知 format 返回含「格式版本」的中文错误，不静默按旧格式解析', () => {
+    const project = sampleProject();
+    for (const format of ['odem-2', 'unknown', 42, null]) {
+      const parsed = parseProjectByFormat(
+        JSON.stringify({ format, ...project }),
+      );
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) expect(parsed.error).toContain('格式版本');
+    }
+  });
+
+  it('非法 JSON / 空内容与 parseProject 口径一致；透传 parseOdem 告警', () => {
+    expect(parseProjectByFormat('{').ok).toBe(false);
+    expect(parseProjectByFormat('  ').ok).toBe(false);
+    expect(ODEM_FORMAT).toBe('odem-1');
+
+    const odemText = serializeOdem(sampleProject());
+    const raw = JSON.parse(odemText) as {
+      semantic: {
+        blocks: Array<{
+          id: string;
+          in?: Array<Record<string, unknown>>;
+          out?: Array<Record<string, unknown>>;
+        }>;
+      };
+    };
+    const sourceBlock = raw.semantic.blocks.find((block) => block.out && block.out.length > 0)!;
+    const outRow = sourceBlock.out![0];
+    const targetBlock = raw.semantic.blocks.find((block) => block.id === outRow.tb)!;
+    targetBlock.in![0].fp = 'changed_port';
+    const parsed = parseProjectByFormat(JSON.stringify(raw));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.warnings?.length).toBe(1);
+      expect(parsed.warnings?.[0]).toContain('out');
+    }
   });
 });
