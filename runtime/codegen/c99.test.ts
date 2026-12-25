@@ -15,7 +15,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { COMPILER_VERSION } from '@ode/contracts';
-import type { ComputePlan, ExecutablePlan } from '@ode/contracts';
+import type { ComputePlan, ExecutablePlan, Semantic } from '@ode/contracts';
+import { compile } from '../../packages/compiler/src/index';
 import {
   applyCodegenTemplate,
   getFunctionSpec,
@@ -672,6 +673,158 @@ describe('T13 主机编译', () => {
       const result = spawnSync(compiler.cmd, args, { cwd: dir, encoding: 'utf8' });
       expect(result.error).toBeUndefined();
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('T4 整模型 C99 使能守卫', () => {
+  const enabledSemantic: Semantic = {
+    blocks: [
+      { id: 'en_src', type: 'Constant', params: { value: 1 } },
+      { id: 'u_src', type: 'Constant', params: { value: 3 } },
+      { id: 'sub1', type: 'Subsystem', params: { definition: 'def_en' } },
+      { id: 'obs_y', type: 'Observer', params: { name: 'y' } },
+    ],
+    lines: [
+      { id: 'l_en', from: { block: 'en_src', port: 'y' }, to: { block: 'sub1', port: 'en' } },
+      { id: 'l_u', from: { block: 'u_src', port: 'y' }, to: { block: 'sub1', port: 'u' } },
+      { id: 'l_y', from: { block: 'sub1', port: 'y_out' }, to: { block: 'obs_y', port: 'u' } },
+    ],
+    boundaries: { inputs: [], constants: {} },
+    config: { solver: { type: 'fixed-step-euler', h: 0.01, stop: 1 } },
+    subsystems: {
+      def_en: {
+        enable: { statesWhenEnabling: 'reset', disabledOutput: 'reset', initialOutput: 2.5 },
+        blocks: [
+          { id: 'in_u', type: 'Inport', params: { name: 'u', dtype: 'float64' } },
+          { id: 'd1', type: 'UnitDelay', params: { ts: 0.01, x0: 1.25, dtype: 'float64' } },
+          { id: 'out_y', type: 'Outport', params: { name: 'y_out' } },
+        ],
+        lines: [
+          { id: 's1', from: { block: 'in_u', port: 'y' }, to: { block: 'd1', port: 'u' } },
+          { id: 's2', from: { block: 'd1', port: 'y' }, to: { block: 'out_y', port: 'u' } },
+        ],
+      },
+    },
+  };
+
+  it('编译含使能子系统的模型并发射活动位、激活重置、受控包裹与禁用复位', () => {
+    const compiled = compile(enabledSemantic);
+    expect(compiled.diagnostics.filter((d) => d.severity === 'error')).toEqual([]);
+    const exec = compiled.executable;
+    expect(exec?.guards?.length).toBe(1);
+    const guard = exec!.guards![0]!;
+    expect(guard.instanceId).toBe('sub1');
+    expect(guard.statesWhenEnabling).toBe('reset');
+    expect(guard.disabledOutput).toBe('reset');
+    const result = generateC99(exec!);
+    expect(result.invariantIssues).toEqual([]);
+    expect(result.header).toContain('#include <stdbool.h>');
+    expect(result.header).toContain('bool g_sub1_active;');
+    expect(result.header).toContain('bool g_sub1_prev_active;');
+    expect(result.source).toContain('s->g_sub1_active = false;');
+    expect(result.source).toContain('s->g_sub1_prev_active = false;');
+    expect(result.source).toMatch(/bool g_sub1_active = \(.* > 0\);/);
+    expect(result.source).toContain('if (g_sub1_active && !s->g_sub1_prev_active) {');
+    expect(result.source).toContain('if (g_sub1_active) {');
+    expect(result.source).toMatch(/real_t g_sub1_out_y_out = 2\.5;/);
+    expect(result.source).toContain('s->g_sub1_prev_active = g_sub1_active;');
+    expect(result.source).toContain('s->g_sub1_active = g_sub1_active;');
+    expect(checkCodegenOrder(result.code)).toEqual([]);
+    if (compiler) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't4-guard-c99-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'model.c'), result.source, 'utf8');
+        fs.writeFileSync(path.join(dir, 'model.h'), result.header, 'utf8');
+        const args = compiler.kind === 'msvc'
+          ? ['/std:c11', '/W4', '/WX', '/c', 'model.c']
+          : ['-std=c99', '-Wall', '-Werror', '-ffp-contract=off', '-c', 'model.c', '-o', 'model.o'];
+        const compiledC = spawnSync(compiler.cmd, args, { cwd: dir, encoding: 'utf8' });
+        expect(compiledC.error).toBeUndefined();
+        expect(compiledC.status, `${compiledC.stdout}\n${compiledC.stderr}`).toBe(0);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('禁用步输出复位与激活重置在主机执行下符合语义', () => {
+    const guardPlan: ComputePlan = {
+      partition: 'discrete',
+      period: 'T_min',
+      rateGroups: [{ period: 'T_min', k: 1, m: 1 }],
+      flow: { unrolled: true, warnings: [] },
+      sources: [
+        { slot: 0, kind: 'unitdelay-state', id: 'sub1/d1:y', name: 'y' },
+        { slot: 1, kind: 'input', id: 'en', name: 'en' },
+      ],
+      nodes: [
+        { id: 'n1', op: 'identity', in: [1], out: 2, blockId: 'sub1/d1', guard: '\u0000sub1' },
+      ],
+      slots: 3,
+      outputs: [{ name: 'y', slot: 0 }],
+      sinks: [{ name: 'sub1/d1.next', slot: 2, kind: 'unitdelay', blockId: 'sub1/d1' }],
+      constants: {},
+      guards: [{
+        instanceId: 'sub1',
+        parentGuard: '',
+        guard: '\u0000sub1',
+        enableSource: { block: 'en', port: 'y' },
+        statesWhenEnabling: 'reset',
+        disabledOutput: 'reset',
+        initialOutput: 2.5,
+        outportSources: [{ name: 'y_out', source: { block: 'sub1/d1', port: 'y' }, initialOutput: 2.5 }],
+      }],
+    };
+    const exec: Partial<ExecutablePlan> = {
+      stateLayout: {
+        continuous: [],
+        discrete: [{ id: 'sub1/d1:y', index: 0, blockId: 'sub1/d1', slot: 0 }],
+        zoh: [],
+      },
+      initialValues: { 'sub1/d1:y': 1.25 },
+      tick: { rateGroups: [{ period: 'T_min', k: 1 }] },
+      inputSources: { en: { name: 'en' } },
+    };
+    const generated = generateC99(guardPlan, exec);
+    expect(generated.invariantIssues).toEqual([]);
+    if (!compiler) return;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't4-c99-run-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'model.c'), generated.source, 'utf8');
+      fs.writeFileSync(path.join(dir, 'model.h'), generated.header, 'utf8');
+      const mainC = [
+        '#include "model.h"',
+        '#include <stdio.h>',
+        'int main(void) {',
+        '  ModelState s; ModelIn in; ModelOut out; int k;',
+        '  double en[4] = {0, 1, 0, 1};',
+        '  model_init(&s, &in);',
+        '  for (k = 0; k < 4; ++k) {',
+        '    in.en = en[k];',
+        '    model_step(&s, &in, &out);',
+        '    printf("%.17g %.17g\\n", out.y, s.x_d[0]);',
+        '  }',
+        '  return 0;',
+        '}',
+      ].join('\n');
+      const exe = process.platform === 'win32' ? 'run_guard.exe' : 'run_guard';
+      const linkArgs = compiler.kind === 'msvc'
+        ? ['/std:c11', '/W4', '/WX', `/Fe:${exe}`, 'main.c', 'model.c']
+        : ['-std=c99', '-Wall', '-Werror', `-o`, exe, 'main.c', 'model.c', '-lm'];
+      fs.writeFileSync(path.join(dir, 'main.c'), mainC, 'utf8');
+      const linked = spawnSync(compiler.cmd, linkArgs, { cwd: dir, encoding: 'utf8' });
+      expect(linked.status, `${linked.stdout}\n${linked.stderr}`).toBe(0);
+      const run = spawnSync(path.join(dir, exe), [], { cwd: dir, encoding: 'utf8' });
+      expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+      const rows = run.stdout.trim().split('\n').map((line) => line.split(' ').map(Number));
+      // 禁用步输出 2.5 且状态保持；激活首步先置回 x0=1.25 再将 en=1 写回状态
+      expect(rows[0]).toEqual([2.5, 1.25]);
+      expect(rows[1]).toEqual([1.25, 1]);
+      expect(rows[2]).toEqual([2.5, 1]);
+      expect(rows[3]).toEqual([1.25, 1]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -34,7 +34,7 @@ import {
 } from '../../contracts/src/index';
 import { compilerRegistry } from '../../blockspecs/src/index';
 import { validate } from './validate';
-import { expandSubsystems } from './expandSubsystems';
+import { expandSubsystems, type GuardDecl } from './expandSubsystems';
 import { flatten } from './flatten';
 import { elaborateBody } from './body/index';
 import { inferRates } from './rates';
@@ -94,6 +94,9 @@ function appendDiagnostics(target: Diagnostic[], incoming: readonly Diagnostic[]
   }
 }
 
+/** T3 在 plan.ts 消费 guards；本模块本地扩展 PlanGraphExtras，不改 plan.ts */
+type PlanGraphExtrasWithGuards = PlanGraphExtras & { guards?: GuardDecl[] };
+
 /**
  * T08 的 `Elaborated` 未冻结常量表 / 输出 / 探针 / solver 配置等字段，
  * 用其导出的 `PlanGraphExtras` 可选扩展补齐；缺失时全部有确定性回退。
@@ -102,7 +105,8 @@ function planGraphExtras(
   flat: FlattenedModel,
   graph: Elaborated,
   bodies: Readonly<Record<string, FunctionBodyIR>>,
-): PlanGraphExtras {
+  expandedGuards?: readonly GuardDecl[],
+): PlanGraphExtrasWithGuards {
   const boundaries = flat.boundaries;
   const constants: Record<string, number> = {
     ...(boundaries?.constants ?? {}),
@@ -166,7 +170,21 @@ function planGraphExtras(
     ...(flat.signalStores && flat.signalStores.length > 0
       ? { signalStores: flat.signalStores.map((store) => ({ ...store, readBlockIds: [...store.readBlockIds] })) }
       : {}),
+    ...(expandedGuards && expandedGuards.length > 0
+      ? {
+          guardEnableRoots: expandedGuards.flatMap((guard) => [
+            { id: guard.enableSource.block, port: guard.enableSource.port },
+            ...(flat.guards ?? []).flatMap((resolved) => [
+              { id: resolved.enableSource.block, port: resolved.enableSource.port },
+              ...(resolved.outportSources ?? []).map((src) => ({ id: src.source.block, port: src.source.port })),
+            ]),
+          ]),
+        }
+      : {}),
     ...(Object.keys(constantParamRefs).length > 0 ? { constantParamRefs } : {}),
+    ...((flat as FlattenedModel & { guards?: GuardDecl[] }).guards?.length
+      ? { guards: (flat as FlattenedModel & { guards?: GuardDecl[] }).guards }
+      : {}),
   };
 }
 
@@ -249,7 +267,7 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   if (!g.ok || hasErrors(g.diagnostics) || g.graph === undefined) return failed();
 
   // 3b. 常量折叠 / CSE / 死节点消除（在已构造的图上执行，不改变警告与诊断）
-  const withExtras: Elaborated = { ...g.graph, ...planGraphExtras(flat, g.graph, b.bodies) };
+  const withExtras: Elaborated = { ...g.graph, ...planGraphExtras(flat, g.graph, b.bodies, x.expanded.guards) };
   const o = optimize(withExtras, typed ? { skipConstantFold: true, skipCse: true } : {});
   appendDiagnostics(diagnostics, o.diagnostics);
 
@@ -278,6 +296,21 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
     cacheKey: key,
     fromCache: false,
   };
+  // 9c. 透传 GuardDecl 至计划/可执行产物（仅存在 enable 时附加，无回归影响）
+  const guards = (flat as FlattenedModel & { guards?: GuardDecl[] }).guards;
+  if (guards && guards.length > 0) {
+    const cloned = guards.map((decl) => ({
+      ...decl,
+      enableSource: { ...decl.enableSource },
+      outportSources: decl.outportSources.map((entry) => ({ ...entry, source: { ...entry.source } })),
+    }));
+    (result.executable as typeof result.executable & { guards?: GuardDecl[] }).guards = cloned;
+    if (result.plans) {
+      for (const plan of [result.plans.discrete, result.plans.continuous]) {
+        (plan as typeof plan & { guards?: GuardDecl[] }).guards = cloned;
+      }
+    }
+  }
   // 10. 产物缓存：只缓存成功产物，命中直接返回同一份 ComputePlan / ExecutablePlan
   if (cache !== undefined) cacheCompilation(cache, key, result);
   return result;

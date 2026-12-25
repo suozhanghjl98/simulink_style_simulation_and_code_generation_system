@@ -363,3 +363,60 @@ describe('semanticHash（compiler 侧，基于规范化结果）', () => {
     expect(semanticCacheKey(baseSemantic)).toBe(`${semanticHash(baseSemantic)}:${COMPILER_VERSION}`);
   });
 });
+
+describe('validate：使能子系统 E_ENABLE_PORT', () => {
+  function makeEnabled(enable: unknown): Semantic {
+    return {
+      blocks: [
+        { id: 'src', type: 'Compute', params: { expr: 'x' } },
+        { id: 'sub', type: 'Subsystem', params: { definition: 'd1' } },
+      ],
+      lines: [{ id: 'r_en', from: { block: 'src', port: 'y' }, to: { block: 'sub', port: 'en' } }],
+      boundaries: { inputs: [{ name: 'u', type: 'real' }], constants: {} },
+      config: { solver: { type: 'fixed-step-euler', h: 0.01 } },
+      subsystems: {
+        d1: {
+          enable,
+          blocks: [
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+            { id: 'o1', type: 'Outport', params: { name: 'y_out', disabledOutput: 'hold', initialOutput: 0 } },
+          ],
+          lines: [],
+        },
+      },
+    } as unknown as Semantic;
+  }
+
+  it('合法 enable 配置通过并保留至 normalized.subsystems', () => {
+    const result = validate(makeEnabled({ portName: 'en', statesWhenEnabling: 'reset' }), mockRegistry);
+    expect(result.ok).toBe(true);
+    expect(result.normalized?.subsystems?.d1.enable).toEqual({ portName: 'en', statesWhenEnabling: 'reset' });
+  });
+
+  it('端口名冲突、非法策略与非法 Outport 参数报 E_ENABLE_PORT', () => {
+    const conflict = validate(makeEnabled({ portName: 'in1' }), mockRegistry);
+    expect(conflict.ok).toBe(false);
+    expect(findCode(conflict.diagnostics, 'E_ENABLE_PORT')?.path).toBe('/semantic/subsystems/d1/enable/portName');
+
+    const badState = validate(makeEnabled({ statesWhenEnabling: 'held' }), mockRegistry);
+    expect(findCode(badState.diagnostics, 'E_ENABLE_PORT')?.path).toBe('/semantic/subsystems/d1/enable/statesWhenEnabling');
+
+    const badInit = validate(makeEnabled({ initialOutput: Number.NaN }), mockRegistry);
+    expect(findCode(badInit.diagnostics, 'E_ENABLE_PORT')?.path).toBe('/semantic/subsystems/d1/enable/initialOutput');
+
+    const s = makeEnabled({});
+    (s.subsystems!.d1.blocks[1].params as Record<string, unknown>).disabledOutput = 'invalid';
+    const badOut = validate(s, mockRegistry);
+    expect(findCode(badOut.diagnostics, 'E_ENABLE_PORT')?.path).toBe('/semantic/subsystems/d1/blocks/1/params/disabledOutput');
+  });
+
+  it('使能端口连线为 0 或多条时阻断编译', () => {
+    const s0 = makeEnabled({});
+    s0.lines = [];
+    expect(findCode(validate(s0, mockRegistry).diagnostics, 'E_ENABLE_PORT')?.message).toContain('当前 0 条');
+
+    const s2 = makeEnabled({});
+    s2.lines.push({ id: 'r_en_2', from: { block: 'src', port: 'y' }, to: { block: 'sub', port: 'en' } });
+    expect(findCode(validate(s2, mockRegistry).diagnostics, 'E_ENABLE_PORT')?.message).toContain('当前 2 条');
+  });
+});

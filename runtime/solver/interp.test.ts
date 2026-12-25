@@ -5,7 +5,7 @@
  * 直线语句 / 定界循环 / W_DYNAMIC_FLOW 通用循环节点、T07 lit: 字面量。
  */
 import { describe, expect, it } from 'vitest';
-import type { ComputePlan, PlanNode, Sink, Source, StateSnapshot } from '@ode/contracts';
+import type { ComputePlan, GuardDecl, PlanNode, Sink, Source, StateLayout, StateSnapshot } from '@ode/contracts';
 import { functionRegistry, getFunctionSpec } from '../../packages/blockspecs/src/index';
 import {
   INTERP_EXECUTION_ORDER,
@@ -18,6 +18,7 @@ import {
   makeEval,
   type InterpPlanNode,
 } from './interp';
+import { guardMetaOf } from './state';
 
 function basePlan(): ComputePlan {
   return {
@@ -334,5 +335,167 @@ describe('T10 语句 / 循环节点与操作数编码', () => {
     expect(interp.writeBack(snap, writes).discrete).toEqual([0.5]);
     expect(snap.discrete).toEqual([1.25]);
     expect(bytes(slots)).toBe(bytes(interp.eval(snap, 0, INPUTS) as Float64Array));
+  });
+});
+
+/* ---------------------------- 使能子系统守卫语义 ---------------------------- */
+
+const GUARD = '\u0000sub';
+
+function guardDecl(overrides: Partial<GuardDecl> = {}): GuardDecl {
+  return {
+    instanceId: 'sub',
+    parentGuard: '',
+    guard: GUARD,
+    enableSource: { block: 'en', port: 'y' },
+    statesWhenEnabling: 'hold',
+    disabledOutput: 'hold',
+    initialOutput: 0,
+    outportSources: [],
+    ...overrides,
+  };
+}
+
+function guardedPlan(): ComputePlan {
+  return {
+    partition: 'discrete',
+    period: 'T_min',
+    rateGroups: [{ period: 'T_min', k: 1, m: 1 }],
+    flow: { unrolled: true, warnings: [] },
+    sources: [
+      { slot: 0, kind: 'input', id: 'en', name: 'en' },
+      { slot: 1, kind: 'input', id: 'u', name: 'u' },
+      { slot: 2, kind: 'unitdelay-state', id: 'sub/d1', name: 'y' },
+    ],
+    nodes: [
+      { id: 'n0', op: 'add', in: [2, 1], out: 3, blockId: 'sub/add', guard: GUARD },
+      { id: 'n1', op: 'identity', in: [3], out: 4, blockId: 'sub/out', guard: GUARD },
+      { id: 'n2', op: 'identity', in: [1], out: 5 },
+    ],
+    slots: 6,
+    outputs: [{ name: 'sub/y', slot: 4 }, { name: 'u', slot: 5 }],
+    sinks: [{ name: 'sub/d1.next', slot: 3, kind: 'unitdelay', blockId: 'sub/d1', guard: GUARD } as Sink & { guard?: string }],
+    constants: {},
+    guards: [guardDecl()],
+  };
+}
+
+const GUARD_LAYOUT: StateLayout = {
+  continuous: [],
+  discrete: [{ id: 'sub/d1', blockId: 'sub/d1', index: 0, slot: 2 }],
+  zoh: [],
+};
+
+describe('使能子系统：解释执行器守卫语义', () => {
+  it('禁用步跳过受控节点与 sink 写回；hold 输出与上拍 v[]；步末提交 prevActive', () => {
+    const interp = createInterpreter(guardedPlan(), { stateLayout: GUARD_LAYOUT, initialValues: { 'sub/d1': 7 } });
+    let snap: StateSnapshot = { continuous: [], discrete: [9], zoh: [] };
+
+    const s1 = interp.step(snap, 0, { en: 0, u: 1 });
+    expect(s1.outputs).toEqual({ 'sub/y': 0, u: 1 });
+    expect(s1.sinkWrites).toEqual([]);
+    expect(s1.state.discrete).toEqual([9]);
+    expect(guardMetaOf(s1.slots)?.guardActive).toEqual({ [GUARD]: false });
+    expect((s1.state as { guardPrevActive?: Record<string, boolean> }).guardPrevActive)
+      .toEqual({ [GUARD]: false });
+    snap = s1.state;
+
+    const s2 = interp.step(snap, 1, { en: 1, u: 2 });
+    expect(s2.outputs).toEqual({ 'sub/y': 11, u: 2 });
+    expect(s2.sinkWrites.map((w) => w.value)).toEqual([11]);
+    expect(s2.state.discrete).toEqual([11]);
+    expect(guardMetaOf(s2.slots)?.guardActive).toEqual({ [GUARD]: true });
+    snap = s2.state;
+
+    // 再次禁用：跳过 n0/n1 与 sink，sub/y 保持上拍 11
+    const s3 = interp.step(snap, 2, { en: 0, u: 100 });
+    expect(s3.outputs).toEqual({ 'sub/y': 11, u: 100 });
+    expect(s3.sinkWrites).toEqual([]);
+    expect(s3.state.discrete).toEqual([11]);
+    expect(snap.discrete).toEqual([11]); // 输入快照不被污染
+    expect((s3.state as { guardPrevSlots?: readonly number[] }).guardPrevSlots?.[4]).toBe(11);
+  });
+
+  it('statesWhenEnabling=reset 在上升沿重置 x0；disabledOutput=reset 在禁用步写 initialOutput', () => {
+    const plan = guardedPlan();
+    plan.guards = [guardDecl({
+      statesWhenEnabling: 'reset',
+      disabledOutput: 'reset',
+      initialOutput: -5,
+      outportSources: [{ name: 'y', source: { block: 'sub/out', port: 'y' }, initialOutput: -5 }],
+    })];
+    const interp = createInterpreter(plan, { stateLayout: GUARD_LAYOUT, initialValues: { 'sub/d1': 7 } });
+    let snap: StateSnapshot = { continuous: [], discrete: [42], zoh: [] };
+
+    // 首次激活：d1 由 42 重置为 x0=7，再计算 7+0=7
+    const s1 = interp.step(snap, 0, { en: 1, u: 0 });
+    expect(guardMetaOf(s1.slots)?.guardResets).toEqual([
+      { group: 'discrete', index: 0, value: 7, slot: 2 },
+    ]);
+    expect(s1.outputs).toEqual({ 'sub/y': 7, u: 0 });
+    expect(s1.state.discrete).toEqual([7]);
+    snap = s1.state;
+
+    // 禁用步：受控节点跳过，输出回到 initialOutput=-5，状态保持 7
+    const s2 = interp.step(snap, 1, { en: 0, u: 100 });
+    expect(s2.outputs).toEqual({ 'sub/y': -5, u: 100 });
+    expect(s2.sinkWrites).toEqual([]);
+    expect(s2.state.discrete).toEqual([7]);
+    expect(guardMetaOf(s2.slots)?.guardActive).toEqual({ [GUARD]: false });
+    snap = s2.state;
+
+    // 再次激活：人为改动状态为 99，验证上升沿再次重置为 7
+    const s3 = interp.step({ ...snap, discrete: [99] }, 2, { en: 1, u: 0 });
+    expect(s3.outputs).toEqual({ 'sub/y': 7, u: 0 });
+    expect(s3.state.discrete).toEqual([7]);
+  });
+
+  it('父守卫非活动时子守卫自动非活动，并使能依赖受控块时给出 E_ENABLE_DEPENDENCY 诊断', () => {
+    const inner = '\u0000sub\u0000inner';
+    const other = '\u0000other';
+    const plan: ComputePlan & { guardBindings?: Array<{ guard: string; enable?: number }> } = {
+      partition: 'discrete',
+      period: 'T_min',
+      rateGroups: [{ period: 'T_min', k: 1, m: 1 }],
+      flow: { unrolled: true, warnings: [] },
+      sources: [
+        { slot: 0, kind: 'input', id: 'en', name: 'en' },
+        { slot: 1, kind: 'input', id: 'otherEn', name: 'otherEn' },
+        { slot: 2, kind: 'input', id: 'flag', name: 'flag' },
+      ],
+      nodes: [
+        { id: 'n0', op: 'identity', in: [2], out: 3, blockId: 'other/mid', guard: other },
+        { id: 'n1', op: 'identity', in: [3], out: 4, blockId: 'sub/inner/y', guard: inner },
+        { id: 'n2', op: 'identity', in: [0], out: 5 },
+      ],
+      slots: 6,
+      outputs: [{ name: 'sub/inner/y', slot: 4 }],
+      sinks: [],
+      constants: {},
+      guards: [
+        guardDecl(),
+        guardDecl({ instanceId: 'other', guard: other, enableSource: { block: 'otherEn', port: 'y' } }),
+        guardDecl({
+          instanceId: 'inner', parentGuard: GUARD, guard: inner,
+          enableSource: { block: 'other/mid', port: 'y' },
+        }),
+      ],
+      guardBindings: [{ guard: inner, enable: 3 }],
+    };
+    const interp = createInterpreter(plan, { stateLayout: { continuous: [], discrete: [], zoh: [] } });
+    const snap: StateSnapshot = { continuous: [], discrete: [], zoh: [] };
+    // en=0 → 父守卫非活动 → 子守卫必然非活动
+    const s0 = interp.step(snap, 0, { en: 0, otherEn: 1, flag: 1 });
+    expect(guardMetaOf(s0.slots)?.guardActive?.[inner]).toBe(false);
+
+    // en=1、otherEn=0 → n0 被跳过，子守卫的使能源来自受控块 → 诊断 E_ENABLE_DEPENDENCY
+    const s1 = interp.step(snap, 1, { en: 1, otherEn: 0, flag: 1 });
+    expect(guardMetaOf(s1.slots)?.guardActive).toEqual({ [GUARD]: true, [other]: false, [inner]: false });
+    expect(s1.guardDiagnostics?.some((d) => d.includes('E_ENABLE_DEPENDENCY'))).toBe(true);
+
+    // otherEn=1 → n0 产出 1，子守卫随之活动
+    const s2 = interp.step(snap, 2, { en: 1, otherEn: 1, flag: 1 });
+    expect(guardMetaOf(s2.slots)?.guardActive?.[inner]).toBe(true);
+    expect(s2.outputs).toEqual({ 'sub/inner/y': 1 });
   });
 });

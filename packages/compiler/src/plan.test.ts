@@ -8,10 +8,13 @@ import { FUNCTION_SPEC_IDS } from '../../blockspecs/src/functions';
 import type {
   Edge,
   Elaborated,
+  GuardDecl,
   OpNode,
   RateInfo,
+  Semantic,
   StateNode,
 } from '@ode/contracts';
+import { compile } from './index';
 import {
   computeLastUse,
   executionSequence,
@@ -512,5 +515,93 @@ describe('R1 GAP-04 探针 edge.id → slot 与分区元数据', () => {
     expect(continuous?.slot).toBe(plans.continuous.nodes.find((n) => n.id === 'cc:op2')?.out);
     expect(continuous?.kind).toBe('continuous');
     expect((continuous as { partition?: string })?.partition).toBe('continuous');
+  });
+});
+
+describe('使能子系统：Guard 透传与节点归属', () => {
+  const decl: GuardDecl = {
+    instanceId: 'sub',
+    parentGuard: '',
+    guard: '\u0000sub',
+    enableSource: { block: 'sub/__enable_inport__', port: 'y' },
+    statesWhenEnabling: 'reset',
+    disabledOutput: 'reset',
+    initialOutput: 2.5,
+    outportSources: [{ name: 'y_out', source: { block: 'sub/g', port: 'y' }, initialOutput: 2.5 }],
+  };
+
+  it('makePlan 从 PlanGraphExtras.guards 透传并给受控节点标注 guard；无 guard 时不设置任何字段', () => {
+    const plain = makePlan(fixture() as Elaborated, RATE);
+    expect((plain.plans.discrete as { guards?: unknown }).guards).toBeUndefined();
+    expect((plain.plans.continuous as { guards?: unknown }).guards).toBeUndefined();
+    expect((plain.executable as { guards?: unknown }).guards).toBeUndefined();
+    expect(plain.plans.discrete.nodes.every((n) => (n as { guard?: string }).guard === undefined)).toBe(true);
+
+    const g = fixture();
+    g.F = g.F.map((f) => f.id === 'n1'
+      ? ({ ...f, blockId: 'sub/g', guard: '\u0000sub' } as OpNode)
+      : f);
+    (g as PlanGraph).guards = [decl];
+    const guarded = makePlan(g as Elaborated, RATE);
+    expect((guarded.plans.discrete as { guards?: GuardDecl[] }).guards).toEqual([decl]);
+    expect((guarded.plans.continuous as { guards?: GuardDecl[] }).guards).toEqual([decl]);
+    expect((guarded.executable as { guards?: GuardDecl[] }).guards).toEqual([decl]);
+    expect((guarded.plans.discrete.nodes.find((n) => n.id === 'n1') as { guard?: string })?.guard)
+      .toBe('\u0000sub');
+    expect((guarded.plans.discrete.nodes.find((n) => n.id === 'n0') as { guard?: string })?.guard)
+      .toBeUndefined();
+  });
+
+  it('真实编译链路：FlattenedNode.guard 传播到 PlanNode.guard 且 guarded 域不含根层节点', () => {
+    const semantic: Semantic = {
+      blocks: [
+        { id: 'en_src', type: 'Compute', params: { body: 'def f(en):\n    return en' } },
+        { id: 'u_src', type: 'Constant', params: { value: 2 } },
+        { id: 'sub', type: 'Subsystem', params: { definition: 'd1' } },
+        { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        { id: 'obs', type: 'Observer', params: { name: 'obs' } },
+        { id: 'obs_en', type: 'Observer', params: { name: 'obs_en' } },
+      ],
+      lines: [
+        { id: 'r_obs_en', from: { block: 'en_src', port: 'y' }, to: { block: 'obs_en', port: 'u' } },
+        { id: 'r_en', from: { block: 'en_src', port: 'y' }, to: { block: 'sub', port: 'en' } },
+        { id: 'r_in', from: { block: 'u_src', port: 'y' }, to: { block: 'sub', port: 'in1' } },
+        { id: 'r_out', from: { block: 'sub', port: 'y_out' }, to: { block: 'dst', port: 'u' } },
+        { id: 'r_obs', from: { block: 'dst', port: 'y' }, to: { block: 'obs', port: 'u' } },
+      ],
+      boundaries: { inputs: [{ name: 'en', type: 'real', default: 0, tunable: true }], constants: {}, outputs: [{ name: 'y' }] },
+      outputs: [{ name: 'y' }],
+      config: { solver: { type: 'fixed-step-euler', h: 0.01, stop: 0.1 } },
+      subsystems: {
+        d1: {
+          enable: { portName: 'en', statesWhenEnabling: 'reset', disabledOutput: 'reset', initialOutput: 2.5 },
+          blocks: [
+            { id: 'i1', type: 'Inport', params: { name: 'in1' } },
+            { id: 'z1', type: 'UnitDelay', params: { ts: 'default', x0: 0.25 } },
+            { id: 'g', type: 'Compute', params: { body: 'def f(u):\n    return add(u, 1)' } },
+            { id: 'o1', type: 'Outport', params: { name: 'y_out' } },
+          ],
+          lines: [
+            { id: 'l1', from: { block: 'i1', port: 'y' }, to: { block: 'z1', port: 'u' } },
+            { id: 'l2', from: { block: 'z1', port: 'y' }, to: { block: 'g', port: 'u' } },
+            { id: 'l3', from: { block: 'g', port: 'y' }, to: { block: 'o1', port: 'u' } },
+          ],
+        },
+      },
+    };
+    const r = compile(semantic, { cache: false });
+    expect(r.ok).toBe(true);
+    const plan = r.plans!.discrete;
+    const guards = (r.executable as { guards?: GuardDecl[] }).guards;
+    expect(guards).toHaveLength(1);
+    expect(guards![0].guard).toBe('\u0000sub');
+    expect((plan as { guards?: GuardDecl[] }).guards).toEqual(guards);
+    expect((r.plans!.continuous as { guards?: GuardDecl[] }).guards).toEqual(guards);
+    const guarded = plan.nodes.filter((n) => (n as { guard?: string }).guard === '\u0000sub');
+    expect(guarded.length).toBeGreaterThan(0);
+    expect(guarded.every((n) => n.blockId?.startsWith('sub/'))).toBe(true);
+    const bindings = (plan as { guardBindings?: Array<{ guard: string; enable?: number | string }> }).guardBindings;
+    expect(bindings?.[0]?.guard).toBe('\u0000sub');
+    expect(bindings?.[0]?.enable).toBe(1); // 优化器折叠 identity 后，使能信号落在边界输入 en 的固定源槽位 1
   });
 });

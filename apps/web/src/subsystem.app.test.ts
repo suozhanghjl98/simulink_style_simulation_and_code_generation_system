@@ -906,4 +906,48 @@ describe('模块设置精简（检查器）', () => {
     }
   });
 
+  it('Subsystem 检查器「使能端口」默认禁止；勾选后出现状态下拉并置顶画布使能输入，随撤销回显', async () => {
+    const { app, q, dispose } = await mountApp();
+    try {
+      await packZeta(app);
+      await select(app, ['Subsystem-1']);
+      const checkbox = q<HTMLInputElement>('[data-testid="subsystem-enable-checkbox"]');
+      const states = q<HTMLSelectElement>('[data-testid="subsystem-enable-states"]');
+      expect(checkbox).not.toBeNull();
+      expect(states).not.toBeNull();
+      expect(checkbox!.checked).toBe(false);
+      expect(q<HTMLElement>('[data-testid="subsystem-enable-config"]')?.hidden).toBe(true);
+      expect('enable' in app.store.getDocument().semantic.subsystems!['sub-1']).toBe(false);
+
+      // 勾选：默认 hold，画布 en 置顶于所有输入
+      await fireClick(checkbox);
+      expect(app.store.getDocument().semantic.subsystems!['sub-1'].enable).toEqual({
+        statesWhenEnabling: 'hold',
+      });
+      expect(checkbox!.checked).toBe(true);
+      expect(q<HTMLElement>('[data-testid="subsystem-enable-config"]')?.hidden).toBe(false);
+      expect(states!.value).toBe('hold');
+      expect(app.adapter.getCanvas().nodes.find((n) => n.id === 'Subsystem-1')!.ports[0]).toMatchObject({
+        name: 'en', direction: 'in', type: 'boolean', role: 'enable',
+      });
+
+      // 子配置改为 reset，再撤销/重做回显
+      await setSelectValue(states, 'reset');
+      expect(app.store.getDocument().semantic.subsystems!['sub-1'].enable?.statesWhenEnabling).toBe('reset');
+      await act(async () => { app.store.undo(); });
+      expect(states!.value).toBe('hold');
+      expect(app.store.getDocument().semantic.subsystems!['sub-1'].enable?.statesWhenEnabling).toBe('hold');
+      await act(async () => { app.store.redo(); });
+      expect(states!.value).toBe('reset');
+
+      // 取消勾选删除 enable 字段，回显同步
+      await fireClick(checkbox);
+      expect('enable' in app.store.getDocument().semantic.subsystems!['sub-1']).toBe(false);
+      expect(checkbox!.checked).toBe(false);
+      expect(q<HTMLElement>('[data-testid="subsystem-enable-config"]')?.hidden).toBe(true);
+      expect(app.adapter.getCanvas().nodes.find((n) => n.id === 'Subsystem-1')!.ports[0]?.name).toBe('in1');
+    } finally {
+      await dispose();
+    }
+  });
 });

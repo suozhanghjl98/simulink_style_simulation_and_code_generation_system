@@ -433,7 +433,10 @@ function externalOutputRefs(graph: Elaborated): Set<string> {
     probes?: ReadonlyArray<{ signal?: string; name?: string }>;
     observers?: ReadonlyArray<{ signal?: string; lineId?: string; name?: string }>;
     config?: { probes?: ReadonlyArray<{ signal?: string; name?: string }> };
+    /** 使能守卫的使能源与输出源端点：在死节点消除时视为外部观察者，避免使能信号被裁掉 */
+    guardEnableRoots?: ReadonlyArray<{ id: string; port?: string }>;
   };
+  for (const root of extended.guardEnableRoots ?? []) addEndpoint(root.id, root.port);
   const addName = (name: string): void => { refs.add(`s:${name}`); };
   const collectOutputs = (raw: typeof extended.outputs): void => {
     if (!raw) return;
@@ -509,6 +512,10 @@ function dcePass(
   }
   const outputRefs = externalOutputRefs(graph);
   const dynamicBlocks = dynamicFlowBlockIds(graph);
+  const guardRootBlocks = new Set(
+    (graph as Elaborated & { guardEnableRoots?: ReadonlyArray<{ id: string; port?: string }> })
+      .guardEnableRoots?.map((root) => root.id) ?? [],
+  );
   const producerOf = (edge: Edge): string | undefined =>
     endpointProducer(refIndex, edge.from.id, edge.from.port, edge.signal);
   const consumerOf = (edge: Edge): string | undefined =>
@@ -524,6 +531,8 @@ function dcePass(
     if (outputRefs.has(`s:${node.id}`)) live.add(node.id);
     if (node.blockId !== undefined && dynamicBlocks.has(node.blockId)) live.add(node.id);
     if (dynamicBlocks.has(node.id)) live.add(node.id);
+    // 使能守卫的使能源块必须保留在计划中，否则守卫判据在优化期被当作死代码消除
+    if (node.blockId !== undefined && guardRootBlocks.has(node.blockId)) live.add(node.id);
   }
   for (const edge of edges) {
     const producer = producerOf(edge);

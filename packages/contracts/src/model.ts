@@ -117,6 +117,41 @@ export interface LocalParameterDecl {
   external?: boolean;
 }
 
+/** 使能子系统的定义级声明（docs/13 §3.0 已裁定契约；缺省/不存在即禁止使能端口） */
+export interface EnableSpec {
+  /** 自动生成的使能输入端口名；默认 'en'；恒置于所有输入端口之前 */
+  portName?: string;
+  /** 禁用→使能时状态策略；默认 'hold'（Simulink held），可选 'reset' */
+  statesWhenEnabling?: 'hold' | 'reset';
+  /** 禁用步输出策略；默认 'hold'；'reset' 时回到 initialOutput */
+  disabledOutput?: 'hold' | 'reset';
+  /** 禁用/初始输出值；默认 0 */
+  initialOutput?: number;
+}
+
+/** 守卫键：从根到当前实例路径的 ID 以 '\u0000' 连接；'' 表示无条件 */
+export type GuardKey = string;
+
+/** 守卫声明：沿展平流水线透传的使能元数据 */
+export interface GuardDecl {
+  /** 使能实例 ID（展开后命名空间，如 'sub1' 或 'sub1/sub2'） */
+  instanceId: string;
+  /** 外层守卫键；根层为 '' */
+  parentGuard: GuardKey;
+  /** 本实例守卫键 = parentGuard + '\u0000' + instanceId */
+  guard: GuardKey;
+  /** 使能信号源（展开后端点；flatten 解析 Goto/From 别名后为最终源） */
+  enableSource: PortRef;
+  /** 禁用→使能时状态策略；默认 'hold' */
+  statesWhenEnabling: 'hold' | 'reset';
+  /** 禁用步输出策略；默认 'hold' */
+  disabledOutput: 'hold' | 'reset';
+  /** 禁用/初始输出值；默认 0 */
+  initialOutput: number;
+  /** 该实例 Outport 名 → 展平后作为该端口信号源的端点（供 disabledOutput='reset' 写回） */
+  outportSources: Array<{ name: string; source: PortRef; initialOutput: number }>;
+}
+
 export interface SubsystemDef {
   /** 显示名称（可选；缺省回退实例 ID） */
   name?: string;
@@ -126,6 +161,8 @@ export interface SubsystemDef {
    * 仅 external=true 的参数暴露到 Subsystem 实例检查器，由 params.parameterValues 给定数值。
    */
   parameters?: Record<string, LocalParameterDecl>;
+  /** 可选；缺省表示禁止使能端口（普通子模块，全部产物逐字段不变） */
+  enable?: EnableSpec;
   blocks: SemanticBlock[];
   lines: Line[];
 }
@@ -151,6 +188,8 @@ export interface Line {
   type?: ValueType;
   dimension?: number;
   signal?: string;
+  /** 守卫键；缺省即无条件 */
+  guard?: GuardKey;
 }
 
 /** 边界元素不是块（I2） */

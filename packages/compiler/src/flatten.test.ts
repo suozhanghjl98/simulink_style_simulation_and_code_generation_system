@@ -456,3 +456,43 @@ describe('flatten —— 纯函数与元数据', () => {
     expect(flattened?.nodes.every((n) => n.type !== 'Goto' && n.type !== 'From')).toBe(true);
   });
 });
+
+describe('flatten：GuardDecl 别名解析与节点守卫传播', () => {
+  it('enableSource / outportSources 沿 Goto-From 解析为最终源，guard 按 from 端点传播到节点', () => {
+    const normalized = ns(
+      [
+        block('c1', 'Constant', { value: 1 }),
+        block('g1', 'Goto', { tag: 'sig' }),
+        block('f1', 'From', { tag: 'sig' }),
+        block('d1', 'UnitDelay', { x0: 0 }),
+        block('sub/__enable_inport__', 'Inport', { name: 'en', dtype: 'bool' }),
+        block('sink', 'Compute', { body: 'def f(u):\n    return u' }),
+      ],
+      [
+        line('l1', 'c1', 'y', 'g1', 'u'),
+        line('l2', 'f1', 'y', 'sub/__enable_inport__', 'y', { guard: '\u0000sub' } as Partial<Line>),
+        line('l3', 'd1', 'y', 'sink', 'u', { guard: '\u0000sub' } as Partial<Line>),
+      ],
+    );
+    (normalized as typeof normalized & { guards?: unknown[] }).guards = [{
+      instanceId: 'sub',
+      parentGuard: '',
+      guard: '\u0000sub',
+      enableSource: { block: 'f1', port: 'y' },
+      statesWhenEnabling: 'hold',
+      disabledOutput: 'hold',
+      initialOutput: 0,
+      outportSources: [{ name: 'y_out', source: { block: 'f1', port: 'y' }, initialOutput: 1.5 }],
+    }];
+    const result = flatten(normalized);
+    expect(result.ok).toBe(true);
+    const flat = result.flattened as typeof result.flattened & {
+      guards?: Array<{ enableSource: { block: string; port: string }; outportSources: Array<{ source: { block: string; port: string } }> }>;
+      nodes: Array<{ id: string; guard?: string }>;
+    };
+    expect(flat.guards?.[0].enableSource).toEqual({ block: 'c1', port: 'y' });
+    expect(flat.guards?.[0].outportSources[0]).toEqual({ name: 'y_out', source: { block: 'c1', port: 'y' }, initialOutput: 1.5 });
+    expect(flat.nodes.find((n) => n.id === 'd1')?.guard).toBe('\u0000sub');
+    expect(flat.nodes.find((n) => n.id === 'c1')?.guard).toBeUndefined();
+  });
+});

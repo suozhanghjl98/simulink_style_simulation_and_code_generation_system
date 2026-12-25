@@ -9,10 +9,13 @@
  *  - 定义提供 default 时预填缺省值；勾选外部设置且无缺省值的参数必填。
  */
 import type {
+  Command,
   DtypeChoice,
+  EnableSpec,
   JsonSchema,
   LocalParameterDecl,
   SemanticConfig,
+  SubsystemDef,
 } from '@ode/contracts';
 import { DTYPE_CHOICE_LABELS } from '@ode/contracts';
 
@@ -135,4 +138,32 @@ export function subsystemParametersSignature(
     .sort()
     .map((name) => `${name}:${String(declarations[name]?.type)}:${String(declarations[name]?.default ?? '')}:${declarations[name]?.external === true ? '1' : '0'}`)
     .join('|');
+}
+
+/** §3.0 已裁定契约 EnableSpec 的读取视图（允许透传其它配置字段） */
+export type SubsystemEnableConfig = EnableSpec & Record<string, unknown>;
+
+/** 读取定义使能配置；未配置即禁止使能端口 */
+export function subsystemEnableOf(def: SubsystemDef | undefined): SubsystemEnableConfig | undefined {
+  if (!isRecord(def)) return undefined;
+  const enable = (def as unknown as Record<string, unknown>).enable;
+  return isRecord(enable) ? (enable as SubsystemEnableConfig) : undefined;
+}
+
+/** 归一化「禁用→使能时状态」：默认 'hold' */
+export function normalizeStatesWhenEnabling(value: unknown): 'hold' | 'reset' {
+  return value === 'reset' ? 'reset' : 'hold';
+}
+
+/** 构造检查器统一命令：enable 为 undefined/null 时删除 SubsystemDef.enable */
+export function subsystemEnableCommand(
+  definitionId: string,
+  enable: SubsystemEnableConfig | undefined | null,
+): Command {
+  return {
+    kind: 'set-subsystem-enable',
+    target: 'semantic',
+    scope: definitionId,
+    payload: { enable: enable ?? undefined },
+  };
 }

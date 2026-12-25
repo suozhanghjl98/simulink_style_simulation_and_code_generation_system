@@ -73,11 +73,20 @@ export interface InferenceResult {
   compute: Record<string, ComputeInfo>;
   /** Signal Write 定义的变量名 → 变量数据类型（写端 dtype 锚点） */
   storeTypes: Record<string, DataType>;
+  /** 守卫实例 ID → 使能信号解析类型（bool / 标量数值） */
+  enableTypes?: Record<string, DataType>;
+  /** `${instanceId}:${outportName}` → guard 输出信号类型 */
+  guardOutputTypes?: Record<string, DataType>;
 }
 
 export interface InferOptions {
   defaults: DefaultTypes;
   registry?: FunctionRegistry;
+}
+
+/** §3.0：v1 仅支持标量使能信号（bool 或标量数值） */
+function isConcreteTypeForEnable(type: DataType): boolean {
+  return type === 'bool' || isIntType(type) || isFloatType(type);
 }
 
 function sameInfo(a: TypeInfo | undefined, b: TypeInfo | undefined): boolean {
@@ -1071,6 +1080,38 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
     convertInputTypes[block.id] = signal ? settle(signal) : defaults.float;
   }
 
+  // 使能端口（bool / 标量）与 guard 输出类型解析
+  const enableTypes: Record<string, DataType> = {};
+  const guardOutputTypes: Record<string, DataType> = {};
+  for (const input of graph.inputs) {
+    if (input.role !== 'enable') continue;
+    const dtype = inputTypes[input.name];
+    if (dtype && !isConcreteTypeForEnable(dtype)) {
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_TYPE,
+        `使能输入端口 ${input.name} 的类型 ${dtype} 不是 bool 或标量数值`,
+        `${input.path}/params/dtype`,
+        input.blockId,
+      );
+    }
+  }
+  for (const guard of graph.guards ?? []) {
+    const enableType = signalTypes.get(guard.enableSignal) ?? settle(guard.enableSignal);
+    enableTypes[guard.instanceId] = enableType;
+    for (const out of guard.outportSignals) {
+      const key = `${guard.instanceId}:${out.name}`;
+      const dtype = signalTypes.get(out.signal) ?? settle(out.signal);
+      guardOutputTypes[key] = dtype;
+      if (!valueFits(out.initialOutput, dtype)) {
+        diag(
+          EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_TYPE,
+          `守卫 ${guard.instanceId} 的输出 ${out.name} 初值 ${String(out.initialOutput)} 不能表示为 ${dtype}`,
+          guard.path,
+        );
+      }
+    }
+  }
+
   const hasErrors = diagnostics.some((d) => d.severity === 'error');
   return {
     ok: !hasErrors,
@@ -1086,5 +1127,7 @@ export function inferComponentTypes(graph: ComponentGraph, options: InferOptions
     ),
     compute: computeInfos,
     storeTypes,
+    enableTypes,
+    guardOutputTypes,
   };
 }

@@ -30,6 +30,7 @@ import {
   isStructuralBlockType,
   portLabelName,
   resolveBlockPorts,
+  subsystemEnableSpec,
 } from '../../../../packages/blockspecs/src/blockPorts';
 import { computePortsFromBody } from '../../../../packages/blockspecs/src/computePorts';
 import { blockRegistry } from '../../../../packages/blockspecs/src/index';
@@ -117,7 +118,8 @@ export function assertKindTarget(cmd: Command): void {
     cmd.kind === 'set-solver-config' || cmd.kind === 'set-codegen-config' ||
     cmd.kind === 'set-port-label' || cmd.kind === 'set-port-order' ||
     cmd.kind === 'set-goto-tag' ||
-    cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters';
+    cmd.kind === 'set-parameters' || cmd.kind === 'set-subsystem-parameters' ||
+    cmd.kind === 'set-subsystem-enable';
   if (viewOnly && !writesView(cmd.target)) {
     throw new Error(
       `[T18] Command(kind=${cmd.kind}, target=${cmd.target}) illegally writes "view": ` +
@@ -443,7 +445,7 @@ function requiredNodeHeight(block: SemanticBlock, semantic: Semantic): number {
     const defId = typeof params.definition === 'string' ? params.definition : '';
     const def = defId ? semantic.subsystems?.[defId] : undefined;
     if (def) {
-      let inputs = 0;
+      let inputs = subsystemEnableSpec(def) ? 1 : 0;
       let outputs = 0;
       for (const inner of def.blocks ?? []) {
         if (inner?.type === 'Inport') inputs += 1;
@@ -573,11 +575,13 @@ function cloneDefinitionTree(
       from: remapRef(line.from),
       to: remapRef(line.to),
     }));
+    const enable = subsystemEnableSpec(source);
     result.defs[toDefId] = {
       ...(typeof source.name === 'string' ? { name: source.name } : {}),
       ...(source.parameters && typeof source.parameters === 'object'
         ? { parameters: cloneValue(source.parameters) }
         : {}),
+      ...(enable ? { enable: cloneValue(enable) } : {}),
       blocks,
       lines,
     };
@@ -1410,6 +1414,22 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           if (Object.prototype.hasOwnProperty.call(defRec, 'parameters')) delete defRec.parameters;
         } else {
           defRec.parameters = next;
+        }
+        break;
+      }
+      case 'set-subsystem-enable': {
+        // 子模块定义使能开关（作用域=定义 ID）：enable 为 undefined/null 时删除该字段（默认禁止）
+        if (!sem) break;
+        const defId = scopeId ?? stringField(payload, 'definitionId') ?? '';
+        const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef> | undefined;
+        const def = defs?.[defId];
+        if (!def) break;
+        const defRec = writableRecord(def);
+        const enable = payload.enable;
+        if (enable === undefined || enable === null) {
+          if (Object.prototype.hasOwnProperty.call(defRec, 'enable')) delete defRec.enable;
+        } else if (isRecordLike(enable)) {
+          defRec.enable = cloneValue(enable);
         }
         break;
       }

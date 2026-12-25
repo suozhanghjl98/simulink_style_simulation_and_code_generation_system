@@ -29,10 +29,15 @@ import type {
   StateSnapshot,
 } from '@ode/contracts';
 import {
+  applyGuardResets,
   buildStateIndex,
   cloneSolverState,
   createSolverState,
+  guardMetaOf,
+  guardOfBlockId,
   snapshotOf,
+  type GuardDeclLike,
+  type GuardKey,
   type SolverState,
   type StateEntry,
   type StateIndex,
@@ -155,6 +160,8 @@ export interface StepResult {
   continuousSlots: readonly number[];
   /** 最后一个到期速率组的求值槽位；无到期组时为空 */
   discreteSlots: readonly number[];
+  /** 仅在存在 guard 且使能依赖有误时附带 */
+  guardDiagnostics?: readonly string[];
 }
 
 export interface EulerSolverOptions {
@@ -326,6 +333,11 @@ export class EulerSolver {
   private outputsValue: Record<string, number> = {};
   private lastContinuousSlots: readonly number[] = [];
   private lastDiscreteSlots: readonly number[] = [];
+  private readonly guards: readonly GuardDeclLike[];
+  private readonly nodeGuardByBlock: Map<string, GuardKey> = new Map();
+  private pendingGuardActive?: Record<GuardKey, boolean>;
+  private pendingGuardSlots?: Float64Array;
+  private guardDiagnosticsValue: string[] = [];
 
   constructor(plan: ExecutablePlan, options: EulerSolverOptions = {}) {
     if (!SUPPORTED_SOLVER_TYPES.includes(plan.solverConfig.type)) {
@@ -388,7 +400,19 @@ export class EulerSolver {
     }
     for (const [name, value] of Object.entries(options.inputs ?? {})) this.inputs[name] = value;
 
+    this.guards = (plan as ExecutablePlan & { guards?: readonly GuardDeclLike[] }).guards ?? [];
+    for (const node of [...plan.discretePlan.nodes, ...plan.continuousPlan.nodes]) {
+      const guard = (node as { guard?: GuardKey }).guard;
+      if (!guard) continue;
+      if (node.blockId !== undefined) this.nodeGuardByBlock.set(node.blockId, guard);
+      this.nodeGuardByBlock.set(node.id, guard);
+    }
     this.prepareBindings();
+  }
+
+  /** 步内 guard 诊断（E_ENABLE_DEPENDENCY）；无 guard 时恒为空 */
+  get guardDiagnostics(): readonly string[] {
+    return this.guardDiagnosticsValue;
   }
 
   get state(): SolverState {
@@ -426,6 +450,9 @@ export class EulerSolver {
     this.solverStats.acceptedSteps = 0;
     this.solverStats.rejectedSteps = 0;
     this.solverStats.substeps = 0;
+    this.pendingGuardActive = undefined;
+    this.pendingGuardSlots = undefined;
+    this.guardDiagnosticsValue = [];
   }
 
   /** 对应 SolverRuntime.read_probe 的 values 列 */
@@ -526,6 +553,7 @@ export class EulerSolver {
     const probes = this.recordProbes(finalSlots, []);
     trace.push(event('probe'));
     this.history.push(snapshotOf(this.stateValue, endTime));
+    this.commitGuardActive();
     void order;
     return {
       n,
@@ -537,6 +565,7 @@ export class EulerSolver {
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots: [],
+      ...(this.guardDiagnosticsValue.length > 0 ? { guardDiagnostics: this.guardDiagnostics } : {}),
     };
   }
 
@@ -567,6 +596,7 @@ export class EulerSolver {
 
       // 2a) ZOH 节拍开头锁存 u(kT_i) 为 z[k]：当拍可见、区间内恒定
       for (const entry of this.zohByGroup.get(this.groupKey(group)) ?? []) {
+        if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
         const value = this.sampleZoh(entry, continuousSlots, time, inputs);
         if (value === undefined) continue;
         this.stateValue.zoh[entry.index] = value;
@@ -583,6 +613,7 @@ export class EulerSolver {
 
       // 2c) sinks 写回：整张 DAG 求值之后统一写回 x_d[k+1]
       for (const sink of this.sinksOf(group)) {
+        if (!this.isGuardActive(this.guardOfEntry(sink))) continue;
         const entry = this.resolveSinkEntry(sink.name, sink.blockId, sink.slot);
         if (entry) this.stateValue.discrete[entry.index] = readSlot(slots, sink.slot);
         trace.push(event('sinks', { ...extra, name: sink.name, value: readSlot(slots, sink.slot) }));
@@ -597,8 +628,10 @@ export class EulerSolver {
       }
     }
 
-    // 3) 显式 Euler 推进连续状态
+    // 3) 显式 Euler 推进连续状态（受控 Integrator 在 guard 非活动时停止积分）
     for (let i = 0; i < dx.length; i += 1) {
+      const entry = this.index.continuous[i];
+      if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
       this.stateValue.continuous[i] = this.stateValue.continuous[i] + this.h * dx[i];
     }
     trace.push(event('integrate'));
@@ -610,6 +643,7 @@ export class EulerSolver {
     this.history.push(snapshotOf(this.stateValue, time));
     this.stateValue.n = n + 1;
     this.stateValue.time = (n + 1) * this.h;
+    this.commitGuardActive();
 
     return {
       n,
@@ -621,6 +655,7 @@ export class EulerSolver {
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots,
+      ...(this.guardDiagnosticsValue.length > 0 ? { guardDiagnostics: this.guardDiagnostics } : {}),
     };
   }
 
@@ -633,6 +668,9 @@ export class EulerSolver {
       discrete: Array.from(this.stateValue.discrete),
       zoh: Array.from(this.stateValue.zoh),
       time,
+      ...(this.stateValue.guardPrevActive !== undefined
+        ? { guardPrevActive: { ...this.stateValue.guardPrevActive } }
+        : {}),
     };
     const slots = this.evaluate(this.plan.continuousPlan, snapshot, time, inputs);
     return this.index.continuous.map((entry) => readSlot(slots, this.derivativeSlot(entry)));
@@ -971,6 +1009,7 @@ export class EulerSolver {
     for (const group of dueGroups) {
       const extra = { k: group.k, period: group.period };
       for (const entry of this.zohByGroup.get(this.groupKey(group)) ?? []) {
+        if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
         const value = this.sampleZoh(entry, continuousSlots0, time, inputs);
         if (value === undefined) continue;
         this.stateValue.zoh[entry.index] = value;
@@ -983,6 +1022,7 @@ export class EulerSolver {
       discreteSlots = Array.from(slots);
       this.lastDiscreteSlots = discreteSlots;
       for (const sink of this.sinksOf(group)) {
+        if (!this.isGuardActive(this.guardOfEntry(sink))) continue;
         const entry = this.resolveSinkEntry(sink.name, sink.blockId, sink.slot);
         if (entry) this.stateValue.discrete[entry.index] = readSlot(slots, sink.slot);
         trace.push(event('sinks', { ...extra, name: sink.name, value: readSlot(slots, sink.slot) }));
@@ -995,9 +1035,13 @@ export class EulerSolver {
       }
     }
 
-    // 3) 连续状态积分（一个宏步 h）
+    // 3) 连续状态积分（一个宏步 h；受控 Integrator 停止积分）
     const nextY = this.integrateInterval(Array.from(this.stateValue.continuous), time, inputs);
-    for (let i = 0; i < nextY.length; i += 1) this.stateValue.continuous[i] = nextY[i];
+    for (let i = 0; i < nextY.length; i += 1) {
+      const entry = this.index.continuous[i];
+      if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
+      this.stateValue.continuous[i] = nextY[i];
+    }
     trace.push(event('integrate'));
 
     // 4) 记录探针（宏步末端状态）
@@ -1015,6 +1059,7 @@ export class EulerSolver {
     this.history.push(snapshotOf(this.stateValue, time));
     this.stateValue.n = n + 1;
     this.stateValue.time = endTime;
+    this.commitGuardActive();
 
     return {
       n,
@@ -1026,6 +1071,7 @@ export class EulerSolver {
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots,
+      ...(this.guardDiagnosticsValue.length > 0 ? { guardDiagnostics: this.guardDiagnostics } : {}),
     };
   }
 
@@ -1092,12 +1138,56 @@ export class EulerSolver {
     }
   }
 
+  /** 步长末尾提交本步 active 为下步的 prevActive，并提交离散槽位以支持禁用步 hold */
+  private commitGuardActive(): void {
+    if (this.guards.length === 0) return;
+    if (this.pendingGuardActive) {
+      this.stateValue.guardPrevActive = { ...this.pendingGuardActive };
+    }
+    if (this.pendingGuardSlots) {
+      this.stateValue.guardPrevSlots = new Float64Array(this.pendingGuardSlots);
+    }
+  }
+
+  /** 查询状态/汇所属的 guard（取最深归属） */
+  private guardOfEntry(entry: { blockId?: string; id?: string }): GuardKey | undefined {
+    if (this.guards.length === 0) return undefined;
+    return guardOfBlockId(entry.blockId ?? entry.id, this.guards, this.nodeGuardByBlock);
+  }
+
+  private isGuardActive(guard: GuardKey | undefined): boolean {
+    if (!guard) return true;
+    return this.pendingGuardActive?.[guard] === true;
+  }
+
   private evaluate(plan: ComputePlan, snapshot: StateSnapshot, time: number, inputs: EvalInputs): SlotVector {
+    // 连续 / 离散分区槽位编号独立，避免离散 hold 槽位串入连续分区
+    const effective = plan.partition === 'continuous' && 'guardPrevSlots' in snapshot
+      ? (() => { const { guardPrevSlots: _ignored, ...rest } = snapshot as StateSnapshot & { guardPrevSlots?: unknown }; return rest; })()
+      : snapshot;
     const specific = plan.partition === 'continuous' ? this.continuousEval : this.discreteEval;
-    if (specific) return specific(snapshot, time, inputs);
-    if (this.planEval) return this.planEval(plan, snapshot, time, inputs);
-    if (plan.eval) return plan.eval(snapshot, time, inputs);
-    throw new Error(`未注入 ${plan.partition} 分区求值器（continuousEval / discreteEval / eval / plan.eval）`);
+    const slots = specific
+      ? specific(effective, time, inputs)
+      : this.planEval
+        ? this.planEval(plan, effective, time, inputs)
+        : plan.eval
+          ? plan.eval(effective, time, inputs)
+          : (() => { throw new Error(`未注入 ${plan.partition} 分区求值器（continuousEval / discreteEval / eval / plan.eval）`); })();
+    const meta = guardMetaOf(slots);
+    if (meta) {
+      // 激活重置：在整张 DAG 求值后同步落到求解器状态；槽位向量内已含重置值
+      if (meta.guardResets && meta.guardResets.length > 0) {
+        applyGuardResets(this.stateValue, meta.guardResets);
+      }
+      if (meta.guardActive) {
+        this.pendingGuardActive = { ...meta.guardActive };
+        if (plan.partition === 'discrete') this.pendingGuardSlots = Float64Array.from(slots);
+      }
+      if (meta.guardDiagnostics && meta.guardDiagnostics.length > 0) {
+        this.guardDiagnosticsValue = [...meta.guardDiagnostics];
+      }
+    }
+    return slots;
   }
 
   /**

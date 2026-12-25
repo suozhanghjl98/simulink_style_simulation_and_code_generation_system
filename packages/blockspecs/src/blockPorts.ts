@@ -11,6 +11,7 @@
 import type {
   BlockRegistry,
   BlockSpec,
+  EnableSpec,
   PortSpec,
   Semantic,
   SemanticBlock,
@@ -119,12 +120,29 @@ export function reorderPortLabels(
   return ids.map((id, index) => ({ blockId: id, order: index + 1 }));
 }
 
-/** 子模块定义 → 父级 Subsystem 实例端口（Inport → 输入端口，Outport → 输出端口） */
+/** 读取子模块定义的使能配置；缺省或非法时返回 undefined（禁止使能端口） */
+export function subsystemEnableSpec(def: SubsystemDef | undefined): EnableSpec | undefined {
+  if (!isRecord(def)) return undefined;
+  const enable = (def as unknown as Record<string, unknown>).enable;
+  return isRecord(enable) ? (enable as EnableSpec) : undefined;
+}
+
+/**
+ * 子模块定义 → 父级 Subsystem 实例端口。
+ * 存在 enable 时，自动生成的布尔使能端口恒置于所有输入最前面（不参与 order 重排）；
+ * 其后依次是普通 Inport 派生输入与 Outport 派生输出。
+ */
 export function subsystemPorts(def: SubsystemDef | undefined): PortSpec[] {
   if (!def) return [];
-  const inputs = subsystemInputLabels(def).map(
-    (label): PortSpec => ({ name: label.name, direction: 'in', type: 'real' }),
-  );
+  const inputs: PortSpec[] = [];
+  const enable = subsystemEnableSpec(def);
+  if (enable) {
+    const name = typeof enable.portName === 'string' ? enable.portName.trim() || 'en' : 'en';
+    inputs.push({ name, direction: 'in', type: 'boolean', role: 'enable' });
+  }
+  for (const label of subsystemInputLabels(def)) {
+    inputs.push({ name: label.name, direction: 'in', type: 'real' });
+  }
   const outputs = subsystemOutputLabels(def).map(
     (label): PortSpec => ({ name: label.name, direction: 'out', type: 'real' }),
   );

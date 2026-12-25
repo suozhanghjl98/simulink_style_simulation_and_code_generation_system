@@ -43,7 +43,7 @@ const INPORT_PARAMS: JsonSchema = {
   additionalProperties: false,
 };
 
-/** Outport 参数：端口名称 + 封装显示顺序（输出类型由上游驱动信号推断，不需要 dtype） */
+/** Outport 参数：端口名称 + 封装显示顺序 + 使能子系统禁用输出策略（输出类型由上游驱动信号推断，不需要 dtype） */
 const OUTPORT_PARAMS: JsonSchema = {
   $schema: 'http://json-schema.org/draft-07/schema#',
   title: '输出标签参数',
@@ -51,6 +51,19 @@ const OUTPORT_PARAMS: JsonSchema = {
   properties: {
     name: LABEL_NAME_PROPERTY,
     order: PORT_ORDER_PROPERTY,
+    disabledOutput: {
+      title: '禁用时输出',
+      description: '使能子系统禁用步的输出策略；仅定义含 enable 时生效',
+      type: 'string',
+      enum: ['hold', 'reset'],
+      default: 'hold',
+    },
+    initialOutput: {
+      title: '初始输出',
+      description: '禁用或初始输出值；仅 disabledOutput=reset 时生效',
+      type: 'number',
+      default: 0,
+    },
   },
   required: ['name'],
   additionalProperties: false,

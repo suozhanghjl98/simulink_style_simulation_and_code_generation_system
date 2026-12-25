@@ -23,6 +23,8 @@ import type {
   ExecutablePlan,
   FlattenedObserver,
   GraphEndpoint,
+  GuardDecl,
+  GuardKey,
   InputDecl,
   InputSourceDef,
   MakePlanStage,
@@ -35,6 +37,7 @@ import type {
   PlanNode,
   PlanNodeKind,
   PlanOutput,
+  PortRef,
   Probe,
   ProbeBinding,
   RateGroup,
@@ -57,6 +60,23 @@ import { resolveBinaryOperatorId, resolveUnaryOperatorId } from './body/operator
  * 图附加信息：Elaborated 未冻结的字段以可选结构读取，缺失时全部有确定性回退。
  * 这样 T09 可以直接把 T06/T07 的产物喂进来，也可用构造 fixture 独立自测。
  * ------------------------------------------------------------------ */
+/** §3.0 已裁定契约：Guard 声明直接复用 @ode/contracts */
+export type PlanGuardDecl = GuardDecl;
+
+/** 带 guard 标注的计划节点（可选字段；缺省即无条件） */
+export type GuardedPlanNode = PlanNode & { guard?: GuardKey };
+export type GuardedComputePlan = ComputePlan & { guards?: readonly GuardDecl[] };
+export type GuardedExecutablePlan = ExecutablePlan & { guards?: readonly GuardDecl[] };
+
+/** 守卫端点 → ComputePlan 槽位的解析结果（仿真侧运行时消费，避免跨包重复解析边表） */
+export interface PlanGuardBinding {
+  guard: GuardKey;
+  /** 使能信号对应的 Operand（固定源槽位 / lit: / const. / 可调输入名） */
+  enable?: Operand;
+  /** disabledOutput='reset' 时禁用步要写入的槽位 → initialOutput */
+  disabledResets?: Array<{ slot: number; value: number }>;
+}
+
 export interface PlanGraphExtras {
   constants?: Record<string, number>;
   outputs?: ReadonlyArray<OutputDecl | string> | Readonly<Record<string, string>>;
@@ -78,6 +98,12 @@ export interface PlanGraphExtras {
   signalStores?: SignalStoreMeta[];
   /** Constant 块值来自全局参数的块 ID → 参数名（Source.name 透传） */
   constantParamRefs?: Record<string, string>;
+  /** 使能守卫声明；非空时写入 discretePlan / continuousPlan / executable */
+  guards?: readonly PlanGuardDecl[];
+  /** 展平节点 guard 标注（blockId → GuardKey）；兼容 T2 的多种透传形态 */
+  guardByBlockId?: Readonly<Record<string, string>>;
+  nodeGuards?: Readonly<Record<string, string>>;
+  flattenedNodes?: ReadonlyArray<{ id: string; guard?: string }>;
 }
 
 export type PlanGraph = Elaborated & PlanGraphExtras;
@@ -210,6 +236,90 @@ export function planNodeKind(node: Pick<OpNode, 'op' | 'kind'>): PlanNodeKind {
   return 'assign';
 }
 
+/* --------------------------- Guard 标注归属 --------------------------- */
+
+function startsWithSegment(text: string, prefix: string): boolean {
+  if (!text.startsWith(prefix)) return false;
+  const next = text[prefix.length];
+  return next === '/' || next === ':' || next === '.' || next === '\u0000';
+}
+
+/** 从块 ID 与声明的守卫实例路径推断所属守卫（取最深匹配） */
+function inferGuardOfId(
+  id: string | undefined,
+  guards: readonly PlanGuardDecl[],
+): string | undefined {
+  if (!id || guards.length === 0) return undefined;
+  let best: string | undefined;
+  for (const decl of guards) {
+    const path = (decl.guard || decl.instanceId || '')
+      .split('\u0000').filter(Boolean).join('/');
+    if (path === '') continue;
+    if (id === path || startsWithSegment(id, path)) {
+      const key = decl.guard || path;
+      if (best === undefined || key.length > best.length) best = key;
+    }
+  }
+  return best;
+}
+
+/** 汇总 F / 分区节点 / 边 / extras 上的 guard 标注，键为 blockId 或节点 id */
+function collectGuardByBlock(graph: Elaborated, g: PlanGraphExtras): Map<string, string> {
+  const map = new Map<string, string>();
+  const put = (key: string | undefined, guard: string | undefined): void => {
+    if (!key || !guard) return;
+    if (!map.has(key) || guard.length > (map.get(key)?.length ?? 0)) map.set(key, guard);
+  };
+  for (const [key, guard] of Object.entries(g.guardByBlockId ?? {})) put(key, guard);
+  for (const [key, guard] of Object.entries(g.nodeGuards ?? {})) put(key, guard);
+  for (const node of g.flattenedNodes ?? []) put(node.id, node.guard);
+  const all: OpNode[] = [];
+  for (const f of graph.F ?? []) all.push(f);
+  for (const p of graph.partitions ?? []) for (const n of p.nodes ?? []) all.push(n);
+  for (const n of all) {
+    const guard = (n as OpNode & { guard?: string }).guard;
+    put(n.blockId, guard);
+    put(n.id, guard);
+  }
+  const putEdge = (e: Edge): void => {
+    const guard = (e as Edge & { guard?: string }).guard;
+    if (!guard) return;
+    const inferred = inferGuardOfId(e.to.id, g.guards ?? []);
+    // 边守卫仅作确认：只有当终点 ID 也落在该守卫实例路径下时才归属，避免把
+    // 受控源驱动的无条件终点误标成受控节点
+    if (inferred !== undefined && (inferred === guard || startsWithSegment(inferred, guard))) {
+      put(e.to.id, guard);
+    }
+  };
+  for (const e of graph.E ?? []) putEdge(e);
+  for (const p of graph.partitions ?? []) for (const e of p.edges ?? []) putEdge(e);
+  return map;
+}
+
+/** 归属单个节点：显式标注优先，其次 blockId / 节点 id 前缀与声明路径推断 */
+function guardOfWorkNode(
+  node: WorkNode,
+  guards: readonly PlanGuardDecl[],
+  guardByBlock: ReadonlyMap<string, string>,
+): string | undefined {
+  const own = (node as WorkNode & { guard?: string }).guard;
+  if (own) return own;
+  let best: string | undefined;
+  const consider = (key: string | undefined): void => {
+    if (!key) return;
+    const hit = guardByBlock.get(key) ?? inferGuardOfId(key, guards);
+    if (hit && (best === undefined || hit.length > best.length)) best = hit;
+  };
+  consider(node.blockId);
+  consider(node.id);
+  for (const [key, guard] of guardByBlock) {
+    if (node.blockId && startsWithSegment(node.blockId, key)) {
+      if (best === undefined || guard.length > best.length) best = guard;
+    }
+  }
+  return best;
+}
+
 interface GraphContext {
   lookup: Map<string, Ref>;
   /** 全部节点（graph.F ∪ partitions[].nodes，跨分区），按原始下标 */
@@ -240,6 +350,10 @@ interface GraphContext {
   constantParamRefs: Record<string, string>;
   /** 是否存在 Signal Write 变量存储（新特性模型需保留全部离散状态源槽位） */
   hasSignalStores: boolean;
+  /** 使能守卫声明（空数组表示无条件模型） */
+  guards: readonly PlanGuardDecl[];
+  /** 展平节点 guard 归属表 */
+  guardByBlock: ReadonlyMap<string, string>;
 }
 
 function readExtras(graph: Elaborated): PlanGraphExtras {
@@ -541,6 +655,8 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
     constantStoreBlockIds,
     constantParamRefs: { ...(g.constantParamRefs ?? {}) },
     hasSignalStores: (g.signalStores ?? []).length > 0,
+    guards: g.guards ?? [],
+    guardByBlock: collectGuardByBlock(graph, g),
   };
 }
 
@@ -1078,6 +1194,7 @@ function buildPartitionPlan(
       while (mappedIn.length < arity) mappedIn.push('lit:0');
       mappedIn.length = arity;
     }
+    const guard = guardOfWorkNode(n, ctx.guards, ctx.guardByBlock);
     return {
       id: n.id,
       op: normalized.op,
@@ -1086,6 +1203,7 @@ function buildPartitionPlan(
       kind: planNodeKind(n),
       ...(n.blockId !== undefined ? { blockId: n.blockId } : {}),
       ...(n.period !== undefined ? { period: n.period } : {}),
+      ...(guard !== undefined && guard !== '' ? { guard } : {}),
     };
   });
 
@@ -1399,6 +1517,146 @@ function buildTick(graph: Elaborated, rateInfo?: RateInfo, solver?: SolverConfig
   };
 }
 
+/**
+ * 守卫端点别名解析：identity / 输入伪节点会被优化器折叠为固定源，
+ * 这里沿边表把 `{block, port}` 追到最终源，保证仿真侧可从 slots/输入直接读取。
+ * 无法确认时原样返回，由仿真侧按节点输出槽位解析。
+ */
+function resolveGuardPort(
+  ctx: GraphContext,
+  ref: PortRef,
+  visited: ReadonlySet<string> = new Set(),
+): PortRef {
+  const keys = [
+    `${ref.block}:${ref.port}`,
+    `${ref.block}.${ref.port}`,
+    ref.block,
+  ];
+  for (const key of keys) {
+    if (visited.has(key)) continue;
+    const nextVisited = new Set(visited);
+    nextVisited.add(key);
+    const hit = ctx.lookup.get(key) ?? ctx.edgeRefs.get(key);
+    if (!hit) continue;
+    if (hit.kind === 'source') {
+      const src = ctx.sources[hit.slot];
+      if (src) return { block: src.id, port: src.name ?? ref.port };
+    } else if (hit.kind === 'literal') {
+      return { block: String(hit.value), port: ref.port };
+    } else if (hit.kind === 'constant') {
+      return { block: `const.${hit.name}`, port: ref.port };
+    } else if (hit.kind === 'node') {
+      const node = ctx.all.find((n) => n.id === hit.id);
+      if (node && (node.op === 'identity' || isPseudoNode(node)) && node.in.length > 0) {
+        const token = String(node.in[0]);
+        const alias = ctx.lookup.get(token) ?? ctx.edgeRefs.get(token);
+        if (alias && alias.kind !== 'node') {
+          return resolveGuardPort(ctx, { block: token, port: ref.port }, nextVisited);
+        }
+      }
+    }
+  }
+  return ref;
+}
+
+/** 把守卫端点解析成 Ref（沿 identity / 常量 / 输入伪链追踪到固定源） */
+function resolveGuardRef(
+  ctx: GraphContext,
+  ref: PortRef,
+  visited: ReadonlySet<string> = new Set(),
+  planNodes?: readonly PlanNode[],
+): Ref {
+  for (const key of [`${ref.block}:${ref.port}`, `${ref.block}.${ref.port}`, ref.block]) {
+    if (visited.has(key)) continue;
+    const nextVisited = new Set(visited);
+    nextVisited.add(key);
+    const hit = ctx.lookup.get(key) ?? ctx.edgeRefs.get(key);
+    if (!hit) continue;
+    if (hit.kind === 'source' || hit.kind === 'literal' || hit.kind === 'constant') return hit;
+    if (hit.kind === 'node') {
+      const node = ctx.all.find((n) => n.id === hit.id);
+      if (node && (node.op === 'identity' || isPseudoNode(node)) && node.in.length > 0) {
+        const token = String(node.in[0]);
+        const alias = ctx.lookup.get(token) ?? ctx.edgeRefs.get(token);
+        if (alias && alias.kind !== 'node') return alias;
+        return resolveGuardRef(ctx, { block: token, port: ref.port }, nextVisited, planNodes);
+      }
+      // 普通无条件算子（如 Compute 产生的使能信号）：取其在计划中的输出槽位
+      const owner = node?.blockId !== undefined ? ctx.guardByBlock.get(node.blockId) : undefined;
+      if (owner === undefined || owner === '') {
+        if (node && typeof node.out === 'number' && node.out >= 0) {
+          return { kind: 'source', slot: node.out };
+        }
+        const planned = planNodes?.find((n) => n.id === hit.id);
+        if (planned && typeof planned.out === 'number' && planned.out >= 0) {
+          return { kind: 'source', slot: planned.out };
+        }
+      }
+    }
+  }
+  return { kind: 'unknown', raw: `${ref.block}:${ref.port}` };
+}
+
+function guardRefToOperand(ref: Ref): Operand | undefined {
+  if (ref.kind === 'source') return ref.slot;
+  if (ref.kind === 'literal') return `lit:${ref.value}`;
+  if (ref.kind === 'constant') return `const.${ref.name}`;
+  return undefined;
+}
+
+/** 编译期为有 guard 的模型生成精确槽位绑定，兼容优化器对 identity 节点的折叠 */
+function buildGuardBindings(
+  ctx: GraphContext,
+  guards: readonly PlanGuardDecl[],
+  discretePlan: ComputePlan,
+  continuousPlan: ComputePlan,
+): PlanGuardBinding[] {
+  const planNodes = [...discretePlan.nodes, ...continuousPlan.nodes];
+  const slotOf = (token: Operand): number | undefined => {
+    const ref = resolveRef(ctx, token);
+    if (ref.kind === 'source') return ref.slot;
+    if (ref.kind === 'literal') {
+      const literalSlot = ctx.literalSlots.get(ref.value);
+      if (literalSlot !== undefined) return literalSlot;
+    }
+    const value = guardRefToOperand(ref);
+    return typeof value === 'number' ? value : undefined;
+  };
+  return guards.map((decl) => {
+    const binding: PlanGuardBinding = { guard: decl.guard };
+    const enable = guardRefToOperand(resolveGuardRef(ctx, decl.enableSource, new Set(), planNodes));
+    if (enable !== undefined) binding.enable = enable;
+    if (decl.disabledOutput === 'reset') {
+      const seen = new Set<number>();
+      const disabledResets: Array<{ slot: number; value: number }> = [];
+      const push = (slot: number | undefined, value: number): void => {
+        if (slot === undefined || slot < 0 || seen.has(slot)) return;
+        seen.add(slot);
+        disabledResets.push({ slot, value });
+      };
+      for (const item of decl.outportSources ?? []) {
+        push(slotOf(`${item.source.block}:${item.source.port}`), item.initialOutput);
+        for (const o of discretePlan.outputs) {
+          const suffix = `/${item.name}`;
+          if (o.name === item.name || o.name.endsWith(suffix) || o.name.endsWith(`:${item.name}`)) {
+            push(o.slot, item.initialOutput);
+          }
+        }
+      }
+      if ((decl.outportSources ?? []).length === 0) {
+        const path = decl.instanceId.split('\u0000').filter(Boolean).join('/');
+        for (const o of discretePlan.outputs) {
+          if (o.name.startsWith(`${path}/`) || o.name.startsWith(`${path}:`)) {
+            push(o.slot, decl.initialOutput);
+          }
+        }
+      }
+      if (disabledResets.length > 0) binding.disabledResets = disabledResets;
+    }
+    return binding;
+  });
+}
+
 /* ------------------------------- 阶段入口 ------------------------------- */
 
 /** T08 冻结签名：makePlan(graph, rateInfo?) -> { plans, executable, diagnostics } */
@@ -1441,6 +1699,28 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
     return 0;
   };
 
+  let guardBindingsForExecutable: PlanGuardBinding[] | undefined;
+  const guards = g.guards && g.guards.length > 0
+    ? g.guards.map((decl) => ({
+        ...decl,
+        ...(decl.outportSources
+          ? { outportSources: decl.outportSources.map((src) => ({
+              ...src,
+              source: resolveGuardPort(ctx, src.source),
+            })) }
+          : {}),
+        enableSource: resolveGuardPort(ctx, decl.enableSource),
+      }))
+    : undefined;
+  if (guards) {
+    (discrete as GuardedComputePlan).guards = guards;
+    (continuous as GuardedComputePlan).guards = guards;
+    const bindings = buildGuardBindings(ctx, guards, discrete, continuous);
+    (discrete as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = bindings;
+    (continuous as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = bindings;
+    guardBindingsForExecutable = bindings;
+  }
+
   const executable: ExecutablePlan = {
     stateLayout,
     initialValues,
@@ -1462,6 +1742,8 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
     ...(g.signalStores && g.signalStores.length > 0
       ? { signalStores: g.signalStores.map((store) => ({ ...store, readBlockIds: [...store.readBlockIds] })) }
       : {}),
+    ...(guards ? { guards } : {}),
+    ...(guardBindingsForExecutable ? { guardBindings: guardBindingsForExecutable } : {}),
   };
 
   return {

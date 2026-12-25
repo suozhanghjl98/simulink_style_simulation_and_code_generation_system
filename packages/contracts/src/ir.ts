@@ -6,6 +6,8 @@ import type { BlockType, PartitionKind } from './constants';
 import type { Diagnostic } from './diagnostics';
 import type {
   Boundaries,
+  GuardDecl,
+  GuardKey,
   Line,
   OutputDecl,
   ParameterDecl,
@@ -34,6 +36,8 @@ export interface NormalizedSemantic {
   subsystems?: Record<string, SubsystemDef>;
   /** 编译器内部：已解析默认类型后的全局参数表（不参与语义哈希） */
   resolvedParameters?: Record<string, ResolvedParameter>;
+  /** 守卫声明表（仅存在使能子系统时出现；缺省即无条件） */
+  guards?: GuardDecl[];
 }
 
 export interface GraphEndpoint {
@@ -58,6 +62,8 @@ export interface FlattenedNode {
   inputs: string[];
   outputs: string[];
   period?: Period;
+  /** 守卫键；缺省即无条件 */
+  guard?: GuardKey;
 }
 
 /** 观测器块（Observer）：仅采样连到输入端的信号，不进入执行计划 */
@@ -91,6 +97,8 @@ export interface FlattenedModel {
   gotoTags: Record<string, string>;
   /** 观测器块声明（不进入执行计划；连线保留在 edges 以便解析生产者） */
   observers?: FlattenedObserver[];
+  /** 守卫声明表（仅存在使能子系统时出现；缺省即无条件） */
+  guards?: GuardDecl[];
   blockOrder: string[];
   lineOrder: string[];
 }

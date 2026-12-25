@@ -2,7 +2,7 @@
  * ComputePlan / ExecutablePlan / Frame 契约类型。
  * 与 schema/*.schema.json 一一对应；`eval` 是唯一不可序列化的运行时注入项。
  */
-import type { Boundaries, ResolvedParameter, SignalStoreMeta, SolverConfig } from './model';
+import type { Boundaries, GuardDecl, GuardKey, ResolvedParameter, SignalStoreMeta, SolverConfig } from './model';
 import type { DataType, FrameState, PartitionKind, SinkKind, SourceKind } from './constants';
 
 /** 槽位下标或编译器常量引用（如 "const.kp"） */
@@ -50,6 +50,8 @@ export interface PlanNode {
   blockId?: string;
   period?: Period;
   comment?: string;
+  /** 守卫键；缺省即无条件 */
+  guard?: GuardKey;
 }
 
 export interface PlanOutput {
@@ -128,6 +130,8 @@ export interface ComputePlan {
   types?: PlanTypes;
   /** 运行时注入，不参与 JSON 序列化（JSON Schema 不含此字段） */
   eval?: ComputePlanEval;
+  /** 守卫声明表（仅存在使能子系统时出现；缺省即无条件） */
+  guards?: GuardDecl[];
 }
 
 /** 紧凑布局：连续状态、离散状态、ZOH 锁存值分别连续存放 */
@@ -200,6 +204,8 @@ export interface ExecutablePlan {
   globalParameters?: Record<string, ResolvedParameter>;
   /** 信号变量存储元数据（C 代码生成静态 struct 与初始化；缺省表示无变量） */
   signalStores?: SignalStoreMeta[];
+  /** 守卫声明表（仅存在使能子系统时出现；缺省即无条件） */
+  guards?: GuardDecl[];
 }
 
 /** 等间隔抽样用 t[]+v[]；min/max 包络用 t[]+min[]+max[]（Schema 强制二选一） */

@@ -12,13 +12,14 @@
  * `GRID_SIZE` flow 网格同源，缩放/平移时同步跟随（不再用固定 CSS 点阵/网格）。
  * 冻结根 tsconfig 未开启 jsx，故用 createElement 而非 JSX。
  */
-import { createElement, type ReactElement } from 'react';
+import { createElement, useEffect, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   Background,
   BackgroundVariant,
   BaseEdge,
   Handle,
+  useUpdateNodeInternals,
   NodeChangeset,
   NodeResizer,
   Position,
@@ -147,9 +148,16 @@ export function thinShapePoints(
  * 端口名、方向、锚点与端口文字全部来自 `flow.ports`（BlockSpec.ports 的派生），
  * 绝不内置端口名清单。矩形严格由 `.ode-block` 的无圆角边框 + 量化尺寸保证。
  */
-function OdeBlockNode({ data, selected }: NodeProps): ReactElement {
+function OdeBlockNode({ id, data, selected }: NodeProps): ReactElement {
   const flow = data as unknown as FlowNodeData;
   const ports = flow.ports ?? [];
+  // React Flow 13 以缓存的 handleBounds 判定边端点是否存在；端口集合变化（如勾选使能端口
+  // 新增 en）后必须显式重测，否则指向新端口的边在本次会话内被边渲染器跳过，直到重挂载才出现。
+  const updateNodeInternals = useUpdateNodeInternals();
+  const portSignature = ports.map((port) => `${port.direction}:${port.name}`).join('\u0000');
+  useEffect(() => {
+    updateNodeInternals(id);
+  }, [id, portSignature, updateNodeInternals]);
   const focused = flow.focused === true;
   const focusedPort = focused ? flow.focusedPort : undefined;
   const dragInvalid = flow.dragInvalid === true;

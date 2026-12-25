@@ -180,6 +180,10 @@
         },
         "signal": {
           "type": "string"
+        },
+        "guard": {
+          "type": "string",
+          "description": "守卫键：从根到当前实例路径的 ID 以 '\\u0000' 连接；空串表示无条件"
         }
       }
     },
@@ -614,6 +618,34 @@
           "additionalProperties": {
             "$ref": "#/definitions/LocalParameterDecl"
           }
+        },
+        "enable": {
+          "type": "object",
+          "description": "使能端口配置；缺省/不存在表示禁止使能端口（普通子模块，全部产物逐字段不变）",
+          "properties": {
+            "portName": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "自动生成的使能输入端口名；默认 'en'；恒置于所有输入端口之前"
+            },
+            "statesWhenEnabling": {
+              "type": "string",
+              "enum": ["hold", "reset"],
+              "description": "禁用→使能时状态策略；默认 'hold'"
+            },
+            "disabledOutput": {
+              "type": "string",
+              "enum": ["hold", "reset"],
+              "description": "禁用步输出策略；默认 'hold'；'reset' 时回到 initialOutput"
+            },
+            "initialOutput": {
+              "type": "number",
+              "description": "禁用/初始输出值；默认 0"
+            }
+          },
+          "required": [],
+          "additionalProperties": false
         },
         "blocks": {
           "type": "array",

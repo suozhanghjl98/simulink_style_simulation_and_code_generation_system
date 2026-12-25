@@ -738,3 +738,151 @@ describe('组件 C 代码生成：标识符确定性诊断', () => {
     expect(result.source).toContain('loc_calc_2_tmp');
   });
 });
+
+describe('T4 组件 C99 使能守卫', () => {
+  function enabledNestedSemantic(): Semantic {
+    return {
+      blocks: [{ id: 'ctrl', type: 'Subsystem', params: { definition: 'def_ctrl' } }],
+      lines: [],
+      boundaries: { inputs: [], constants: {}, outputs: [] },
+      config: {
+        solver: { type: 'fixed-step-euler', h: 0.01 },
+        codegen: { targets: ['ctrl'], defaultInt: 'int32', defaultFloat: 'float64' },
+      },
+      subsystems: {
+        def_ctrl: {
+          blocks: [
+            { id: 'in_en', type: 'Inport', params: { name: 'en', dtype: 'bool' } },
+            { id: 'in_u', type: 'Inport', params: { name: 'u', dtype: 'float64' } },
+            { id: 'sub1', type: 'Subsystem', params: { definition: 'def_sub' } },
+            { id: 'out_y', type: 'Outport', params: { name: 'y' } },
+          ],
+          lines: [
+            { id: 'r1', from: { block: 'in_en', port: 'y' }, to: { block: 'sub1', port: 'en' } },
+            { id: 'r2', from: { block: 'in_u', port: 'y' }, to: { block: 'sub1', port: 'u' } },
+            { id: 'r3', from: { block: 'sub1', port: 'y_out' }, to: { block: 'out_y', port: 'u' } },
+          ],
+        },
+        def_sub: {
+          enable: { statesWhenEnabling: 'reset', disabledOutput: 'reset', initialOutput: 2.5 },
+          blocks: [
+            { id: 'in_u', type: 'Inport', params: { name: 'u', dtype: 'float64' } },
+            { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 1.25, dtype: 'float64' } },
+            { id: 'out_y', type: 'Outport', params: { name: 'y_out' } },
+          ],
+          lines: [
+            { id: 's1', from: { block: 'in_u', port: 'y' }, to: { block: 'd1', port: 'u' } },
+            { id: 's2', from: { block: 'd1', port: 'y' }, to: { block: 'out_y', port: 'u' } },
+          ],
+        },
+      },
+    };
+  }
+
+  it('展开嵌套使能子模块并发射活动位、激活重置、受控包裹与禁用输出复位', () => {
+    const result = generateSubsystemC99(enabledNestedSemantic());
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    expect(result.invariantIssues).toEqual([]);
+    expect(result.header).toContain('bool g_sub1_active;');
+    expect(result.header).toContain('bool g_sub1_prev_active;');
+    expect(result.header).toContain('double g_sub1_out_y_out;');
+    expect(result.source).toContain('state->g_sub1_active = false;');
+    expect(result.source).toContain('state->g_sub1_prev_active = false;');
+    expect(result.source).toContain('bool g_sub1_active = ((in->en) > 0);');
+    expect(result.source).toContain('if (g_sub1_active && !state->g_sub1_prev_active) {');
+    expect(result.source).toContain('state->x_sub1_d1 = 1.25;');
+    expect(result.source).toContain('if (g_sub1_active) {');
+    expect(result.source).toMatch(/double g_sub1_out_y_out = 2\.5;/);
+    expect(result.source).toContain('state->g_sub1_prev_active = g_sub1_active;');
+    expect(result.source).toContain('state->g_sub1_active = g_sub1_active;');
+    const cc = probeCCompiler();
+    if (cc) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't4-comp-guard-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'ctrl.c'), result.source!, 'utf8');
+        fs.writeFileSync(path.join(dir, 'ctrl.h'), result.header!, 'utf8');
+        const args = cc.kind === 'msvc'
+          ? ['/std:c11', '/W4', '/WX', '/c', 'ctrl.c']
+          : ['-std=c99', '-Wall', '-Werror', '-ffp-contract=off', '-c', 'ctrl.c', '-o', 'ctrl.o'];
+        const compiled = spawnSync(cc.cmd, args, { cwd: dir, encoding: 'utf8' });
+        expect(compiled.error).toBeUndefined();
+        expect(compiled.status, `${compiled.stdout}\n${compiled.stderr}`).toBe(0);
+        const mainC = [
+          '#include "ctrl.h"',
+          '#include <stdio.h>',
+          'int main(void) {',
+          '  State s; In in; Out out; int k;',
+          '  double en[4] = {0, 1, 0, 1};',
+          '  double u[4] = {10, 10, 20, 20};',
+          '  init(&s);',
+          '  for (k = 0; k < 4; ++k) {',
+          '    in.en = (bool)(en[k] != 0); in.u = u[k];',
+          '    step(&s, &in, &out);',
+          '    printf("%.17g %.17g\\n", out.y, s.x_sub1_d1);',
+          '  }',
+          '  return 0;',
+          '}',
+        ].join('\n');
+        const exe = process.platform === 'win32' ? 'run_guard.exe' : 'run_guard';
+        fs.writeFileSync(path.join(dir, 'main.c'), mainC, 'utf8');
+        const linkArgs = cc.kind === 'msvc'
+          ? ['/std:c11', '/W4', '/WX', `/Fe:${exe}`, 'main.c', 'ctrl.c']
+          : ['-std=c99', '-Wall', '-Werror', '-ffp-contract=off', '-o', exe, 'main.c', 'ctrl.c', '-lm'];
+        const linked = spawnSync(cc.cmd, linkArgs, { cwd: dir, encoding: 'utf8' });
+        expect(linked.status, `${linked.stdout}\n${linked.stderr}`).toBe(0);
+        const run = spawnSync(path.join(dir, exe), [], { cwd: dir, encoding: 'utf8' });
+        expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+        const rows = run.stdout.trim().split('\n').map((line) => line.split(' ').map(Number));
+        // 禁用步输出回到 initialOutput=2.5；激活首步状态先回 x0 再写入本拍输入
+        expect(rows[0]).toEqual([2.5, 1.25]);
+        expect(rows[1]).toEqual([10, 10]);
+        expect(rows[2]).toEqual([2.5, 10]);
+        expect(rows[3]).toEqual([20, 20]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('目标定义自身带 enable 时使能输入置顶且整目标受 g_<targetId>_active 门控', () => {
+    const semantic: Semantic = {
+      blocks: [{ id: 'ctrl', type: 'Subsystem', params: { definition: 'def_ctrl' } }],
+      lines: [],
+      boundaries: { inputs: [], constants: {}, outputs: [] },
+      config: {
+        solver: { type: 'fixed-step-euler', h: 0.01 },
+        codegen: { targets: ['ctrl'], defaultFloat: 'float64' },
+      },
+      subsystems: {
+        def_ctrl: {
+          enable: { statesWhenEnabling: 'hold', disabledOutput: 'hold', initialOutput: 1.5 },
+          blocks: [
+            { id: 'in_u', type: 'Inport', params: { name: 'u', dtype: 'float64' } },
+            { id: 'd1', type: 'UnitDelay', params: { ts: 'default', x0: 0.5, dtype: 'float64' } },
+            { id: 'out_y', type: 'Outport', params: { name: 'y' } },
+          ],
+          lines: [
+            { id: 'l1', from: { block: 'in_u', port: 'y' }, to: { block: 'd1', port: 'u' } },
+            { id: 'l2', from: { block: 'd1', port: 'y' }, to: { block: 'out_y', port: 'u' } },
+          ],
+        },
+      },
+    };
+    const result = generateSubsystemC99(semantic);
+    expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
+    expect(result.invariantIssues).toEqual([]);
+    expect(result.header!.indexOf('bool en;')).toBeLessThan(result.header!.indexOf('double u;'));
+    expect(result.source).toContain('bool g_ctrl_active = ((in->en) > 0);');
+    expect(result.source).toContain('state->g_ctrl_out_y = 1.5;');
+    expect(result.source).not.toContain('else { double g_ctrl_out_y');
+  });
+
+  it('用户块 ID 与 g_* 守卫内部标识符冲突时报 E_ENABLE_IDENTIFIER', () => {
+    const semantic = enabledNestedSemantic();
+    const sub = semantic.subsystems!['def_sub']!;
+    sub.blocks.push({ id: 'g_sub1_active', type: 'Constant', params: { value: 1 } });
+    const result = generateSubsystemC99(semantic);
+    expect(result.ok).toBe(false);
+    expect(codes(result.diagnostics)).toContain('E_ENABLE_IDENTIFIER');
+  });
+});

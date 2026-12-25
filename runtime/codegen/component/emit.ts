@@ -17,7 +17,7 @@ import { EXTENDED_DIAGNOSTIC_CODES, makeDiagnostic } from '../../../packages/con
 import { DEFAULT_SOLVER_H, gcdSampleTimes } from '../../../packages/compiler/src/rates';
 import { resolveBinaryOperatorId, resolveUnaryOperatorId } from '../../../packages/compiler/src/body/operators';
 import { parameterCIdentifier } from '../../../packages/compiler/src/parameters';
-import { constantSourceOf, type ComponentBlock, type ComponentGraph } from './extract';
+import { constantSourceOf, type ComponentBlock, type ComponentGraph, type ComponentGuard } from './extract';
 import type { ComputeInfo, InferenceResult } from './infer';
 import {
   C_TYPE,
@@ -102,6 +102,37 @@ class NameTable {
   get(key: string): string | undefined {
     return this.mapped.get(key);
   }
+}
+
+/** §3.0：守卫状态字段统一前缀 g_<sanitizedInstanceId> */
+function guardIdent(instanceId: string): string {
+  return `g_${sanitize(instanceId)}`;
+}
+
+function guardVarOf(
+  guardActiveVars: ReadonlyMap<string, string>,
+  guardKey: string | undefined,
+): string | undefined {
+  if (!guardKey) return undefined;
+  return guardActiveVars.get(guardKey) ??
+    guardActiveVars.get(guardKey.replace(/\//g, '\u0000')) ??
+    guardActiveVars.get(guardKey.split(/[\u0000/]/).pop() ?? '');
+}
+
+/** 按实例路径前缀推断块所属最内层守卫键（GuardKey） */
+function inferGuardKeyFromId(
+  id: string,
+  guards: readonly ComponentGuard[],
+): string | undefined {
+  if (!id || guards.length === 0) return undefined;
+  const matches = guards
+    .filter((decl) => {
+      const path = (decl.guard || decl.instanceId).replace(/\u0000/g, '/');
+      return id === path || id.startsWith(`${path}/`) || id.startsWith(`${path}.`) ||
+        id.startsWith(`${path}:`);
+    })
+    .sort((a, b) => b.guard.length - a.guard.length);
+  return matches[0]?.guard;
 }
 
 function blockOfSignal(signal: string): { blockId: string; port: string } | undefined {
@@ -266,6 +297,12 @@ interface EmitCtx {
   outFields: Map<string, string>;
   storeFields: Map<string, string>;
   helpers: Map<string, { name: string; from: DataType; to: DataType }>;
+  /** GuardKey / instanceId → g_<id>_active */
+  guardActiveVars: Map<string, string>;
+  /** `${instanceId}:${outportName}` → State 保持寄存器字段名 */
+  guardOutFields: Map<string, string>;
+  /** 守卫域 Outport 信号 → 保持寄存器读取表达式 */
+  holdBySignal: Map<string, string>;
 }
 
 const BITWISE_OPS = new Set<string>(['band', 'bor', 'bxor', 'bnot', 'shl', 'shr']);
@@ -659,6 +696,45 @@ export function detectLocalNameCollisions(
   const infoByBlock = new Map<string, ComputeInfo>(Object.entries(inference.compute));
   const used = new Map<string, { blockId: string; local: string }>();
   const diagnostics: Diagnostic[] = [];
+  // §3.0 E_ENABLE_IDENTIFIER：内部 g_* 标识符不得与用户块 ID / 局部变量冲突
+  const guards = graph.guards ?? [];
+  const reserved = new Map<string, string>();
+  for (const decl of guards) {
+    const id = guardIdent(decl.instanceId);
+    for (const name of [`${id}_active`, `${id}_prev_active`]) {
+      const prev = reserved.get(name);
+      if (prev && prev !== decl.instanceId) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_IDENTIFIER,
+            `守卫内部标识符 "${name}" 冲突：${prev} 与 ${decl.instanceId}`,
+            decl.path,
+            { origin: { blockId: decl.instanceId } },
+          ),
+        );
+      } else if (!prev) reserved.set(name, decl.instanceId);
+    }
+    for (const out of decl.outportSignals) {
+      const name = `${id}_out_${sanitize(out.name)}`;
+      reserved.set(name, decl.instanceId);
+    }
+  }
+  if (guards.length > 0) {
+    for (const block of graph.blocks) {
+      const localId = block.id.split('/').pop() ?? '';
+      const hit = [block.id, localId].find((id) => /^g_/.test(id) && reserved.has(id));
+      if (hit) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_IDENTIFIER,
+            `用户块 ID "${block.id}" 与守卫内部标识符 "${hit}" 冲突（保留前缀 g_）`,
+            `${block.path}/id`,
+            { origin: { blockId: block.id } },
+          ),
+        );
+      }
+    }
+  }
   for (const block of graph.blocks) {
     if (block.type !== 'Compute') continue;
     const info = infoByBlock.get(block.id);
@@ -666,6 +742,16 @@ export function detectLocalNameCollisions(
     const names = [...new Set([...Object.keys(info.localTypes), ...Object.keys(info.loopIndexTypes)])].sort();
     for (const local of names) {
       const varName = `loc_${sanitize(block.id)}_${sanitize(local)}`;
+      if (reserved.has(varName)) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_IDENTIFIER,
+            `局部变量 C 标识符 "${varName}" 与守卫内部标识符冲突（${block.id}.${local}）`,
+            `${block.path}/params/body`,
+            { origin: { blockId: block.id } },
+          ),
+        );
+      }
       const prev = used.get(varName);
       if (prev) {
         diagnostics.push(
@@ -706,6 +792,22 @@ export function emitComponentC(
   const stateTable = new NameTable('x_');
   const stateFields = new Map<string, string>();
   for (const state of schedule.states) stateFields.set(state.id, stateTable.take(state.id, `x_${sanitize(state.id)}`));
+
+  // 守卫活动位与保持寄存器字段（无 guards 时不分配，保证旧模型逐字节不变）
+  const guards = graph.guards ?? [];
+  const guardActiveVars = new Map<string, string>();
+  const guardOutFields = new Map<string, string>();
+  const holdBySignal = new Map<string, string>();
+  for (const decl of guards) {
+    const id = guardIdent(decl.instanceId);
+    guardActiveVars.set(decl.guard, `${id}_active`);
+    guardActiveVars.set(decl.instanceId, `${id}_active`);
+    for (const out of decl.outportSignals) {
+      const field = `${id}_out_${sanitize(out.name)}`;
+      guardOutFields.set(`${decl.instanceId}:${out.name}`, field);
+      holdBySignal.set(out.signal, `state->${field}`);
+    }
+  }
 
   // 全局参数结构体（按名称排序保证输出稳定）
   const parameters = graph.parameters ?? {};
@@ -781,9 +883,13 @@ export function emitComponentC(
     outFields,
     storeFields,
     helpers: new Map(),
+    guardActiveVars,
+    guardOutFields,
+    holdBySignal,
   };
 
-  const signalExpr = (signal: string): string => {
+  /** 原始信号表达式（不经保持寄存器替换，供使能判据与保持寄存器更新使用） */
+  const rawSignalExpr = (signal: string): string => {
     if (signal.startsWith('store:')) {
       const variable = signal.slice('store:'.length);
       const field = storeFields.get(variable);
@@ -804,6 +910,8 @@ export function emitComponentC(
     }
     return signalVars.get(signal) ?? '0';
   };
+
+  const signalExpr = (signal: string): string => holdBySignal.get(signal) ?? rawSignalExpr(signal);
 
   // 转换辅助函数收集（按首次使用 order 排序去重）
   const convertCalls = new Map<string, { name: string; from: DataType; to: DataType }>();
@@ -826,6 +934,8 @@ export function emitComponentC(
     ...Object.values(inference.stateTypes),
     ...Object.values(inference.convertInputTypes),
     ...Object.values(inference.storeTypes),
+    ...Object.values(inference.guardOutputTypes ?? {}),
+    ...Object.values(inference.enableTypes ?? {}),
     ...inference.signalTypes.values(),
     ...parameterNames.map((paramName) => parameters[paramName]!.type),
     ...Object.values(inference.compute).flatMap((info) => [
@@ -875,7 +985,7 @@ export function emitComponentC(
   headerLines.push('} Out;');
   headerLines.push('');
   headerLines.push('typedef struct {');
-  if (schedule.states.length === 0 && !schedule.multiRate) {
+  if (schedule.states.length === 0 && !schedule.multiRate && guards.length === 0) {
     headerLines.push('  unsigned char _reserved;');
   }
   for (const state of schedule.states) {
@@ -884,6 +994,20 @@ export function emitComponentC(
     headerLines.push(
       `  ${C_TYPE[type]} ${stateFields.get(state.id)}; /* UnitDelay ${sanitize(state.id)}${rate ? ` | k=${rate.k}` : ''} */`,
     );
+  }
+  if (guards.length > 0) {
+    headerLines.push('  /* 使能守卫活动位与保持寄存器（§3.0） */');
+    for (const decl of guards) {
+      const id = guardIdent(decl.instanceId);
+      headerLines.push(`  bool ${id}_active;`);
+      headerLines.push(`  bool ${id}_prev_active;`);
+      for (const out of decl.outportSignals) {
+        const key = `${decl.instanceId}:${out.name}`;
+        const field = guardOutFields.get(key)!;
+        const type = inference.guardOutputTypes?.[key] ?? options.defaults.float;
+        headerLines.push(`  ${C_TYPE[type]} ${field}; /* guard out ${sanitize(out.name)} */`);
+      }
+    }
   }
   if (schedule.multiRate) {
     headerLines.push(`  unsigned int n; /* multi-rate counter: base period, wrap at ${schedule.lcm} */`);
@@ -933,7 +1057,7 @@ export function emitComponentC(
   src.push('void init(State *state) {');
   src.push('  (void)state;');
   if (parameterNames.length > 0) src.push('  (void)model_params;');
-  if (schedule.states.length === 0 && !schedule.multiRate) {
+  if (schedule.states.length === 0 && !schedule.multiRate && guards.length === 0) {
     src.push('  /* 无 1/z 状态与计数器 */');
   }
   for (const state of schedule.states) {
@@ -945,6 +1069,20 @@ export function emitComponentC(
     const ref = state.paramRefs?.x0;
     const initExpr = ref ? castTo(type, paramExpr(ref)) : formatLiteral(x0, type);
     src.push(`  state->${field} = ${initExpr}; /* ${sanitize(state.id)} */`);
+  }
+  if (guards.length > 0) {
+    src.push('  /* ---- 使能守卫活动位（初值 false）与保持寄存器初值 ---- */');
+    for (const decl of guards) {
+      const id = guardIdent(decl.instanceId);
+      src.push(`  state->${id}_active = false;`);
+      src.push(`  state->${id}_prev_active = false;`);
+      for (const out of decl.outportSignals) {
+        const key = `${decl.instanceId}:${out.name}`;
+        const field = guardOutFields.get(key)!;
+        const type = inference.guardOutputTypes?.[key] ?? options.defaults.float;
+        src.push(`  state->${field} = ${formatLiteral(out.initialOutput, type)}; /* ${sanitize(out.name)} */`);
+      }
+    }
   }
   if (schedule.multiRate) src.push('  state->n = 0u;');
   if (writeBlocks.length > 0) {
@@ -1003,6 +1141,45 @@ export function emitComponentC(
   }
   src.push(...localDecls);
   src.push('');
+
+  // 守卫活动位求值（外层到内层）与激活重置
+  if (guards.length > 0) {
+    src.push('  /* ---- 使能判据（外层到内层，active = parent_active && (enable > 0)） ---- */');
+    for (const decl of guards) {
+      const activeVar = guardActiveVars.get(decl.guard)!;
+      const parentVar = decl.parentGuard
+        ? guardActiveVars.get(decl.parentGuard) ??
+          guardIdent(decl.parentGuard.split('\u0000').pop() ?? '')
+        : undefined;
+      const enableExpr = rawSignalExpr(decl.enableSignal);
+      src.push(`  bool ${activeVar} = ${parentVar ? `(${parentVar}) && ` : ''}((${enableExpr}) > 0);`);
+    }
+    src.push('');
+    src.push('  /* ---- 激活重置（statesWhenEnabling = reset） ---- */');
+    for (const decl of guards) {
+      if (decl.statesWhenEnabling !== 'reset') continue;
+      const activeVar = guardActiveVars.get(decl.guard)!;
+      const id = guardIdent(decl.instanceId);
+      const lines: string[] = [];
+      for (const state of schedule.states) {
+        const stateGuard = state.guard ?? inferGuardKeyFromId(state.id, guards);
+        if (stateGuard !== decl.guard) continue;
+        const type = inference.stateTypes[state.id] ?? options.defaults.float;
+        const rawX0 = state.params.x0;
+        let x0 = rawX0 === undefined ? 0 : typeof rawX0 === 'number' ? rawX0 : Number(rawX0);
+        if (!Number.isFinite(x0) || !valueFits(x0, type)) x0 = 0;
+        const field = stateFields.get(state.id)!;
+        const ref = state.paramRefs?.x0;
+        const initExpr = ref ? castTo(type, paramExpr(ref)) : formatLiteral(x0, type);
+        lines.push(`    state->${field} = ${initExpr}; /* ${sanitize(state.id)} */`);
+      }
+      if (lines.length === 0) continue;
+      src.push(`  if (${activeVar} && !state->${id}_prev_active) {`);
+      src.push(...lines);
+      src.push('  }');
+    }
+    src.push('');
+  }
   src.push('  /* ---- 组合块（拓扑序，每拍求值） ---- */');
   for (const block of schedule.order) {
     if (block.type === 'Constant' && elidedConstantSignals.has(`${block.id}:y`)) continue;
@@ -1056,7 +1233,14 @@ export function emitComponentC(
       statements.push(...bodyLines.map((line) => line.trimStart()));
     }
     src.push(`  /* block: ${sanitize(block.id)} (${block.type}) */`);
-    for (const st of statements) src.push(`  ${st}`);
+    const blockGuard = guardVarOf(guardActiveVars, block.guard ?? inferGuardKeyFromId(block.id, guards));
+    if (blockGuard) {
+      src.push(`  if (${blockGuard}) {`);
+      for (const st of statements) src.push(`    ${st}`);
+      src.push('  }');
+    } else {
+      for (const st of statements) src.push(`  ${st}`);
+    }
     blockStatements.push({ blockId: block.id, statements });
   }
   src.push('');
@@ -1077,10 +1261,42 @@ export function emitComponentC(
     const state = schedule.states.find((s) => stateFields.get(s.id) === decl.field)!;
     const rate = schedule.rates[state.id];
     const k = rate?.k ?? 1;
+    let writeLine: string;
     if (schedule.multiRate && k > 1) {
-      src.push(`  if ((state->n % ${k}u) == 0u) { state->${decl.field} = ${decl.nextName}; }`);
+      writeLine = `  if ((state->n % ${k}u) == 0u) { state->${decl.field} = ${decl.nextName}; }`;
     } else {
-      src.push(`  state->${decl.field} = ${decl.nextName};`);
+      writeLine = `  state->${decl.field} = ${decl.nextName};`;
+    }
+    const stateGuard = guardVarOf(
+      guardActiveVars,
+      state.guard ?? inferGuardKeyFromId(state.id, guards),
+    );
+    if (stateGuard) {
+      src.push(`  if (${stateGuard}) { ${writeLine.trim()} }`);
+    } else {
+      src.push(writeLine);
+    }
+  }
+  if (guards.length > 0) {
+    src.push('');
+    src.push('  /* ---- 守卫输出保持寄存器（held 保持；reset 回到 initialOutput） ---- */');
+    for (const decl of guards) {
+      if (decl.outportSignals.length === 0) continue;
+      const activeVar = guardActiveVars.get(decl.guard)!;
+      const id = guardIdent(decl.instanceId);
+      for (const out of decl.outportSignals) {
+        const key = `${decl.instanceId}:${out.name}`;
+        const field = guardOutFields.get(key)!;
+        const type = inference.guardOutputTypes?.[key] ?? options.defaults.float;
+        const expr = castTo(type, rawSignalExpr(out.signal));
+        src.push(`  if (${activeVar}) { state->${field} = ${expr}; }`);
+        if (decl.disabledOutput === 'reset') {
+          const local = `${id}_out_${sanitize(out.name)}`;
+          src.push(
+            `  else { ${C_TYPE[type]} ${local} = ${formatLiteral(out.initialOutput, type)}; state->${field} = ${local}; }`,
+          );
+        }
+      }
     }
   }
   src.push('');
@@ -1119,6 +1335,16 @@ export function emitComponentC(
     for (const item of pending) src.push(`  ${item.commitStmt}`);
     for (const item of pending) {
       blockStatements.push({ blockId: item.blockId, statements: [item.tempStmt, item.commitStmt] });
+    }
+  }
+  if (guards.length > 0) {
+    src.push('');
+    src.push('  /* ---- 守卫活动位步末提交 ---- */');
+    for (const decl of guards) {
+      const id = guardIdent(decl.instanceId);
+      const activeVar = guardActiveVars.get(decl.guard)!;
+      src.push(`  state->${id}_prev_active = ${activeVar};`);
+      src.push(`  state->${id}_active = ${activeVar};`);
     }
   }
   src.push('}');

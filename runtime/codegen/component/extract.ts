@@ -9,7 +9,10 @@ import type {
   DataType,
   Diagnostic,
   Edge,
+  EnableSpec,
   FunctionRegistry,
+  GuardDecl,
+  GuardKey,
   IRStatement,
   Line,
   PortRef,
@@ -54,6 +57,8 @@ export interface TargetInput {
   rawDtype?: unknown;
   blockId: string;
   path: string;
+  /** §3.0 自动生成的使能输入端口 */
+  role?: 'enable';
 }
 
 /** 输出端口：类型由上游驱动信号推断，不声明 dtype */
@@ -79,6 +84,8 @@ export interface ComponentBlock {
   statements?: IRStatement[];
   /** 模块参数中引用全局参数的键 → 参数名（如 value / x0 / ts） */
   paramRefs?: Record<string, string>;
+  /** 所属使能实例的守卫键；缺省即无条件 */
+  guard?: GuardKey;
 }
 
 export interface LabelConstraint {
@@ -89,6 +96,15 @@ export interface LabelConstraint {
   rawDtype?: unknown;
   path: string;
   signal: string;
+}
+
+/** 展开后的守卫声明（§3.0 GuardDecl + 组件信号解析结果） */
+export interface ComponentGuard extends GuardDecl {
+  /** 展平后作为使能输入的组件信号 ID（`in:<name>` / `<block>:<port>` / `store:<name>`） */
+  enableSignal: string;
+  /** 各 Outport 对应的已解析组件信号 ID */
+  outportSignals: Array<{ name: string; signal: string; initialOutput: number }>;
+  path: string;
 }
 
 export interface ComponentGraph {
@@ -104,6 +120,8 @@ export interface ComponentGraph {
   localParameterTypes: Record<string, DataType>;
   /** 嵌套子模块接口标签的类型断言（signal 必须为 dtype） */
   labelConstraints: LabelConstraint[];
+  /** 守卫声明（外层到内层；无 enable 时缺省） */
+  guards?: ComponentGuard[];
   warnings: Diagnostic[];
 }
 
@@ -128,6 +146,7 @@ interface RawBlock {
   index: number;
   paramRefs?: Record<string, string>;
   localParams?: LocalScope;
+  guard?: GuardKey;
 }
 
 interface LabelInfo {
@@ -139,6 +158,8 @@ interface LabelInfo {
   path: string;
   /** 属于目标定义本身（根边界端口） */
   root: boolean;
+  /** 自动生成的使能端口标签 */
+  role?: 'enable';
 }
 
 interface SubInstance {
@@ -147,7 +168,22 @@ interface SubInstance {
   outputLabels: Map<string, string>;
 }
 
+interface GuardSeed {
+  instanceId: string;
+  parentGuard: GuardKey;
+  guard: GuardKey;
+  enableLabelId: string;
+  statesWhenEnabling: 'hold' | 'reset';
+  disabledOutput: 'hold' | 'reset';
+  initialOutput: number;
+  /** 该实例 Outport 标签 ID、名称与端口级 initialOutput */
+  outports: Array<{ name: string; labelId: string; initialOutput: number }>;
+  path: string;
+}
+
 const SEP = '\u0000';
+/** 与编译器 §3.0 一致的合成使能 Inport ID */
+const ENABLE_INPORT_ID = '__enable_inport__';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -440,11 +476,14 @@ export function extractComponentGraph(
     return undefined;
   };
 
+  const guardSeeds: GuardSeed[] = [];
+
   const inlineDef = (
     def: SubsystemDef,
     defId: string,
     prefix: string,
     localChain: readonly LocalScope[],
+    parentGuard: GuardKey = '',
   ): void => {
     if (stack.length >= SUBSYSTEM_MAX_DEPTH) {
       diag(
@@ -465,6 +504,56 @@ export function extractComponentGraph(
     stack.push(defId);
     const blocks = Array.isArray(def.blocks) ? def.blocks : [];
     const lines = Array.isArray(def.lines) ? def.lines : [];
+    const enableSpec: EnableSpec | undefined = (def as SubsystemDef & { enable?: EnableSpec }).enable;
+    const instanceId = prefix === '' ? options.targetId : prefix.replace(/\/$/, '');
+    // 只有声明 enable 的定义才形成一层守卫；无 enable 的定义透传外层守卫
+    const ownGuard: GuardKey = enableSpec
+      ? (parentGuard ? `${parentGuard}${SEP}${instanceId}` : instanceId)
+      : parentGuard;
+    const defPath = `/semantic/subsystems/${escapePointer(defId)}`;
+    if (enableSpec) {
+      const portName = typeof enableSpec.portName === 'string' && enableSpec.portName.trim() !== ''
+        ? enableSpec.portName.trim()
+        : 'en';
+      const enableLabelId = `${prefix}${ENABLE_INPORT_ID}`;
+      labels.set(enableLabelId, {
+        id: enableLabelId,
+        kind: 'Inport',
+        name: portName,
+        dtype: 'bool',
+        rawDtype: 'bool',
+        path: defPath,
+        root: prefix === '',
+        role: 'enable',
+      });
+      const initialOutput = typeof enableSpec.initialOutput === 'number' && Number.isFinite(enableSpec.initialOutput)
+        ? enableSpec.initialOutput
+        : 0;
+      guardSeeds.push({
+        instanceId,
+        parentGuard,
+        guard: ownGuard,
+        enableLabelId,
+        statesWhenEnabling: enableSpec.statesWhenEnabling === 'reset' ? 'reset' : 'hold',
+        disabledOutput: enableSpec.disabledOutput === 'reset' ? 'reset' : 'hold',
+        initialOutput,
+        outports: blocks
+          .filter((b): b is SemanticBlock => !!b && b.type === 'Outport')
+          .map((b, idx) => {
+            const params = isRecord(b.params) ? b.params : {};
+            return {
+              name: parseLabelName(b),
+              labelId: `${prefix}${String(b.id ?? `out${idx}`)}`,
+              initialOutput:
+                typeof params.initialOutput === 'number' && Number.isFinite(params.initialOutput)
+                  ? params.initialOutput
+                  : initialOutput,
+            };
+          })
+          .filter((out) => out.name !== ''),
+        path: defPath,
+      });
+    }
     const localById = new Map<string, { block: SemanticBlock; index: number }>();
     blocks.forEach((block, index) => {
       if (!block || typeof block !== 'object') return;
@@ -551,9 +640,18 @@ export function extractComponentGraph(
           { ...parameters, ...effectiveLocals.resolved },
         );
         if (childLocals === undefined) continue;
-        inlineDef(subDef, subDefId, subPrefix, [...localChain, childLocals]);
+        inlineDef(subDef, subDefId, subPrefix, [...localChain, childLocals], ownGuard);
         const inputLabels = new Map<string, string>();
         const outputLabels = new Map<string, string>();
+        const subEnable = (subDef as SubsystemDef & { enable?: EnableSpec }).enable;
+        if (subEnable) {
+          inputLabels.set(
+            typeof subEnable.portName === 'string' && subEnable.portName.trim() !== ''
+              ? subEnable.portName.trim()
+              : 'en',
+            `${subPrefix}${ENABLE_INPORT_ID}`,
+          );
+        }
         for (const subBlock of subDef.blocks ?? []) {
           if (!subBlock || typeof subBlock !== 'object') continue;
           if (subBlock.type !== 'Inport' && subBlock.type !== 'Outport') continue;
@@ -604,6 +702,7 @@ export function extractComponentGraph(
         rawBlocks.set(newId, {
           id: newId, type, params, path, defId, index,
           ...(Object.keys(effectiveLocals.keys).length > 0 ? { localParams: effectiveLocals } : {}),
+          ...(ownGuard !== '' ? { guard: ownGuard } : {}),
         });
         continue;
       }
@@ -627,6 +726,7 @@ export function extractComponentGraph(
       rawBlocks.set(newId, {
         id: newId, type, params, path, defId, index,
         ...(Object.keys(effectiveLocals.keys).length > 0 ? { localParams: effectiveLocals } : {}),
+        ...(ownGuard !== '' ? { guard: ownGuard } : {}),
       });
     }
 
@@ -904,6 +1004,7 @@ export function extractComponentGraph(
       path: raw.path,
       defId: raw.defId,
       index: raw.index,
+      ...(raw.guard !== undefined ? { guard: raw.guard } : {}),
     });
     fromZero.set(raw.id, zeroId);
   }
@@ -1195,6 +1296,55 @@ export function extractComponentGraph(
     return resolveSource(inc[0]!.from, new Set<string>());
   };
 
+  /** 解析后的组件信号 ID → 契约 PortRef 形态 */
+  const signalToPortRef = (signal: string): PortRef => {
+    if (signal.startsWith('in:')) return { block: '@input', port: signal.slice(3) };
+    if (signal.startsWith('store:')) return { block: 'store', port: signal.slice(6) };
+    const sep = signal.lastIndexOf(':');
+    return sep > 0
+      ? { block: signal.slice(0, sep), port: signal.slice(sep + 1) }
+      : { block: signal, port: 'y' };
+  };
+
+  // 守卫声明：按外层到内层顺序，把使能信号与 Outport 源解析为展平组件信号
+  const guards: ComponentGuard[] | undefined = guardSeeds.length > 0
+    ? guardSeeds.map((seed) => {
+        // 使能信号来自该实例的合成 Inport 标签输入连线；根使能标签无上游，解析为 in:<name>
+        const enableInc = incoming.get(endpointKey(seed.enableLabelId, 'u')) ?? [];
+        const enableSignal = enableInc.length > 0
+          ? resolveSource(enableInc[0]!.from, new Set<string>()) ?? '0'
+          : labels.get(seed.enableLabelId)?.root
+            ? `in:${labels.get(seed.enableLabelId)!.name}`
+            : '0';
+        const outportSources = seed.outports.map((out) => {
+          const inc = incoming.get(endpointKey(out.labelId, 'u')) ?? [];
+          const signal = inc.length > 0
+            ? resolveSource(inc[0]!.from, new Set<string>()) ?? '0'
+            : '0';
+          return {
+            name: out.name,
+            source: signalToPortRef(signal),
+            initialOutput: out.initialOutput,
+            signal,
+          };
+        });
+        return {
+          instanceId: seed.instanceId,
+          parentGuard: seed.parentGuard,
+          guard: seed.guard,
+          enableSource: signalToPortRef(enableSignal),
+          enableSignal,
+          statesWhenEnabling: seed.statesWhenEnabling,
+          disabledOutput: seed.disabledOutput,
+          initialOutput: seed.initialOutput,
+          outportSources: outportSources.map(({ name, source, initialOutput }) => ({ name, source, initialOutput })),
+          outportSignals: outportSources.map(({ name, signal, initialOutput }) => ({ name, signal, initialOutput })),
+          path: seed.path,
+        };
+      })
+    : undefined;
+  if (guards) guards.sort((a, b) => a.guard.split(SEP).length - b.guard.split(SEP).length);
+
   const blocks: ComponentBlock[] = [];
   for (const raw of sortedRaw) {
     if (raw.type === 'Goto' || raw.type === 'From') continue;
@@ -1224,6 +1374,7 @@ export function extractComponentGraph(
       ...(raw.paramRefs ? { paramRefs: raw.paramRefs } : {}),
       ...(parsed ? { parsed } : {}),
       ...(statements ? { statements } : {}),
+      ...(raw.guard !== undefined ? { guard: raw.guard } : {}),
     });
   }
   if (failed) return { ok: false, diagnostics };
@@ -1252,6 +1403,7 @@ export function extractComponentGraph(
         rawDtype: label.rawDtype,
         blockId: label.id,
         path: label.path,
+        ...(label.role ? { role: label.role } : {}),
       });
     } else {
       const inc = incoming.get(endpointKey(label.id, 'u')) ?? [];
@@ -1328,7 +1480,9 @@ export function extractComponentGraph(
     );
     return { ok: false, diagnostics };
   }
-  inputs.sort(compareLabels);
+  // 使能输入恒置于所有输入端口最前面，其余端口沿用既有排序
+  const enableInputs = inputs.filter((input) => input.role === 'enable');
+  const normalInputs = inputs.filter((input) => input.role !== 'enable').sort(compareLabels);
   outputs.sort(compareLabels);
   return {
     ok: true,
@@ -1336,13 +1490,14 @@ export function extractComponentGraph(
     graph: {
       targetId: options.targetId,
       targetDefId: options.defId,
-      inputs,
+      inputs: [...enableInputs, ...normalInputs],
       outputs,
       blocks,
       constants,
       parameters,
       localParameterTypes,
       labelConstraints,
+      ...(guards && guards.length > 0 ? { guards } : {}),
       warnings,
     },
   };

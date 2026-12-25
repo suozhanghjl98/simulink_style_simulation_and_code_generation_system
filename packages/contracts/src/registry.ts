@@ -12,6 +12,8 @@ export interface PortSpec {
   direction: PortDirection;
   type: ValueType;
   dimension?: number;
+  /** 仅自动生成的使能输入端口带 role: 'enable' */
+  role?: 'enable';
 }
 
 export interface SamplePeriodRule {

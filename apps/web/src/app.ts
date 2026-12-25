@@ -109,9 +109,13 @@ import { createNodeComponentMap, type NodeComponentMap } from './ui/nodes';
 import { createInspector, resolveDiagnosticLocation, type Inspector } from './ui/inspector';
 import { gotoRenameStore } from './ui/inspector/gotoRenameStore';
 import {
+  normalizeStatesWhenEnabling,
+  subsystemEnableCommand,
+  subsystemEnableOf,
   subsystemInspectorParams,
   subsystemParametersSignature,
   subsystemParameterValuesSchema,
+  type SubsystemEnableConfig,
 } from './ui/inspector/subsystemParameters';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
 import {
@@ -2661,6 +2665,100 @@ function portLabelInspectorParams(
   return picked;
 }
 
+/** 子模块检查器「使能端口」独立段落的 DOM 引用（随 store 回写，不重建检查器） */
+interface SubsystemEnableFields {
+  readonly defId: string;
+  readonly section: HTMLElement;
+  readonly checkbox: HTMLInputElement;
+  readonly select: HTMLSelectElement;
+  readonly configRow: HTMLElement;
+}
+
+function syncSubsystemEnableFields(
+  fields: SubsystemEnableFields | null,
+  enable: SubsystemEnableConfig | undefined,
+): void {
+  if (!fields) return;
+  const active = enable !== undefined;
+  fields.checkbox.checked = active;
+  fields.configRow.hidden = !active;
+  fields.select.value = normalizeStatesWhenEnabling(enable?.statesWhenEnabling);
+}
+
+/** 构造「使能端口」复选框 + 「禁用→使能时状态」下拉的独立 section */
+function createSubsystemEnableSection(
+  doc: Document,
+  defId: string,
+  enable: SubsystemEnableConfig | undefined,
+  getEnable: () => SubsystemEnableConfig | undefined,
+  onEnableChange: (next: SubsystemEnableConfig | undefined) => void,
+): SubsystemEnableFields {
+  const section = doc.createElement('section');
+  section.setAttribute('data-testid', 'subsystem-enable-section');
+  section.style.cssText = 'flex:0 0 auto;border-top:1px solid #dce3ef;padding:8px 10px;';
+
+  const title = doc.createElement('h3');
+  title.className = 'match-panel-title';
+  title.textContent = '使能端口';
+  section.appendChild(title);
+
+  const checkLabel = doc.createElement('label');
+  checkLabel.style.cssText =
+    'display:flex;align-items:center;gap:6px;margin:0 0 6px;font-size:11px;color:#33415c;cursor:pointer;';
+  const checkbox = doc.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.setAttribute('data-testid', 'subsystem-enable-checkbox');
+  checkbox.style.cssText = 'width:auto;padding:0;margin:0;vertical-align:middle;';
+  checkLabel.appendChild(checkbox);
+  checkLabel.appendChild(doc.createTextNode('启用使能端口（默认禁止）'));
+  section.appendChild(checkLabel);
+
+  const configRow = doc.createElement('div');
+  configRow.setAttribute('data-testid', 'subsystem-enable-config');
+  configRow.style.cssText = 'display:flex;flex-direction:column;gap:2px;';
+  const selectLabel = doc.createElement('label');
+  selectLabel.textContent = '禁用→使能时状态';
+  selectLabel.style.cssText = 'margin:0 0 2px;font-size:11px;color:#7d8fb3;';
+  const select = doc.createElement('select');
+  select.setAttribute('data-testid', 'subsystem-enable-states');
+  select.style.cssText =
+    'width:100%;padding:5px 7px;border:1px solid #dce3ef;border-radius:5px;font-size:12px;font-family:inherit;';
+  for (const [value, text] of [
+    ['hold', '保持（hold，默认）'],
+    ['reset', '复位（reset）'],
+  ] as const) {
+    const option = doc.createElement('option');
+    option.value = value;
+    option.textContent = text;
+    select.appendChild(option);
+  }
+  configRow.appendChild(selectLabel);
+  configRow.appendChild(select);
+  section.appendChild(configRow);
+
+  const fields: SubsystemEnableFields = { defId, section, checkbox, select, configRow };
+  syncSubsystemEnableFields(fields, enable);
+  checkbox.addEventListener('change', () => {
+    const current = getEnable();
+    onEnableChange(
+      checkbox.checked
+        ? {
+            ...(current ?? {}),
+            statesWhenEnabling: normalizeStatesWhenEnabling(current?.statesWhenEnabling),
+          }
+        : undefined,
+    );
+  });
+  select.addEventListener('change', () => {
+    const current = getEnable();
+    onEnableChange({
+      ...(current ?? {}),
+      statesWhenEnabling: normalizeStatesWhenEnabling(select.value),
+    });
+  });
+  return fields;
+}
+
 /** 选中块 → 检查器；诊断激活时只做字段/字符高亮，不重建检查器 */
 function InspectorHost(props: { services: AppServices }): ReactElement {
   const { services } = props;
@@ -2674,6 +2772,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const gotoTagInputRef = useRef<HTMLInputElement | null>(null);
+  const enableFieldsRef = useRef<SubsystemEnableFields | null>(null);
   /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
   const formFieldsRef = useRef<readonly string[] | null>(null);
   const blockId = selected[0];
@@ -3022,6 +3121,19 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       info.setAttribute('data-testid', 'subsystem-definition');
       info.textContent = `子模块定义：${typeof definition === 'string' ? definition : ''}`;
       inspector.element.appendChild(info);
+      if (subsystemDefinitionId && current.semantic.subsystems?.[subsystemDefinitionId]) {
+        const defId = subsystemDefinitionId;
+        const getEnable = (): SubsystemEnableConfig | undefined =>
+          subsystemEnableOf(services.store.getDocument().semantic.subsystems?.[defId]);
+        enableFieldsRef.current = createSubsystemEnableSection(
+          doc,
+          defId,
+          getEnable(),
+          getEnable,
+          (next) => services.store.dispatch(subsystemEnableCommand(defId, next)),
+        );
+        inspector.element.appendChild(enableFieldsRef.current.section);
+      }
     }
     if (isGotoBlock) {
       const doc = services.document;
@@ -3083,6 +3195,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     services.holder.inspector = inspector;
     return () => {
       gotoTagInputRef.current = null;
+      enableFieldsRef.current = null;
       const pendingRequest = gotoRenameStore.getState().request;
       if (pendingRequest?.blockId === blockId) {
         gotoRenameStore.getState().close();
@@ -3139,6 +3252,15 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     }
   }, [services, isGotoBlock, gotoTag]);
 
+  // 外部回写子模块使能开关与状态子配置（撤销/重做/切换选中块/加载文档）
+  useEffect(() => {
+    const fields = enableFieldsRef.current;
+    if (!fields || !subsystemDefinitionId || fields.defId !== subsystemDefinitionId) return;
+    syncSubsystemEnableFields(
+      fields,
+      subsystemEnableOf(current.semantic.subsystems?.[subsystemDefinitionId]),
+    );
+  }, [current, subsystemDefinitionId]);
 
   // 激活诊断：目标块匹配当前检查器且定位成功时高亮字段/字符区间并滚动可见
   useEffect(() => {

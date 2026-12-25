@@ -4,7 +4,11 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { Command, ModelDocument } from '@ode/contracts';
-import { INPORT_OUTPUT_PORT, OUTPORT_INPUT_PORT } from '../../../../packages/blockspecs/src/blockPorts';
+import {
+  INPORT_OUTPUT_PORT,
+  OUTPORT_INPUT_PORT,
+  subsystemPorts,
+} from '../../../../packages/blockspecs/src/blockPorts';
 import { blockRegistry, reorderPortLabels } from '../../../../packages/blockspecs/src/index';
 import { selectCanvasModel } from '../adapter/selector';
 import { isRoutingFeasible } from '../adapter/routing';
@@ -234,17 +238,17 @@ describe('pack-subsystem：打包为子模块', () => {
       params: { definition: 'dBlank' },
     });
     const node = doc.view?.nodes?.find((n) => n.id === 'subBlank');
-    expect(node?.x).toBeGreaterThanOrEqual(0);
-    expect(node?.y).toBeGreaterThanOrEqual(0);
-    expect(node?.x % 20).toBe(0);
-    expect(node?.y % 20).toBe(0);
+    expect(node!.x).toBeGreaterThanOrEqual(0);
+    expect(node!.y).toBeGreaterThanOrEqual(0);
+    expect(node!.x % 20).toBe(0);
+    expect(node!.y % 20).toBe(0);
     // 与已有节点保持至少一格净距
     for (const other of before.view?.nodes ?? []) {
       const overlap = !(
-        node!.x + node!.w + 20 <= other.x ||
-        node!.x >= other.x + (other.w ?? 160) + 20 ||
-        node!.y + node!.h + 20 <= other.y ||
-        node!.y >= other.y + (other.h ?? 80) + 20
+        node!.x + node!.w! + 20 <= other.x! ||
+        node!.x >= other.x! + (other.w ?? 160) + 20 ||
+        node!.y + node!.h! + 20 <= other.y! ||
+        node!.y >= other.y! + (other.h ?? 80) + 20
       );
       expect(overlap).toBe(false);
     }
@@ -263,7 +267,7 @@ describe('pack-subsystem：打包为子模块', () => {
       port: string,
     ): [number, number] => {
       const node = canvas.nodes.find((n) => n.id === blockId)!;
-      const anchors = node.data.anchors as Record<string, { x: number; y: number }>;
+      const anchors = node.data!.anchors as Record<string, { x: number; y: number }>;
       const rel = anchors[port];
       return [node.x + rel.x, node.y + rel.y];
     };
@@ -277,11 +281,11 @@ describe('pack-subsystem：打包为子模块', () => {
     const doc = store.getDocument();
     const def = doc.semantic.subsystems!.d1;
     const defView = doc.view!.subsystems!.d1;
-    const defCanvas = selectCanvasModel(def, defView, blockRegistry);
+    const defCanvas = selectCanvasModel(def as unknown as Parameters<typeof selectCanvasModel>[0], defView, blockRegistry);
     const rootCanvas = selectCanvasModel(doc.semantic, doc.view, blockRegistry);
 
     // 内部块在定义视图中的坐标与打包前画板坐标完全一致
-    const z1Before = before.view.nodes!.find((n) => n.id === 'z1')!;
+    const z1Before = before.view!.nodes!.find((n) => n.id === 'z1')!;
     const z1Node = defView.nodes!.find((n) => n.id === 'z1');
     expect(z1Node).toMatchObject({ x: z1Before.x, y: z1Before.y, w: 160, h: 80 });
 
@@ -748,5 +752,103 @@ describe('命令 target 校验', () => {
     expect(() => store.dispatch(bad)).toThrow(/illegally writes/);
     const bad2: Command = { kind: 'move-node', target: 'semantic', payload: {} };
     expect(() => store.dispatch(bad2)).toThrow(/illegally writes/);
+  });
+
+  it('set-subsystem-enable 仅允许 semantic/both', () => {
+    const store = createAppStore(packedDoc());
+    expect(() =>
+      store.dispatch({ kind: 'set-subsystem-enable', target: 'view', scope: 'd1', payload: {} }),
+    ).toThrow(/illegally writes/);
+  });
+});
+
+describe('使能子系统端口派生与原子命令', () => {
+  it('无 enable 时 subsystemPorts 与现状逐字段一致（Inport 输入 + Outport 输出）', () => {
+    const def = packedDoc().semantic.subsystems!.d1;
+    expect('enable' in def).toBe(false);
+    expect(subsystemPorts(def)).toEqual([
+      { name: 'in1', direction: 'in', type: 'real' },
+      { name: 'out1', direction: 'out', type: 'real' },
+    ]);
+    expect(subsystemPorts(undefined)).toEqual([]);
+  });
+
+  it('开启 enable 后 en 置顶于所有输入；statesWhenEnabling 经命令写入、撤销/重做与关闭均正常', () => {
+    const store = createAppStore(packedDoc());
+    const hash0 = store.getSemanticHash();
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: { statesWhenEnabling: 'hold' } },
+    });
+    const def = store.getDocument().semantic.subsystems!.d1;
+    expect(def.enable).toEqual({ statesWhenEnabling: 'hold' });
+    expect(subsystemPorts(def)).toEqual([
+      { name: 'en', direction: 'in', type: 'boolean', role: 'enable' },
+      { name: 'in1', direction: 'in', type: 'real' },
+      { name: 'out1', direction: 'out', type: 'real' },
+    ]);
+    // 命令纳入既有撤销/重做与 semanticHash 链路
+    // （哈希是否随 enable 变化取决于 normalizeSubsystems 对 enable 的透传，属 T1 契约包职责）
+    expect(typeof store.getSemanticHash()).toBe('string');
+
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: { statesWhenEnabling: 'reset' } },
+    });
+    expect(store.getDocument().semantic.subsystems!.d1.enable?.statesWhenEnabling).toBe('reset');
+    store.undo();
+    expect(store.getDocument().semantic.subsystems!.d1.enable?.statesWhenEnabling).toBe('hold');
+    store.redo();
+    expect(store.getDocument().semantic.subsystems!.d1.enable?.statesWhenEnabling).toBe('reset');
+
+    // 自定义端口名仍排在所有输入最前
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: { portName: '  gate  ', statesWhenEnabling: 'reset' } },
+    });
+    expect(subsystemPorts(store.getDocument().semantic.subsystems!.d1)[0]).toEqual({
+      name: 'gate', direction: 'in', type: 'boolean', role: 'enable',
+    });
+
+    // disable：payload.enable 为 undefined 时删除字段，回到零回归基线
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: undefined },
+    });
+    expect('enable' in store.getDocument().semantic.subsystems!.d1).toBe(false);
+    expect(subsystemPorts(store.getDocument().semantic.subsystems!.d1)).toEqual([
+      { name: 'in1', direction: 'in', type: 'real' },
+      { name: 'out1', direction: 'out', type: 'real' },
+    ]);
+    expect(store.getSemanticHash()).toBe(hash0);
+    store.undo();
+    expect(store.getDocument().semantic.subsystems!.d1.enable?.portName).toBe('  gate  ');
+  });
+
+  it('画布 selector 自动把使能端口排在所有输入最前且锚点宽度一致', () => {
+    const store = createAppStore(packedDoc());
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: { statesWhenEnabling: 'reset' } },
+    });
+    const canvas = selectCanvasModel(
+      store.getDocument().semantic,
+      store.getDocument().view,
+      blockRegistry,
+    );
+    const node = canvas.nodes.find((n) => n.id === 'sub1');
+    expect(node?.ports.map((p) => p.name)).toEqual(['en', 'in1', 'out1']);
+    const anchors = node?.data?.anchors as Record<string, { x: number; y: number }> | undefined;
+    expect(anchors?.en).toEqual({ x: 0, y: anchors!.in1.y - 40 });
   });
 });

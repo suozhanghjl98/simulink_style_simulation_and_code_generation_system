@@ -120,9 +120,26 @@ function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undef
         }
       }
     }
+    let enable: import('./model').EnableSpec | undefined;
+    if (isRecord(def.enable)) {
+      const rawEnable = def.enable;
+      enable = {
+        ...(typeof rawEnable.portName === 'string' ? { portName: rawEnable.portName } : {}),
+        ...(rawEnable.statesWhenEnabling === 'hold' || rawEnable.statesWhenEnabling === 'reset'
+          ? { statesWhenEnabling: rawEnable.statesWhenEnabling }
+          : {}),
+        ...(rawEnable.disabledOutput === 'hold' || rawEnable.disabledOutput === 'reset'
+          ? { disabledOutput: rawEnable.disabledOutput }
+          : {}),
+        ...(typeof rawEnable.initialOutput === 'number' && Number.isFinite(rawEnable.initialOutput)
+          ? { initialOutput: rawEnable.initialOutput }
+          : {}),
+      };
+    }
     out[key] = {
       ...(typeof def.name === 'string' ? { name: def.name } : {}),
       ...(parameters ? { parameters } : {}),
+      ...(enable ? { enable } : {}),
       blocks,
       lines,
     };

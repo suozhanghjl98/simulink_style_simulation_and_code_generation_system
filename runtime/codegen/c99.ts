@@ -385,6 +385,167 @@ class CodeBuilder {
 
 /* ------------------------------ 生成主流程 ------------------------------ */
 
+/* ------------------------------ Guard IR（§3.0 契约） ------------------------------ */
+
+interface GuardPortRef {
+  block: string;
+  port: string;
+}
+
+interface GuardOutportSource {
+  name: string;
+  source: GuardPortRef;
+  initialOutput: number;
+}
+
+/** 与 §3.0 GuardDecl 同构；以结构类型读取，避免与并行契约包产生时序耦合 */
+interface EnableGuardDecl {
+  instanceId: string;
+  parentGuard: string;
+  guard: string;
+  enableSource: GuardPortRef;
+  statesWhenEnabling: 'hold' | 'reset';
+  disabledOutput: 'hold' | 'reset';
+  initialOutput: number;
+  outportSources: GuardOutportSource[];
+}
+
+type GuardKey = string;
+type GuardedPlanNode = PlanNode & { guard?: GuardKey };
+type GuardedSink = Sink & { guard?: GuardKey };
+type GuardedComputePlan = ComputePlan & {
+  guards?: EnableGuardDecl[];
+  nodes: GuardedPlanNode[];
+  sinks: GuardedSink[];
+};
+type GuardedExecutablePlan = ExecutablePlan & { guards?: EnableGuardDecl[] };
+
+function guardIdent(instanceId: string): string {
+  return `g_${sanitize(instanceId)}`;
+}
+
+/** GuardKey 归一化：去掉编译器生成的前导/尾随 \u0000 分隔符，统一为 '/' 路径 */
+function normalizeGuardKey(key: GuardKey): string {
+  return key.replace(/^\u0000+|\u0000+$/g, '').replace(/\u0000/g, '/');
+}
+
+function readGuards(plan: ComputePlan, executable: Partial<ExecutablePlan>): EnableGuardDecl[] {
+  const raw = (plan as GuardedComputePlan).guards ?? (executable as GuardedExecutablePlan).guards;
+  if (!Array.isArray(raw)) return [];
+  const result: EnableGuardDecl[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || typeof item.instanceId !== 'string' || !item.instanceId) continue;
+    result.push({
+      instanceId: item.instanceId,
+      parentGuard: typeof item.parentGuard === 'string' ? item.parentGuard : '',
+      guard: typeof item.guard === 'string' ? item.guard : item.instanceId,
+      enableSource: item.enableSource ?? { block: '', port: '' },
+      statesWhenEnabling: item.statesWhenEnabling === 'reset' ? 'reset' : 'hold',
+      disabledOutput: item.disabledOutput === 'reset' ? 'reset' : 'hold',
+      initialOutput: typeof item.initialOutput === 'number' && Number.isFinite(item.initialOutput)
+        ? item.initialOutput
+        : 0,
+      outportSources: Array.isArray(item.outportSources) ? item.outportSources : [],
+    });
+  }
+  // 外层到内层：守卫键分段数少的在前；同层保持声明顺序
+  return result.sort((a, b) => normalizeGuardKey(a.guard).split('/').length - normalizeGuardKey(b.guard).split('/').length);
+}
+
+/** 端点 → 候选键（兼容 block:port、@input:name、flatten 的 \u0000 分隔键、纯输入名） */
+function refCandidates(ref: GuardPortRef | undefined): string[] {
+  const block = String(ref?.block ?? '');
+  const port = String(ref?.port ?? '');
+  const keys: string[] = [];
+  const push = (value: string): void => {
+    if (value && !keys.includes(value)) keys.push(value);
+  };
+  if (block === '@input' || block === 'in' || block === 'input') {
+    push(`@input:${port}`);
+    push(`in:${port}`);
+    push(port);
+  } else if (block === '@const' || block === 'const') {
+    push(`@const:${port}`);
+    push(port);
+  } else if (block) {
+    push(`${block}:${port}`);
+    push(`${block}\u0000${port}`);
+    push(block);
+  } else if (port) {
+    push(port);
+  }
+  return keys;
+}
+
+/** 按实例路径前缀推断 ID 所属最内层守卫（兼容未显式标注 guard 的 sink/output） */
+function inferGuardOfId(id: string, guards: readonly EnableGuardDecl[]): GuardKey | undefined {
+  if (!id || guards.length === 0) return undefined;
+  const matches = guards
+    .filter((decl) => {
+      const path = normalizeGuardKey(decl.guard || decl.instanceId);
+      return id === path || id.startsWith(`${path}/`) || id.startsWith(`${path}.`) ||
+        id.startsWith(`${path}:`);
+    })
+    .sort((a, b) => normalizeGuardKey(b.guard).length - normalizeGuardKey(a.guard).length);
+  return matches[0] ? normalizeGuardKey(matches[0].guard) : undefined;
+}
+
+function guardActiveVar(ctx: CodegenContext, guardKey: GuardKey | undefined): string | undefined {
+  if (!guardKey || ctx.guards.length === 0) return undefined;
+  const normalized = normalizeGuardKey(guardKey);
+  const direct = ctx.guardVarByKey.get(normalized);
+  if (direct) return direct;
+  const tail = normalized.split('/').pop() ?? '';
+  return ctx.guardVarByKey.get(tail);
+}
+
+interface RefResolution {
+  expr: string;
+  slot?: number;
+  /** 若表达式由某个无条件节点提供，记录以便提前发射 */
+  hoist?: GuardedPlanNode;
+}
+
+function resolveRef(ctx: CodegenContext, ref: GuardPortRef | undefined): RefResolution {
+  const candidates = refCandidates(ref);
+  const srcById = ctx.sourceById as Map<string, string>;
+  // 固定源（状态/输入/常量）在 model_compute 阶段 3 已写入 v[source.slot]
+  // 先按源 id 精确匹配，再按名称匹配，避免端口名 "y" 误命中状态源
+  const sources = ctx.plan.sources ?? [];
+  const source = sources.find((src) => candidates.includes(src.id)) ??
+    sources.find((src) => src.name !== undefined && candidates.includes(src.name));
+  if (source !== undefined) return { expr: `v[${source.slot}]`, slot: source.slot };
+  for (const key of candidates) {
+    const expr = srcById.get(key);
+    if (expr !== undefined) {
+      const match = /^v\[(\d+)\]$/.exec(expr);
+      return match ? { expr, slot: Number(match[1]) } : { expr };
+    }
+    const constants = ctx.plan.constants ?? {};
+    if (Object.prototype.hasOwnProperty.call(constants, key)) {
+      const paramField = ctx.paramFields.get(key);
+      return { expr: paramField !== undefined ? `model_params.${paramField}` : formatReal(constants[key]!) };
+    }
+    const paramField = ctx.paramFields.get(key);
+    if (paramField !== undefined) return { expr: `model_params.${paramField}` };
+  }
+  // 由计算节点提供的信号：定位其输出槽位，并按需提前发射该无条件节点
+  const nodes = (ctx.plan.nodes ?? []) as GuardedPlanNode[];
+  for (const key of candidates) {
+    const producer = nodes.find(
+      (node) =>
+        !node.guard &&
+        (node.id === key || node.blockId === key || `${node.blockId ?? ''}:${key}` === key),
+    );
+    if (producer) {
+      return { expr: `v[${producer.out}]`, slot: producer.out, hoist: producer };
+    }
+  }
+  const logical = candidates.find((key) => ctx.fields.get(key) !== undefined) ?? candidates[0];
+  if (logical) return { expr: `in->${ctx.fields.take(logical)}` };
+  return { expr: '0.0' };
+}
+
 interface CodegenContext {
   plan: ComputePlan;
   executable: Partial<ExecutablePlan>;
@@ -406,6 +567,16 @@ interface CodegenContext {
   storeByState: Map<string, SignalStoreInfo>;
   /** 存储隐藏块 id → 存储信息（sink 写回目标） */
   storeByBlock: Map<string, SignalStoreInfo>;
+  /** 守卫声明（§3.0，外层到内层；无守卫时为空） */
+  guards: EnableGuardDecl[];
+  /** GuardKey / instanceId → g_<sanitized>_active 局部变量名 */
+  guardVarByKey: Map<string, string>;
+  /** 预解析的 guard 端点引用（header 发射前完成，确保 ModelIn 字段齐全） */
+  resolvedRefs: Map<string, RefResolution>;
+}
+
+function refKey(ref: GuardPortRef | undefined): string {
+  return `${String(ref?.block ?? '')}\u0000${String(ref?.port ?? '')}`;
 }
 
 /** 操作数表达式：整数=槽位；字符串=编译器常量/lit:/输入源/固定源 */
@@ -572,6 +743,7 @@ function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, ve
   builder.line(`#ifndef ${guard}`);
   builder.line(`#define ${guard}`);
   builder.line('');
+  if (ctx.guards.length > 0) builder.line('#include <stdbool.h>');
   builder.line('#include <math.h>');
   builder.line('');
   builder.line('typedef double real_t;');
@@ -582,6 +754,11 @@ function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, ve
   builder.line(`  real_t x_d[${Math.max(1, ctx.discrete.size)}];`);
   builder.line(`  real_t zoh[${Math.max(1, ctx.zoh.size)}];`);
   builder.line('  unsigned int n;');
+  for (const decl of ctx.guards) {
+    const id = guardIdent(decl.instanceId);
+    builder.line(`  bool ${id}_active;`);
+    builder.line(`  bool ${id}_prev_active;`);
+  }
   builder.line('} ModelState;');
   builder.line('');
   builder.line('/* ZOH 采样边界输入与可调量只在 ModelIn；编译器常量全部内联 */');
@@ -634,8 +811,122 @@ function emitSourceDeclarations(ctx: CodegenContext, builder: CodeBuilder): void
   }
 }
 
+/** 单节点发射（含 due 掩码与可选 guard 包裹） */
+function emitPlanNode(ctx: CodegenContext, builder: CodeBuilder, node: GuardedPlanNode, sequence: number): void {
+  const mask = groupsOf(ctx, node) ;
+  const lines = nodeStatement(ctx, node, sequence);
+  const dueWrapped = lines.length === 2 && lines[0].startsWith('/*')
+    ? [`  if ((due & (${mask})) != 0u) {`, `    ${lines[0]}`, `    ${lines[1]}`, '  }']
+    : [`  if ((due & (${mask})) != 0u) {`, ...lines.map((line) => `    ${line}`), '  }'];
+  const guardVar = guardActiveVar(ctx, node.guard);
+  const body = guardVar
+    ? [`  if (${guardVar}) {`, ...dueWrapped.map((line) => `  ${line}`), '  }']
+    : dueWrapped;
+  builder.statement(body, node.blockId ?? node.id);
+}
+
+function groupsOf(ctx: CodegenContext, keys: { period?: string; id?: string; blockId?: string }): string {
+  return ctx.groups[groupIndex(ctx.groups, keys)].mask;
+}
+
+/** 守卫求值、激活重置与禁用输出复位（仅在存在 guards 时调用） */
+function emitGuardActivations(ctx: CodegenContext, builder: CodeBuilder): Set<GuardedPlanNode> {
+  const nodes = (ctx.plan.nodes ?? []) as GuardedPlanNode[];
+  const sequenceOf = new Map<GuardedPlanNode, number>(nodes.map((node, index) => [node, index]));
+  const hoisted = new Set<GuardedPlanNode>();
+  const resolutions = new Map<EnableGuardDecl, RefResolution>();
+  for (const decl of ctx.guards) {
+    const res = ctx.resolvedRefs.get(refKey(decl.enableSource)) ?? resolveRef(ctx, decl.enableSource);
+    resolutions.set(decl, res);
+    if (res.hoist) hoisted.add(res.hoist);
+    for (const out of decl.outportSources) {
+      const outRes = ctx.resolvedRefs.get(refKey(out.source)) ?? resolveRef(ctx, out.source);
+      if (outRes.hoist) hoisted.add(outRes.hoist);
+    }
+  }
+  builder.line('');
+  builder.line('  /* 4a) 无条件使能信号源提前求值（按 plan.nodes 拓扑序） */');
+  for (const node of nodes) {
+    if (hoisted.has(node)) emitPlanNode(ctx, builder, node, sequenceOf.get(node) ?? 0);
+  }
+  builder.line('');
+  builder.line('  /* 4b) 使能判据：外层到内层，active = parent_active && (enable_expr > 0) */');
+  for (const decl of ctx.guards) {
+    const id = guardIdent(decl.instanceId);
+    const parentKey = normalizeGuardKey(decl.parentGuard);
+    const parentVar = parentKey
+      ? ctx.guardVarByKey.get(parentKey) ?? guardIdent(parentKey.split('/').pop() ?? '')
+      : undefined;
+    const res = resolutions.get(decl)!;
+    builder.line(`  bool ${id}_active = ${parentVar ? `(${parentVar}) && ` : ''}((${res.expr}) > 0);`);
+  }
+  builder.line('');
+  builder.line('  /* 4c) 激活重置：active && !prev_active 时将该守卫域状态置回 x0 */');
+  const initial = ctx.executable.initialValues ?? {};
+  const sinks = (ctx.plan.sinks ?? []) as GuardedSink[];
+  for (const decl of ctx.guards) {
+    if (decl.statesWhenEnabling !== 'reset') continue;
+    const id = guardIdent(decl.instanceId);
+    const lines: string[] = [];
+    for (const sink of sinks) {
+      const sinkGuard = sink.guard ??
+        (sink.blockId !== undefined ? inferGuardOfId(sink.blockId, ctx.guards) : undefined) ??
+        inferGuardOfId(sink.name, ctx.guards);
+      if (sinkGuard !== normalizeGuardKey(decl.guard)) continue;
+      const keys = [sink.name, sink.blockId, `${sink.blockId}:y`, `${sink.blockId}:next`];
+      const source = (ctx.plan.sources ?? []).find(
+        (src) => keys.includes(src.id) || (src.name !== undefined && keys.includes(src.name)),
+      );
+      const slot = source?.slot ?? sink.slot;
+      const sourceX0 = source !== undefined
+        ? initial[source.id] ?? (source.name !== undefined ? initial[source.name] : undefined)
+        : undefined;
+      const rawX0 = initial[sink.name] ??
+        (sink.blockId !== undefined ? initial[sink.blockId] : undefined) ?? sourceX0 ?? 0;
+      lines.push(
+        `    v[${slot}] = ${formatReal(rawX0)}; /* statesWhenEnabling=reset | ${safeComment(sink.name)} */`,
+      );
+    }
+    if (lines.length === 0) continue;
+    builder.line(`  if (${id}_active && !s->${id}_prev_active) {`);
+    for (const line of lines) builder.line(line);
+    builder.line('  }');
+  }
+  return hoisted;
+}
+
+/** disabledOutput='reset'：禁用步把静态可辨识的输出槽位写回 initialOutput */
+function emitGuardDisabledOutputs(ctx: CodegenContext, builder: CodeBuilder): void {
+  const active = ctx.guards.filter((decl) => decl.disabledOutput === 'reset');
+  if (active.length === 0) return;
+  builder.line('');
+  builder.line('  /* 4d) 禁用步输出复位（静态可辨识槽位） */');
+  for (const decl of active) {
+    const id = guardIdent(decl.instanceId);
+    for (const out of decl.outportSources) {
+      const res = ctx.resolvedRefs.get(refKey(out.source)) ?? resolveRef(ctx, out.source);
+      if (res.slot === undefined) continue;
+      const value = Number.isFinite(out.initialOutput) ? out.initialOutput : decl.initialOutput;
+      const varName = `${id}_out_${sanitize(out.name)}`;
+      builder.line(
+        `  real_t ${varName} = ${formatReal(value)}; /* disabledOutput=reset | ${safeComment(out.name)} */`,
+      );
+      builder.line(`  if (!${id}_active) { v[${res.slot}] = ${varName}; }`);
+    }
+  }
+}
+
+/** 步末提交活动位与上一拍活动位 */
+function emitGuardCommit(ctx: CodegenContext, builder: CodeBuilder): void {
+  for (const decl of ctx.guards) {
+    const id = guardIdent(decl.instanceId);
+    builder.line(`  s->${id}_prev_active = ${id}_active;`);
+    builder.line(`  s->${id}_active = ${id}_active;`);
+  }
+}
+
 function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
-  const { plan, executable, groups } = ctx;
+  const { plan, groups } = ctx;
   const slots = Math.max(1, plan.slots);
   builder.line('/* 唯一的线性语句序列；due 为 rateGroups 到期掩码（显式参数，非全局状态） */');
   builder.line('static void model_compute(ModelState *s, const ModelIn *in, ModelOut *out, unsigned int due) {');
@@ -669,16 +960,14 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     );
   }
   builder.line('');
+  const hoisted = ctx.guards.length > 0 ? emitGuardActivations(ctx, builder) : new Set<GuardedPlanNode>();
+  builder.line('');
   builder.line('  /* 4) plan.nodes 拓扑序语句：直线代码 / 定界循环 / 通用循环 */');
   (plan.nodes ?? []).forEach((node, sequence) => {
-    const mask = groups[groupIndex(groups, { period: node.period, id: node.id, blockId: node.blockId })].mask;
-    const lines = nodeStatement(ctx, node, sequence);
-    // 掩码包裹单/多行语句块，保持顺序与块 ID 注释
-    const wrapped = lines.length === 2 && lines[0].startsWith('/*')
-      ? [`  if ((due & (${mask})) != 0u) {`, `    ${lines[0]}`, `    ${lines[1]}`, '  }']
-      : [`  if ((due & (${mask})) != 0u) {`, ...lines.map((line) => `    ${line}`), '  }'];
-    builder.statement(wrapped, node.blockId ?? node.id);
+    if (hoisted.has(node as GuardedPlanNode)) return;
+    emitPlanNode(ctx, builder, node as GuardedPlanNode, sequence);
   });
+  if (ctx.guards.length > 0) emitGuardDisabledOutputs(ctx, builder);
   builder.line('');
   builder.line('  /* 5) 1/z 状态统一写回：sinks 仅 unitdelay，位于整张 DAG 求值之后 */');
   for (const sink of plan.sinks ?? []) {
@@ -695,10 +984,13 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
       target = `s->x_d[${index}]`;
     }
     const mask = groups[groupIndex(groups, { period: sink.period, id: sink.name, blockId: sink.blockId })].mask;
+    const body = `  ${guard(mask, `${target} = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`;
+    const sinkGuard = (sink as GuardedSink).guard ??
+      (sink.blockId !== undefined ? inferGuardOfId(sink.blockId, ctx.guards) : undefined) ??
+      inferGuardOfId(sink.name, ctx.guards);
+    const guardVar = guardActiveVar(ctx, sinkGuard);
     builder.statement(
-      [
-        `  ${guard(mask, `${target} = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`,
-      ],
+      guardVar ? [`  if (${guardVar}) {`, `  ${body}`, '  }'] : [body],
       sink.blockId ?? sink.name,
     );
   }
@@ -709,6 +1001,11 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
       [`  out->${sanitize(output.name)} = v[${output.slot}]; /* output: ${safeComment(output.name)} */`],
       undefined,
     );
+  }
+  if (ctx.guards.length > 0) {
+    builder.line('');
+    builder.line('  /* 7) 守卫活动位步末提交 */');
+    emitGuardCommit(ctx, builder);
   }
   builder.line('}');
   builder.line('');
@@ -750,6 +1047,11 @@ function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
     builder.line(
       `  g_signal_store.${store.field} = ${expr}; /* signal store: ${safeComment(store.meta.name)} | init */`,
     );
+  }
+  for (const decl of ctx.guards) {
+    const id = guardIdent(decl.instanceId);
+    builder.line(`  s->${id}_active = false;`);
+    builder.line(`  s->${id}_prev_active = false;`);
   }
   builder.line('  s->n = 0u;');
   builder.line('}');
@@ -901,6 +1203,13 @@ export function generateC99(
     ),
     'ZOH 锁存值',
   );
+  const guards = readGuards(plan, exec);
+  const guardVarByKey = new Map<string, string>();
+  for (const decl of guards) {
+    const varName = `${guardIdent(decl.instanceId)}_active`;
+    guardVarByKey.set(normalizeGuardKey(decl.guard), varName);
+    guardVarByKey.set(decl.instanceId, varName);
+  }
   const ctx: CodegenContext = {
     plan,
     executable: exec,
@@ -917,8 +1226,18 @@ export function generateC99(
     stores,
     storeByState,
     storeByBlock,
+    guards,
+    guardVarByKey,
+    resolvedRefs: new Map(),
   };
 
+  // 预解析守卫端点（在 header 发射前登记可能用到的 ModelIn 字段）
+  for (const decl of guards) {
+    ctx.resolvedRefs.set(refKey(decl.enableSource), resolveRef(ctx, decl.enableSource));
+    for (const out of decl.outportSources) {
+      ctx.resolvedRefs.set(refKey(out.source), resolveRef(ctx, out.source));
+    }
+  }
   // 预解析所有固定源表达式（分配状态索引），并登记字符串操作数用到的 ModelIn 字段
   for (const source of plan.sources ?? []) {
     const expr = sourceExpression(ctx, source);

@@ -230,3 +230,61 @@ describe('四份 JSON Schema：缺字段反例给出明确路径', () => {
     expect(validateFrame(bad).errors.map((e) => e.path)).toContain('/kind');
   });
 });
+
+describe('使能子系统契约（docs/13 §3.0）', () => {
+  function docWithSubsystem(def: Record<string, unknown>): Record<string, any> {
+    const doc = structuredClone(modelDocument) as Record<string, any>;
+    doc.semantic.subsystems = { def_ctrl: def };
+    return doc;
+  }
+
+  const plainDef = {
+    blocks: [{ id: 'out_y', type: 'Outport', params: { name: 'y_out' } }],
+    lines: [],
+  };
+
+  it('无 enable 的模型 schema 校验通过', () => {
+    const report = validateModelDocument(docWithSubsystem(plainDef));
+    expect(formatViolations(report)).toEqual([]);
+    expect(report.valid).toBe(true);
+  });
+
+  it('带 enable 且 statesWhenEnabling="reset" 的 SubsystemDef 通过', () => {
+    const doc = docWithSubsystem({
+      ...plainDef,
+      enable: {
+        portName: 'en',
+        statesWhenEnabling: 'reset',
+        disabledOutput: 'reset',
+        initialOutput: 2.5,
+      },
+    });
+    const report = validateModelDocument(doc);
+    expect(formatViolations(report)).toEqual([]);
+    expect(report.valid).toBe(true);
+  });
+
+  it('enable 为空对象亦通过（required 为空，默认 hold / 0）', () => {
+    expect(validateModelDocument(docWithSubsystem({ ...plainDef, enable: {} })).valid).toBe(true);
+  });
+
+  it('非法 statesWhenEnabling 被拒并给出精确路径', () => {
+    const doc = docWithSubsystem({ ...plainDef, enable: { statesWhenEnabling: 'held' } });
+    const report = validateModelDocument(doc);
+    expect(report.valid).toBe(false);
+    expect(report.errors.map((e) => e.path)).toContain(
+      '/semantic/subsystems/def_ctrl/enable/statesWhenEnabling',
+    );
+  });
+
+  it('enable.portName 须为合法标识符，且 enable 禁止额外字段', () => {
+    const badPort = docWithSubsystem({ ...plainDef, enable: { portName: '1en' } });
+    expect(validateModelDocument(badPort).errors.map((e) => e.path)).toContain(
+      '/semantic/subsystems/def_ctrl/enable/portName',
+    );
+    const badExtra = docWithSubsystem({ ...plainDef, enable: { inport: 'en' } });
+    expect(validateModelDocument(badExtra).errors.map((e) => e.path)).toContain(
+      '/semantic/subsystems/def_ctrl/enable',
+    );
+  });
+});

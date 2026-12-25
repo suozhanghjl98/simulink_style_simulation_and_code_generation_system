@@ -41,6 +41,8 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_SCHEMA: 'E_SCHEMA',
   E_BLOCK_TYPE: 'E_BLOCK_TYPE',
   E_DANGLING_PORT: 'E_DANGLING_PORT',
+  /** 语义拓扑：同一输入端口被多条连线驱动（单驱动不变量） */
+  E_MULTI_DRIVE: 'E_MULTI_DRIVE',
   E_DUPLICATE_ID: 'E_DUPLICATE_ID',
   E_PARAM: 'E_PARAM',
   E_BOUNDARY: 'E_BOUNDARY',
@@ -85,6 +87,22 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   I_FROM_NO_GOTO: 'I_FROM_NO_GOTO',
   /** 参数遮蔽：局部参数遮蔽更高层同名参数（info，不阻断） */
   I_PARAM_SHADOWED: 'I_PARAM_SHADOWED',
+  /** 使能子系统：全局 Goto 写入落在非空 guard 内 */
+  E_ENABLE_GLOBAL_GOTO: 'E_ENABLE_GLOBAL_GOTO',
+  /** 使能子系统：Signal Write 落在非空 guard 内 */
+  E_ENABLE_SIGNAL_WRITE: 'E_ENABLE_SIGNAL_WRITE',
+  /** 使能子系统：使能端口名/根层/单驱动/外部接口非法 */
+  E_ENABLE_PORT: 'E_ENABLE_PORT',
+  /** 使能子系统：使能信号非布尔或标量（向量/矩阵） */
+  E_ENABLE_TYPE: 'E_ENABLE_TYPE',
+  /** 使能子系统：使能与受控块采样速率不一致 */
+  E_ENABLE_RATE: 'E_ENABLE_RATE',
+  /** 使能子系统：使能信号依赖同守卫域内的受控块 */
+  E_ENABLE_DEPENDENCY: 'E_ENABLE_DEPENDENCY',
+  /** 使能子系统：自动生成的使能端口名或展开路径产生 C 标识符冲突 */
+  E_ENABLE_IDENTIFIER: 'E_ENABLE_IDENTIFIER',
+  /** 使能子系统：使能信号为常量（warning，不阻断） */
+  W_ENABLE_CONSTANT: 'W_ENABLE_CONSTANT',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -104,6 +122,7 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_SCHEMA: 'error',
   E_BLOCK_TYPE: 'error',
   E_DANGLING_PORT: 'error',
+  E_MULTI_DRIVE: 'error',
   E_DUPLICATE_ID: 'error',
   E_PARAM: 'error',
   E_BOUNDARY: 'error',
@@ -128,6 +147,14 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   W_SIGNAL_READ_NO_WRITE: 'warning',
   I_FROM_NO_GOTO: 'info',
   I_PARAM_SHADOWED: 'info',
+  E_ENABLE_GLOBAL_GOTO: 'error',
+  E_ENABLE_SIGNAL_WRITE: 'error',
+  E_ENABLE_PORT: 'error',
+  E_ENABLE_TYPE: 'error',
+  E_ENABLE_RATE: 'error',
+  E_ENABLE_DEPENDENCY: 'error',
+  E_ENABLE_IDENTIFIER: 'error',
+  W_ENABLE_CONSTANT: 'warning',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(

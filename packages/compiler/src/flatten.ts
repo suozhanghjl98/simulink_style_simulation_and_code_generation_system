@@ -33,6 +33,7 @@ import type {
 } from '@ode/contracts';
 import { DIAGNOSTIC_CODES, EXTENDED_DIAGNOSTIC_CODES, VALUE_TYPES } from '../../contracts/src/constants';
 import { makeDiagnostic } from '../../contracts/src/diagnostics';
+import type { GuardDecl, GuardKey, GuardedLine } from './expandSubsystems';
 
 const SEP = '\u0000';
 
@@ -79,6 +80,8 @@ interface Analysis {
   /** 无匹配 Goto 的 From 对应的隐藏零常量节点 */
   zeroNodes: SemanticBlock[];
   zeroSource: Map<string, PortRef>;
+  /** 把任意端点沿 Goto/From 别名链解析为展平后的最终源端点 */
+  resolveEndpoint: (port: PortRef) => PortRef | undefined;
 }
 
 /* ------------------------------- 纯工具函数 ------------------------------- */
@@ -415,7 +418,12 @@ function analyze(normalized: NormalizedSemantic): Analysis {
     if (source) fromSource.set(decl.block.id, source);
   }
 
-  return { diagnostics, blocks, lines, blockById, blockPos, tagEntries, fromSource, zeroNodes, zeroSource };
+  const resolveEndpoint = (port: PortRef): PortRef | undefined => resolveSource(port, new Set());
+
+  return {
+    diagnostics, blocks, lines, blockById, blockPos, tagEntries, fromSource, zeroNodes, zeroSource,
+    resolveEndpoint,
+  };
 }
 
 /* --------------------------------- 展平 --------------------------------- */
@@ -461,9 +469,25 @@ function normalizeConfig(normalized: NormalizedSemantic): SemanticConfig {
 export function flatten(normalized: NormalizedSemantic): FlattenResult {
   const state = analyze(normalized);
   const { diagnostics, blocks, lines, blockById, fromSource, zeroNodes, zeroSource } = state;
+  const rawGuards = (normalized as NormalizedSemantic & { guards?: GuardDecl[] }).guards;
+  const hasGuards = Array.isArray(rawGuards) && rawGuards.length > 0;
+  // 节点守卫由连线 from 端点所在块决定；未标注视为无条件 ''
+  const guardByBlock = new Map<string, GuardKey>();
+  for (const line of lines) {
+    const guard = (line as GuardedLine).guard;
+    if (guard !== undefined && guard !== '') guardByBlock.set(line.from.block, guard);
+  }
+  const guardOf = (blockId: string): GuardKey => guardByBlock.get(blockId) ?? '';
 
   // 1) 重建直接边表：删除进入 Goto 的线，把 From 输出线的源端点重连到 Goto 输入源。
-  const flatLines: Line[] = [];
+  const flatLines: GuardedLine[] = [];
+  const pushFlat = (source: PortRef, target: PortRef, base: Line): void => {
+    const next: GuardedLine = { ...base, from: { ...source }, to: { ...target } };
+    const guard = guardOf(source.block);
+    if (hasGuards && guard !== '') next.guard = guard;
+    else delete next.guard;
+    flatLines.push(next);
+  };
   lines.forEach((line, index) => {
     const fromBlock = blockById.get(line?.from?.block ?? '');
     const toBlock = blockById.get(line?.to?.block ?? '');
@@ -489,10 +513,10 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     if (fromBlock?.type === 'From') {
       const source = fromSource.get(fromBlock.id) ?? zeroSource.get(fromBlock.id);
       if (!source) return; // 配对/解析失败，诊断已产生
-      flatLines.push({ ...line, from: { block: source.block, port: source.port } });
+      pushFlat(source, line.to, line);
       return;
     }
-    flatLines.push({ ...line });
+    pushFlat(line.from, line.to, line);
   });
 
   // 2) 按"块 ID → 端口名"排序重建边表；ID 由规范化节点生成顺序冻结（e0, e1, ...）
@@ -555,6 +579,7 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
   ].sort((a, b) => blockKey(a).localeCompare(blockKey(b)));
   const nodes: FlattenedNode[] = kept.map((block) => {
     const period = declaredPeriod(block);
+    const guard = hasGuards ? guardOf(block.id) : '';
     return {
       id: block.id,
       type: block.type,
@@ -562,11 +587,33 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
       inputs: [...(inputPorts.get(block.id) ?? [])].sort(compareText),
       outputs: [...(outputPorts.get(block.id) ?? [])].sort(compareText),
       ...(period !== undefined ? { period } : {}),
-    };
+      ...(guard !== '' ? { guard } : {}),
+    } as FlattenedNode & { guard?: GuardKey };
   });
 
+  // GuardDecl 的端点：解析 Goto/From 别名；使能端再沿展平边向上游追溯到真实信号源
+  const resolveGuardEndpoint = (port: PortRef): PortRef => {
+    const direct = state.resolveEndpoint(port);
+    if (!direct) return port;
+    const incoming = flatLines.find(
+      (line) => line.to.block === direct.block && line.to.port === direct.port,
+    );
+    if (!incoming) return direct;
+    return state.resolveEndpoint(incoming.from) ?? direct;
+  };
+  const resolvedGuards: GuardDecl[] | undefined = hasGuards
+    ? rawGuards!.map((decl) => ({
+        ...decl,
+        enableSource: resolveGuardEndpoint(decl.enableSource),
+        outportSources: (decl.outportSources ?? []).map((entry) => ({
+          ...entry,
+          source: state.resolveEndpoint(entry.source) ?? entry.source,
+        })),
+      }))
+    : undefined;
+
   const outputs: OutputDecl[] = (normalized?.outputs ?? []).slice().sort(byName);
-  const flattened: FlattenedModel = {
+  const flattened = {
     nodes,
     edges,
     boundaries: normalizeBoundaries(normalized),
@@ -579,9 +626,10 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
     // 展平后无残留 Goto tag；该元数据不进入执行计划，且保证两种等价输入逐字段相同
     gotoTags: {},
     ...(observers.length > 0 ? { observers } : {}),
+    ...(resolvedGuards && resolvedGuards.length > 0 ? { guards: resolvedGuards } : {}),
     blockOrder: nodes.map((node) => node.id),
     lineOrder: edges.map((edge) => edge.id),
-  };
+  } as FlattenedModel & { guards?: GuardDecl[] };
 
   const ok = !diagnostics.some((diagnostic) => diagnostic.severity === 'error');
   return ok ? { ok, diagnostics, flattened } : { ok, diagnostics };

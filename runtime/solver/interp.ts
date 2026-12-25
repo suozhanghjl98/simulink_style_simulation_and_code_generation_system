@@ -20,18 +20,31 @@ import type {
   ComputePlanEval,
   DataType,
   EvalInputs,
+  ExecutablePlan,
   FunctionRegistry,
   Operand,
+  PortRef,
   PlanNode,
   PlanNodeKind,
   PlanTypes,
   Sink,
   SlotVector,
   Source,
+  StateLayout,
+  InitialValues,
   StateSnapshot,
 } from '@ode/contracts';
 import { functionRegistry as defaultFunctionRegistry } from '../../packages/blockspecs/src/index';
 import { intRange, isFloatType, isIntType, isSignedInt } from '../../packages/compiler/src/typeRules';
+import {
+  attachGuardMeta,
+  guardMetaOf,
+  guardOfBlockId,
+  type GuardDeclLike,
+  type GuardKey,
+  type GuardStateReset,
+  type GuardedStateSnapshot,
+} from './state';
 
 /* ------------------------------- 常量与口径 ------------------------------- */
 
@@ -59,7 +72,31 @@ export interface InterpOptions {
   registry?: FunctionRegistry;
   /** 定界循环迭代次数硬上界 */
   maxLoopIterations?: number;
+  /** 使能守卫声明；缺省从 plan.guards 读取 */
+  guards?: readonly GuardDeclLike[];
+  /** 状态布局；用于 statesWhenEnabling='reset' 的精确状态下标 */
+  stateLayout?: StateLayout;
+  /** 状态初值；用于激活重置 x0，缺省从 plan.initialValues 读取 */
+  initialValues?: InitialValues;
 }
+
+/** 编译期守卫槽位绑定（plan.ts 可选扩展，兼容优化器对 identity 的折叠） */
+export interface GuardBindingLike {
+  guard: GuardKey;
+  enable?: Operand;
+  disabledResets?: Array<{ slot: number; value: number }>;
+}
+
+/** 带 guard 可选扩展的 ComputePlan（与 §3.0 契约同构，不改变冻结契约） */
+export type GuardedComputePlan = ComputePlan & {
+  guards?: readonly GuardDeclLike[];
+  guardBindings?: readonly GuardBindingLike[];
+  stateLayout?: StateLayout;
+  initialValues?: InitialValues;
+};
+
+/** 带 guard 可选扩展的 PlanNode */
+export type GuardedInterpPlanNode = InterpPlanNode & { guard?: GuardKey };
 
 /**
  * 循环节点的编排层扩展（不修改冻结契约，仅在解释执行期读取可选字段）：
@@ -111,6 +148,8 @@ interface Instruction {
   /** 类型化执行（plan.types 存在时）：结果类型与操作数类型；缺省走原 double 路径 */
   outType?: DataType;
   inTypes?: DataType[];
+  /** 节点所属守卫键；缺省即无条件 */
+  guard?: GuardKey;
 }
 
 interface SinkWriteMeta {
@@ -120,6 +159,7 @@ interface SinkWriteMeta {
   blockId?: string;
   /** 对应 stateSnapshot.discrete 的下标；-1 表示无对应状态 */
   stateIndex: number;
+  guard?: GuardKey;
 }
 
 export interface SinkWrite {
@@ -141,6 +181,8 @@ export interface InterpStep {
   /** 1/z 写回动作，统一发生在整张 DAG 之后 */
   readonly sinkWrites: readonly SinkWrite[];
   readonly phases: readonly InterpPhase[];
+  /** 仅在存在 guard 且使能依赖有误时附带 E_ENABLE_DEPENDENCY 诊断 */
+  readonly guardDiagnostics?: readonly string[];
 }
 
 export interface Interpreter {
@@ -162,6 +204,24 @@ export interface Interpreter {
   outputs(slots: SlotVector): Readonly<Record<string, number>>;
 }
 
+/** 守卫使能源的静态解析结果 */
+interface GuardSource {
+  ref: Ref;
+  /** 源由某条指令产生（下标）；undefined 表示边界锁存源 / 输入 / 常量 */
+  producer?: number;
+  /** 在 boundary-latch 阶段即可读取 */
+  readyAtStart: boolean;
+}
+
+interface CompileGuard {
+  decl: GuardDeclLike;
+  source?: GuardSource;
+  /** statesWhenEnabling='reset' 时该守卫域内的状态复位目标 */
+  resets: GuardStateReset[];
+  /** disabledOutput='reset' 时禁用步要写的槽位 → initialOutput */
+  disabledResets: Array<{ slot: number; value: number }>;
+}
+
 interface Compiled {
   size: number;
   bindings: Array<SourceRef | undefined>;
@@ -174,6 +234,10 @@ interface Compiled {
   sourceTypes?: DataType[];
   sinkTypes?: DataType[];
   outputTypes?: DataType[];
+  /** 守卫编译期元数据；空/缺省表示无 guard，完全走原路径 */
+  guards?: CompileGuard[];
+  /** 边界锁存固定槽位数（用于判定使能源是否已就绪） */
+  fixedSlots?: number;
 }
 
 /* ---------------------------- 类型化执行语义 ------------------------------ */
@@ -512,12 +576,324 @@ function sinkStateIndex(sink: Sink, delays: readonly Source[], ordinal: number):
   return ordinal < delays.length ? ordinal : -1;
 }
 
+/* ------------------------------ Guard 编译 ------------------------------ */
+
+function portRefKeys(ref: PortRef | undefined): string[] {
+  if (!ref) return [];
+  const keys = new Set<string>();
+  const block = String(ref.block ?? '');
+  const port = ref.port !== undefined ? String(ref.port) : '';
+  if (port !== '') {
+    keys.add(`${block}:${port}`);
+    keys.add(`${block}.${port}`);
+  }
+  keys.add(block);
+  if (port !== '') keys.add(`${block}${port}`);
+  return [...keys];
+}
+
+interface PortSlot {
+  slot: number;
+  producer?: number;
+  readyAtStart: boolean;
+  score: number;
+}
+
+function buildPortSlotMap(
+  plan: GuardedComputePlan,
+  instructions: readonly Instruction[],
+  rawNodes: readonly GuardedInterpPlanNode[],
+): Map<string, PortSlot> {
+  const map = new Map<string, PortSlot>();
+  const put = (key: string | undefined, value: PortSlot): void => {
+    if (!key || key === '') return;
+    const prev = map.get(key);
+    if (!prev || value.score > prev.score) map.set(key, value);
+  };
+  const layoutEntries = (plan.stateLayout
+    ? [...plan.stateLayout.continuous, ...plan.stateLayout.discrete, ...plan.stateLayout.zoh]
+    : []);
+  for (const src of plan.sources ?? []) {
+    const entry = layoutEntries.find((e) => e.slot === src.slot || e.id === src.id);
+    const base: PortSlot = { slot: src.slot, readyAtStart: true, score: 100 };
+    put(src.id, base);
+    put(`${src.id}:${src.name ?? ''}`, { ...base, score: 110 });
+    put(`${src.id}.${src.name ?? ''}`, { ...base, score: 110 });
+    if (entry) {
+      put(entry.id, { ...base, score: 105 });
+      const blockId = entry.blockId;
+      if (blockId) {
+        put(blockId, { ...base, score: 90 });
+        for (const port of [src.name, entry.kind, 'y'].filter((p): p is string => !!p)) {
+          put(`${blockId}:${port}`, { ...base, score: 115 });
+          put(`${blockId}.${port}`, { ...base, score: 115 });
+        }
+      }
+    }
+  }
+  for (let i = 0; i < instructions.length; i += 1) {
+    const ins = instructions[i];
+    const raw = rawNodes[i];
+    const blockId = raw?.blockId;
+    const value: PortSlot = { slot: ins.out, producer: i, readyAtStart: false, score: 60 };
+    put(ins.id, { ...value, score: 80 });
+    if (blockId) {
+      put(blockId, { ...value, score: 50 });
+      put(`${blockId}:y`, { ...value, score: 70 });
+      put(`${blockId}.y`, { ...value, score: 70 });
+      const own = ins.id.startsWith(`${blockId}:`) ? ins.id.slice(blockId.length + 1)
+        : ins.id.startsWith(`${blockId}.`) ? ins.id.slice(blockId.length + 1) : '';
+      if (own) put(`${blockId}:${own}`, { ...value, score: 95 });
+    }
+  }
+  for (const o of plan.outputs ?? []) put(o.name, { slot: o.slot, readyAtStart: false, score: 40 });
+  return map;
+}
+
+function resolveGuardSource(
+  ref: PortRef | undefined,
+  plan: GuardedComputePlan,
+  portSlots: ReadonlyMap<string, PortSlot>,
+): GuardSource | undefined {
+  for (const key of portRefKeys(ref)) {
+    const hit = portSlots.get(key);
+    if (hit) {
+      return {
+        ref: { kind: 'slot', slot: hit.slot },
+        ...(hit.producer !== undefined ? { producer: hit.producer } : {}),
+        readyAtStart: hit.readyAtStart,
+      };
+    }
+  }
+  const name = String(ref?.block ?? '');
+  if (name !== '' && Object.prototype.hasOwnProperty.call(plan.constants ?? {}, name)) {
+    return { ref: { kind: 'literal', value: (plan.constants as Record<string, number>)[name] }, readyAtStart: true };
+  }
+  if (name !== '') {
+    const literals = portRefKeys(ref).flatMap((key) => {
+      const raw = asFiniteNumber(key);
+      return raw !== undefined ? [raw] : [];
+    });
+    if (literals.length > 0) return { ref: { kind: 'literal', value: literals[0] }, readyAtStart: true };
+    return { ref: { kind: 'input', names: portRefKeys(ref).flatMap(inputNames) }, readyAtStart: true };
+  }
+  return undefined;
+}
+
+function compileGuards(
+  plan: GuardedComputePlan,
+  options: InterpOptions,
+  instructions: readonly Instruction[],
+  rawNodes: readonly GuardedInterpPlanNode[],
+  bindings: ReadonlyArray<SourceRef | undefined>,
+): CompileGuard[] | undefined {
+  const guards = options.guards ?? plan.guards;
+  if (!guards || guards.length === 0) return undefined;
+  const portSlots = buildPortSlotMap(plan, instructions, rawNodes);
+  const layout = options.stateLayout ?? plan.stateLayout;
+  const entries = layout
+    ? [...layout.continuous, ...layout.discrete, ...layout.zoh]
+    : [];
+  const initialValues = options.initialValues ?? plan.initialValues ?? {};
+  const nodeGuardByBlock = new Map<string, GuardKey>();
+  for (const n of rawNodes) {
+    if (!n.guard) continue;
+    if (n.blockId) nodeGuardByBlock.set(n.blockId, n.guard);
+    nodeGuardByBlock.set(n.id, n.guard);
+  }
+  const groupOfKind: Record<string, 'continuous' | 'discrete' | 'zoh'> = {
+    'unitdelay-state': 'discrete',
+    'integrator-state': 'continuous',
+    'zoh-latch': 'zoh',
+  };
+  const depthOf = (key: string): number => key === '' ? 0 : key.split('\u0000').length;
+  const ordered = [...guards].sort((a, b) => depthOf(a.parentGuard) - depthOf(b.parentGuard));
+  const bindingsByGuard = new Map((plan.guardBindings ?? []).map((b) => [b.guard, b]));
+  /** 槽位 → 首个写入该槽位的指令下标（用于判定非固定源使能信号是否已就绪） */
+  const producerBySlot = new Map<number, number>();
+  instructions.forEach((ins, i) => { if (!producerBySlot.has(ins.out)) producerBySlot.set(ins.out, i); });
+  const bindingSource = (operand: Operand): GuardSource | undefined => {
+    const ref = compileOperand(operand, plan);
+    if (ref.kind !== 'slot') return { ref, readyAtStart: true };
+    const producer = producerBySlot.get(ref.slot);
+    return {
+      ref,
+      ...(producer !== undefined ? { producer } : {}),
+      readyAtStart: ref.slot < (plan.sources ?? []).length && producer === undefined,
+    };
+  };
+  return ordered.map((decl) => {
+    const binding = bindingsByGuard.get(decl.guard);
+    const resets: GuardStateReset[] = [];
+    if (decl.statesWhenEnabling === 'reset') {
+      const seen = new Set<string>();
+      for (const src of plan.sources ?? []) {
+        const group = groupOfKind[src.kind];
+        if (!group) continue;
+        const entry = entries.find((e) => e.slot === src.slot || e.id === src.id);
+        const blockId = entry?.blockId ?? src.id.split(':')[0];
+        const owner = guardOfBlockId(blockId, guards, nodeGuardByBlock);
+        if (owner !== decl.guard) continue;
+        const binding = bindings[src.slot];
+        const index = entry?.index ?? (binding && binding.kind === 'state' ? binding.index : -1);
+        if (index < 0 || seen.has(`${group}:${index}`)) continue;
+        seen.add(`${group}:${index}`);
+        const x0 = (entry && initialValues[entry.id]) ?? initialValues[blockId] ??
+          initialValues[src.id] ?? 0;
+        resets.push({ group, index, value: x0, slot: src.slot });
+      }
+    }
+    const disabledResets: Array<{ slot: number; value: number }> = [];
+    if (decl.disabledOutput === 'reset') {
+      const seenSlots = new Set<number>();
+      const pushSlot = (slot: number | undefined, value: number): void => {
+        if (slot === undefined || slot < 0 || seenSlots.has(slot)) return;
+        seenSlots.add(slot);
+        disabledResets.push({ slot, value });
+      };
+      for (const item of binding?.disabledResets ?? []) pushSlot(item.slot, item.value);
+      for (const item of decl.outportSources ?? []) {
+        const resolved = resolveGuardSource(item.source, plan, portSlots);
+        if (resolved?.ref.kind === 'slot') pushSlot(resolved.ref.slot, item.initialOutput);
+        for (const o of plan.outputs ?? []) {
+          const suffix = `/${item.name}`;
+          if (o.name === item.name || o.name.endsWith(suffix) || o.name.endsWith(`:${item.name}`)) {
+            pushSlot(o.slot, item.initialOutput);
+          }
+        }
+      }
+      if ((decl.outportSources ?? []).length === 0) {
+        const path = decl.instanceId.replace(/\u0000/g, '/');
+        const fallback = decl.initialOutput ?? 0;
+        for (const o of plan.outputs ?? []) {
+          if (o.name.startsWith(`${path}/`) || o.name.startsWith(`${path}:`)) {
+            pushSlot(o.slot, fallback);
+          }
+        }
+      }
+    }
+    return {
+      decl,
+      source: (binding?.enable !== undefined ? bindingSource(binding.enable) : undefined) ??
+        resolveGuardSource(decl.enableSource, plan, portSlots),
+      resets,
+      disabledResets,
+    };
+  });
+}
+
+/** 单步守卫运行上下文；纯局部变量，不跨步共享状态 */
+class GuardRuntime {
+  readonly active: Record<GuardKey, boolean> = {};
+  readonly diagnostics: string[] = [];
+  readonly resets: GuardStateReset[] = [];
+  private readonly resetDone = new Set<GuardKey>();
+
+  private readonly guards: readonly CompileGuard[];
+  private readonly instructions: readonly Instruction[];
+  private readonly prevActive: Readonly<Record<GuardKey, boolean>>;
+  private readonly fixedSlots: number;
+
+  constructor(
+    guards: readonly CompileGuard[],
+    instructions: readonly Instruction[],
+    prevActive: Readonly<Record<GuardKey, boolean>>,
+    fixedSlots: number,
+  ) {
+    this.guards = guards;
+    this.instructions = instructions;
+    this.prevActive = prevActive;
+    this.fixedSlots = fixedSlots;
+  }
+
+  /** 在 boundary-latch 后及每条指令前刷新；doneUntil=-1 表示仅边界源就绪 */
+  refresh(
+    slots: Float64Array,
+    doneUntil: number,
+    state: StateSnapshot,
+    time: number,
+    inputs: EvalInputs,
+  ): void {
+    for (const cg of this.guards) {
+      const decl = cg.decl;
+      const parentActive = decl.parentGuard ? this.active[decl.parentGuard] : true;
+      if (parentActive === undefined) continue;
+      if (!parentActive) {
+        this.active[decl.guard] = false;
+        continue;
+      }
+      const src = cg.source;
+      let value: number | undefined;
+      if (!src) {
+        value = 0;
+      } else if (src.ref.kind === 'literal') {
+        value = src.ref.value;
+      } else if (src.ref.kind === 'input') {
+        value = readRef(src.ref, slots, state, time, inputs);
+      } else if (src.ref.kind === 'time') {
+        value = time;
+      } else {
+        const slot = src.ref.slot;
+        if (src.readyAtStart || (src.producer === undefined && slot < this.fixedSlots)) {
+          value = slots[slot] ?? 0;
+        } else if (src.producer !== undefined) {
+          if (src.producer > doneUntil) {
+            value = undefined;
+          } else {
+            const producerGuard = this.instructions[src.producer]?.guard;
+            if (producerGuard !== undefined && this.active[producerGuard] === false) {
+              this.diagnostics.push(
+                `E_ENABLE_DEPENDENCY: guard ${decl.guard} 的使能信号依赖受控节点 ` +
+                `${this.instructions[src.producer]?.id ?? src.producer}`,
+              );
+              this.active[decl.guard] = false;
+              value = undefined;
+            } else {
+              value = slots[slot] ?? 0;
+            }
+          }
+        } else {
+          value = slots[slot] ?? 0;
+        }
+      }
+      if (value === undefined) {
+        this.active[decl.guard] = false;
+        continue;
+      }
+      const active = parentActive && value > 0;
+      this.active[decl.guard] = active;
+      if (
+        active && !this.prevActive[decl.guard] &&
+        decl.statesWhenEnabling === 'reset' && !this.resetDone.has(decl.guard)
+      ) {
+        this.resetDone.add(decl.guard);
+        for (const reset of cg.resets) {
+          if (reset.slot !== undefined) slots[reset.slot] = reset.value;
+          this.resets.push(reset);
+        }
+      }
+    }
+  }
+
+  /** 禁用步输出复位：nodes 求值后、sinks/outputs 读取前执行 */
+  applyDisabledResets(slots: Float64Array): void {
+    for (const cg of this.guards) {
+      if (this.active[cg.decl.guard] !== false) continue;
+      for (const reset of cg.disabledResets) slots[reset.slot] = reset.value;
+    }
+  }
+
+  isActive(guard: GuardKey | undefined): boolean {
+    return guard === undefined || guard === '' || this.active[guard] === true;
+  }
+}
+
 function compile(plan: ComputePlan, options: InterpOptions): Compiled {
   const registry = options.registry ?? defaultFunctionRegistry;
   const maxIterations = Math.max(1, Math.trunc(options.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS));
   const size = Math.max(0, Math.trunc(plan.slots ?? 0), maxReferencedSlot(plan));
   const bindings = sourceBindings(plan, size);
-  const rawNodes: readonly InterpPlanNode[] = (plan.nodes ?? []) as readonly InterpPlanNode[];
+  const rawNodes: readonly GuardedInterpPlanNode[] = (plan.nodes ?? []) as readonly GuardedInterpPlanNode[];
   const types = hasPlanTypes(plan.types) ? plan.types : undefined;
 
   const instructions: Instruction[] = rawNodes.map((node, index) => {
@@ -535,6 +911,7 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
       ...(spec !== undefined ? { evalFn: spec.eval } : {}),
       args: new Array<number>(arity).fill(0),
       ...(spec === undefined ? { selfRef: compileSelfRef(node.op, plan) } : {}),
+      ...(node.guard !== undefined && node.guard !== '' ? { guard: node.guard } : {}),
       ...(types !== undefined
         ? {
             outType: nodeTypes?.out ?? 'float64',
@@ -585,13 +962,22 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
   const delays: Source[] = (plan.sources ?? [])
     .filter((s) => s.kind === 'unitdelay-state')
     .sort((a, b) => a.slot - b.slot);
-  const sinks: SinkWriteMeta[] = (plan.sinks ?? []).map((sink, ordinal) => ({
-    name: sink.name,
-    slot: Math.trunc(sink.slot),
-    kind: sink.kind,
-    ...(sink.blockId !== undefined ? { blockId: sink.blockId } : {}),
-    stateIndex: sinkStateIndex(sink, delays, ordinal),
-  }));
+  const guards = compileGuards(plan as GuardedComputePlan, options, instructions, rawNodes, bindings);
+  const guardDecls = options.guards ?? (plan as GuardedComputePlan).guards ?? [];
+  const sinks: SinkWriteMeta[] = (plan.sinks ?? []).map((sink, ordinal) => {
+    const typed = sink as Sink & { guard?: GuardKey };
+    const inferred = guards
+      ? guardOfBlockId(sink.blockId, guardDecls, new Map(rawNodes.filter((n) => n.guard && n.blockId).map((n) => [n.blockId!, n.guard!])))
+      : undefined;
+    return {
+      name: sink.name,
+      slot: Math.trunc(sink.slot),
+      kind: sink.kind,
+      ...(sink.blockId !== undefined ? { blockId: sink.blockId } : {}),
+      stateIndex: sinkStateIndex(sink, delays, ordinal),
+      ...(typed.guard ? { guard: typed.guard } : inferred ? { guard: inferred } : {}),
+    };
+  });
   const outputs = (plan.outputs ?? []).map((o) => ({ name: o.name, slot: Math.trunc(o.slot) }));
 
   // 编译器常量已在 compileOperand / sourceBindings 编译期内联，运行期不再查表
@@ -610,6 +996,7 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
           outputTypes: types.outputs,
         }
       : {}),
+    ...(guards ? { guards, fixedSlots: (plan.sources ?? []).length } : {}),
   };
 }
 
@@ -697,22 +1084,44 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     state: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array,
   ): void => {
     const sourceTypes = c.sourceTypes;
+    const prevSlots = (state as GuardedStateSnapshot).guardPrevSlots;
     for (let s = 0; s < c.size; s += 1) {
       const binding = c.bindings[s];
-      let value = binding === undefined ? 0 : readRef(binding, slots, state, time, inputs);
+      let value = binding === undefined
+        ? (prevSlots?.[s] ?? 0)
+        : readRef(binding, slots, state, time, inputs);
       const type = sourceTypes !== undefined && s < sourceTypes.length ? sourceTypes[s] : undefined;
       if (type !== undefined) value = coerceValue(type, value);
       slots[s] = value;
     }
   };
 
+  const guardRuntimeOf = (
+    slots: Float64Array, state: StateSnapshot, _time: number, _inputs: EvalInputs,
+  ): GuardRuntime | undefined => {
+    if (!c.guards) return undefined;
+    const prevActive = (state as GuardedStateSnapshot).guardPrevActive ?? {};
+    return new GuardRuntime(c.guards, c.instructions, prevActive, c.fixedSlots ?? 0);
+  };
+
   const evaluateNodes = (
     state: StateSnapshot, time: number, inputs: EvalInputs, slots: Float64Array,
+    runtime?: GuardRuntime,
   ): void => {
     const ctx = ctxOf(slots, state, time, inputs);
     for (let i = 0; i < c.instructions.length; i += 1) {
+      const ins = c.instructions[i];
+      if (runtime) {
+        // 使能源若由前面已求值的无条件节点产生，此刻即可确定 active
+        runtime.refresh(slots, i - 1, state, time, inputs);
+        if (!runtime.isActive(ins.guard)) continue;
+      }
       if (c.skip.has(i)) continue;
-      runInstruction(c.instructions[i], ctx, 0);
+      runInstruction(ins, ctx, 0);
+    }
+    if (runtime) {
+      runtime.refresh(slots, c.instructions.length + 1, state, time, inputs);
+      runtime.applyDisabledResets(slots);
     }
   };
 
@@ -720,24 +1129,41 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     const slots = new Float64Array(c.size);
     // 1) 采样边界锁存（sources 固定槽位映射状态/输入/常量/边界）
     boundaryLatch(state, time, inputs, slots);
+    const runtime = guardRuntimeOf(slots, state, time, inputs);
+    if (runtime) runtime.refresh(slots, -1, state, time, inputs);
     // 2) nodes 按 plan.nodes 顺序求值（含直线语句、定界循环、通用循环）
-    evaluateNodes(state, time, inputs, slots);
+    evaluateNodes(state, time, inputs, slots, runtime);
+    if (runtime) {
+      attachGuardMeta(slots, {
+        guardActive: runtime.active,
+        guardResets: runtime.resets,
+        guardDiagnostics: runtime.diagnostics,
+      });
+    }
     return slots;
   };
 
-  const sinkWrites = (slots: SlotVector): readonly SinkWrite[] => c.sinks.map((s, index) => {
-    let value = slots[s.slot] ?? 0;
-    const type = c.sinkTypes?.[index];
-    if (type !== undefined) value = coerceValue(type, value);
-    return {
-      name: s.name,
-      slot: s.slot,
-      kind: s.kind,
-      ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
-      value,
-      stateIndex: s.stateIndex,
-    };
-  });
+  const sinkWrites = (slots: SlotVector): readonly SinkWrite[] => {
+    const meta = guardMetaOf(slots);
+    const active = meta?.guardActive;
+    return c.sinks.filter((s) => {
+      if (!s.guard || !active) return true;
+      return active[s.guard] !== false;
+    }).map((s, index) => {
+      let value = slots[s.slot] ?? 0;
+      const original = c.sinks.indexOf(s);
+      const type = c.sinkTypes?.[original];
+      if (type !== undefined) value = coerceValue(type, value);
+      return {
+        name: s.name,
+        slot: s.slot,
+        kind: s.kind,
+        ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
+        value,
+        stateIndex: s.stateIndex,
+      };
+    });
+  };
 
   const writeBack = (
     state: StateSnapshot, writes: readonly SinkWrite[], time?: number,
@@ -770,12 +1196,39 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
 
   const step = (state: StateSnapshot, time: number, inputs: EvalInputs): InterpStep => {
     const slots = evalFn(state, time, inputs) as Float64Array;
+    const meta = guardMetaOf(slots);
     // 3) sinks 写回：整张 DAG 之后统一进行，不修改传入的 stage 快照
     const writes = sinkWrites(slots);
-    const next = writeBack(state, writes, time);
+    let next = writeBack(state, writes, time);
+    // 激活重置同步落到返回的状态快照（连续/离散/ZOH 三组）
+    if (meta?.guardResets && meta.guardResets.length > 0) {
+      const patched: Record<'continuous' | 'discrete' | 'zoh', number[]> = {
+        continuous: [...next.continuous],
+        discrete: [...next.discrete],
+        zoh: [...next.zoh],
+      };
+      for (const r of meta.guardResets) {
+        patched[r.group][r.index] = r.value;
+      }
+      next = { ...next, ...patched };
+    }
+    // 步末提交 prevActive 与上拍槽位（存入返回的新快照，保持 eval 纯函数）
+    if (meta?.guardActive) {
+      (next as GuardedStateSnapshot).guardPrevActive = { ...meta.guardActive };
+      (next as GuardedStateSnapshot).guardPrevSlots = Array.from(slots);
+    }
     // 4) outputs 赋值
     const out = outputs(slots);
-    return { slots, state: next, outputs: out, sinkWrites: writes, phases: INTERP_EXECUTION_ORDER };
+    return {
+      slots,
+      state: next,
+      outputs: out,
+      sinkWrites: writes,
+      phases: INTERP_EXECUTION_ORDER,
+      ...(meta?.guardDiagnostics && meta.guardDiagnostics.length > 0
+        ? { guardDiagnostics: meta.guardDiagnostics }
+        : {}),
+    };
   };
 
   return {

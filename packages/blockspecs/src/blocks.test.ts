@@ -300,9 +300,13 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 1 }).valid).toBe(true);
     expect(validateBlockParams(INPORT_SPEC, { name: 'x', order: 0 }).valid).toBe(false);
 
-    expect(Object.keys(OUTPORT_SPEC.params.properties ?? {})).toEqual(['name', 'order']);
+    expect(Object.keys(OUTPORT_SPEC.params.properties ?? {})).toEqual([
+      'name', 'order', 'disabledOutput', 'initialOutput',
+    ]);
     expect(OUTPORT_SPEC.params.properties?.order).toMatchObject({ type: 'integer', minimum: 1 });
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y' }).valid).toBe(true);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', disabledOutput: 'reset', initialOutput: 2.5 }).valid).toBe(true);
+    expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', disabledOutput: 'held' }).valid).toBe(false);
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', dtype: 'defaultFloat' }).valid).toBe(false);
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 2 }).valid).toBe(true);
     expect(validateBlockParams(OUTPORT_SPEC, { name: 'y', order: 0 }).valid).toBe(false);

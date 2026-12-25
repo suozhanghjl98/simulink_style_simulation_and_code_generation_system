@@ -47,6 +47,7 @@ import {
   isStructuralBlockType,
   resolveBlockPorts,
 } from '../../blockspecs/src/blockPorts';
+import { ENABLE_DIAGNOSTIC_CODES, type EnableSpec, type GuardedLine } from './expandSubsystems';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -620,6 +621,45 @@ function portDiagnostics(scope: ScopeInfo, semantic: Semantic, registry: BlockRe
   return out;
 }
 
+/**
+ * 输入端口单驱动不变量：每个 «块:输入端口» 最多一条入线。
+ * 画布允许暂存非法拓扑，编译阶段在此给出权威诊断并与组件 C99 的 sourceOfInput 口径一致。
+ * exempt 存放由 enableDiagnostics 以 E_ENABLE_PORT 专门报告的使能端口，避免重复诊断。
+ */
+function multiDriveDiagnostics(scope: ScopeInfo, exempt: ReadonlySet<string>): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const lines = asArray<Line>(scope.lines);
+  const groups = new Map<string, { block: string; port: string; indices: number[] }>();
+  lines.forEach((line, index) => {
+    if (!isRecord(line)) return;
+    const { block, port } = cleanRef(line.to);
+    if (!block || !port) return;
+    if (exempt.has(`${scope.base}\u0000${block}\u0000${port}`)) return;
+    const key = `${block}\u0000${port}`;
+    const group = groups.get(key);
+    if (group) group.indices.push(index);
+    else groups.set(key, { block, port, indices: [index] });
+  });
+  for (const group of groups.values()) {
+    if (group.indices.length < 2) continue;
+    const second = group.indices[1];
+    const line = lines[second];
+    out.push(
+      diag(
+        EXTENDED_DIAGNOSTIC_CODES.E_MULTI_DRIVE,
+        `块 ${group.block} 的输入端口 "${group.port}" 被 ${group.indices.length} 条连线驱动，输入端口只允许单驱动`,
+        under(scope.base, 'lines', second, 'to'),
+        {
+          lineId: isRecord(line) ? String(line.id ?? '') : '',
+          blockId: group.block,
+          port: group.port,
+        },
+      ),
+    );
+  }
+  return out;
+}
+
 function boundaryDiagnostics(semantic: Semantic): Diagnostic[] {
   const out: Diagnostic[] = [];
   const boundaries: UnknownRecord = isRecord(semantic.boundaries) ? semantic.boundaries : {};
@@ -736,7 +776,7 @@ function cleanBlock(value: unknown): SemanticBlock {
 
 function cleanLine(value: unknown): Line {
   const raw = isRecord(value) ? value : {};
-  const line: Line = {
+  const line: GuardedLine = {
     id: String(raw.id ?? ''),
     from: cleanRef(raw.from),
     to: cleanRef(raw.to),
@@ -744,6 +784,7 @@ function cleanLine(value: unknown): Line {
   if (typeof raw.type === 'string') line.type = raw.type as ValueType;
   if (typeof raw.dimension === 'number') line.dimension = raw.dimension;
   if (typeof raw.signal === 'string') line.signal = raw.signal;
+  if (typeof raw.guard === 'string') line.guard = raw.guard;
   return line;
 }
 
@@ -834,12 +875,29 @@ function normalizeSubsystems(raw: unknown): Record<string, SubsystemDef> | undef
         }
       }
     }
+    const rawEnable = def.enable;
+    let enable: EnableSpec | undefined;
+    if (isRecord(rawEnable)) {
+      const cleaned: EnableSpec = {};
+      if (typeof rawEnable.portName === 'string') cleaned.portName = rawEnable.portName;
+      if (rawEnable.statesWhenEnabling === 'hold' || rawEnable.statesWhenEnabling === 'reset') {
+        cleaned.statesWhenEnabling = rawEnable.statesWhenEnabling;
+      }
+      if (rawEnable.disabledOutput === 'hold' || rawEnable.disabledOutput === 'reset') {
+        cleaned.disabledOutput = rawEnable.disabledOutput;
+      }
+      if (typeof rawEnable.initialOutput === 'number' && Number.isFinite(rawEnable.initialOutput)) {
+        cleaned.initialOutput = rawEnable.initialOutput;
+      }
+      enable = cleaned;
+    }
     out[key] = {
       ...(typeof def.name === 'string' ? { name: def.name } : {}),
       ...(parameters ? { parameters } : {}),
+      ...(enable ? { enable } : {}),
       blocks,
       lines,
-    };
+    } as SubsystemDef;
   }
   return out;
 }
@@ -932,6 +990,166 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
   };
 }
 
+/* --------------------------- 5b. 使能子系统校验 --------------------------- */
+
+const ENABLE_PORT_CODE = ENABLE_DIAGNOSTIC_CODES.E_ENABLE_PORT;
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** 校验 SubsystemDef.enable 配置、Outport 策略与使能端口连线基数 */
+function enableDiagnostics(semantic: Semantic): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  if (isRecord(semantic as unknown as UnknownRecord) && 'enable' in semantic) {
+    out.push(diag(ENABLE_PORT_CODE, '根层语义不得声明 enable 使能端口', '/semantic/enable'));
+  }
+  const portNameByDef = new Map<string, string>();
+  for (const scope of collectScopes(semantic)) {
+    if (scope.defId === undefined) continue;
+    const raw = scope.rawDef?.enable;
+    if (raw === undefined) continue;
+    const enablePath = `${scope.base}/enable`;
+    if (!isRecord(raw)) {
+      out.push(diag(ENABLE_PORT_CODE, `子模块定义 ${scope.defId} 的 enable 配置非法`, enablePath));
+      continue;
+    }
+    const enable = raw as EnableSpec;
+    let portName = 'en';
+    if (enable.portName !== undefined) {
+      const trimmed = typeof enable.portName === 'string' ? enable.portName.trim() : '';
+      if (!IDENTIFIER.test(trimmed)) {
+        out.push(
+          diag(
+            ENABLE_PORT_CODE,
+            `使能端口名 "${String(enable.portName)}" 不是合法标识符`,
+            `${enablePath}/portName`,
+          ),
+        );
+      } else {
+        portName = trimmed;
+      }
+    }
+    if (
+      enable.statesWhenEnabling !== undefined &&
+      enable.statesWhenEnabling !== 'hold' &&
+      enable.statesWhenEnabling !== 'reset'
+    ) {
+      out.push(
+        diag(
+          ENABLE_PORT_CODE,
+          `statesWhenEnabling 只能为 'hold' 或 'reset'`,
+          `${enablePath}/statesWhenEnabling`,
+        ),
+      );
+    }
+    if (
+      enable.disabledOutput !== undefined &&
+      enable.disabledOutput !== 'hold' &&
+      enable.disabledOutput !== 'reset'
+    ) {
+      out.push(
+        diag(
+          ENABLE_PORT_CODE,
+          `disabledOutput 只能为 'hold' 或 'reset'`,
+          `${enablePath}/disabledOutput`,
+        ),
+      );
+    }
+    if (
+      enable.initialOutput !== undefined &&
+      (typeof enable.initialOutput !== 'number' || !Number.isFinite(enable.initialOutput))
+    ) {
+      out.push(
+        diag(
+          ENABLE_PORT_CODE,
+          `initialOutput 必须为有限数值`,
+          `${enablePath}/initialOutput`,
+        ),
+      );
+    }
+    // 与定义内已有 Inport / Outport 标签重名
+    for (const [index, block] of scope.blocks.entries()) {
+      if (!isRecord(block)) continue;
+      if (block.type !== 'Inport' && block.type !== 'Outport') continue;
+      const p = isRecord(block.params) ? block.params : {};
+      const name = typeof p.name === 'string' ? p.name.trim() : '';
+      if (name === portName) {
+        out.push(
+          diag(
+            ENABLE_PORT_CODE,
+            `使能端口名 "${portName}" 与定义内已有端口重名`,
+            `${enablePath}/portName`,
+            { blockId: String(block.id ?? '') },
+          ),
+        );
+      }
+      // Outport 级禁用策略与初值
+      if (scope.defId !== undefined && block.type === 'Outport') {
+        const base = under(scope.base, 'blocks', index, 'params');
+        if (
+          p.disabledOutput !== undefined &&
+          p.disabledOutput !== 'hold' &&
+          p.disabledOutput !== 'reset'
+        ) {
+          out.push(
+            diag(
+              ENABLE_PORT_CODE,
+              `Outport ${String(block.id ?? '')} 的 disabledOutput 只能为 'hold' 或 'reset'`,
+              `${base}/disabledOutput`,
+              { blockId: String(block.id ?? '') },
+            ),
+          );
+        }
+        if (
+          p.initialOutput !== undefined &&
+          (typeof p.initialOutput !== 'number' || !Number.isFinite(p.initialOutput))
+        ) {
+          out.push(
+            diag(
+              ENABLE_PORT_CODE,
+              `Outport ${String(block.id ?? '')} 的 initialOutput 必须为有限数值`,
+              `${base}/initialOutput`,
+              { blockId: String(block.id ?? '') },
+            ),
+          );
+        }
+      }
+    }
+    portNameByDef.set(scope.defId, portName);
+  }
+
+  // 每个引用 enable 定义的 Subsystem 实例：指向使能端口的连线必须恰好一条
+  for (const scope of collectScopes(semantic)) {
+    asArray<SemanticBlock>(scope.blocks).forEach((block, index) => {
+      if (!isRecord(block) || block.type !== 'Subsystem') return;
+      const params = isRecord(block.params) ? block.params : {};
+      const defId = typeof params.definition === 'string' ? params.definition : '';
+      const portName = portNameByDef.get(defId);
+      if (portName === undefined) return;
+      const subId = String(block.id ?? '');
+      const lines = asArray<Line>(scope.lines);
+      const matching = lines.filter(
+        (line) =>
+          isRecord(line) &&
+          isRecord(line.to) &&
+          String(line.to.block ?? '') === subId &&
+          String(line.to.port ?? '') === portName,
+      );
+      if (matching.length === 1) return;
+      const path = matching.length > 1
+        ? under(scope.base, 'lines', lines.indexOf(matching[1]), 'to')
+        : under(scope.base, 'blocks', index, 'params', 'definition');
+      out.push(
+        diag(
+          ENABLE_PORT_CODE,
+          `使能子系统实例 ${subId} 的使能端口 "${portName}" 必须有且仅有一条驱动连线（当前 ${matching.length} 条）`,
+          path,
+          { blockId: subId, port: portName },
+        ),
+      );
+    });
+  }
+  return out;
+}
+
 /* ----------------------------- 6. validate 入口 ---------------------------- */
 
 /** 冻结签名 ValidateStage：错误阻断（normalized 省略），成功时给出规范化结果 */
@@ -950,6 +1168,7 @@ export const validate: ValidateStage = (semantic: Semantic, registry: BlockRegis
     diagnostics.push(...portDiagnostics(scope, semantic, registry));
   }
   diagnostics.push(...boundaryDiagnostics(semantic));
+  diagnostics.push(...enableDiagnostics(semantic));
   if (hasErrors(diagnostics)) return { ok: false, diagnostics };
   return { ok: true, diagnostics, normalized: normalizeSemantic(semantic) };
 };

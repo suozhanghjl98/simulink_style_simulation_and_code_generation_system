@@ -596,3 +596,173 @@ describe('展开与直接建模的编译等价性', () => {
     }
   });
 });
+
+function enabledSemantic(enable?: import('@ode/contracts').EnableSpec): Semantic {
+    return baseSemantic({
+      blocks: [
+        compute('src', 'def f(u):\n    return u'),
+        { id: 'sub', type: 'Subsystem', params: { definition: 'd1' } },
+        compute('dst', 'def f(u):\n    return u'),
+      ],
+      lines: [
+        ...(enable ? [line('r_en', 'src', 'y', 'sub', enable.portName?.trim() || 'en')] : []),
+        line('r_in', 'src', 'y', 'sub', 'in1'),
+        line('r_out', 'sub', 'y_out', 'dst', 'u'),
+      ],
+      subsystems: {
+        d1: {
+          ...(enable ? { enable } : {}),
+          blocks: [
+            inport('i1', 'in1'),
+            compute('g', 'def f(u):\n    return mul(u, 2)'),
+            outport('o1', 'y_out'),
+          ],
+          lines: [line('l1', 'i1', 'y', 'g', 'u'), line('l2', 'g', 'y', 'o1', 'u')],
+        },
+      },
+    });
+}
+
+describe('使能子系统：Guard IR 生成与无回归', () => {
+  it('最小自测：enable 展开产生 __enable_inport__、GuardDecl 与连线 guard；无 enable 时逐字段与现状一致', () => {
+    const withEnable = enabledSemantic({
+      portName: 'en',
+      statesWhenEnabling: 'reset',
+      disabledOutput: 'reset',
+      initialOutput: 2.5,
+    });
+    const v1 = validate(withEnable, compilerRegistry.blocks);
+    expect(v1.ok).toBe(true);
+    const x1 = expandSubsystems(v1.normalized!);
+    expect(x1.ok).toBe(true);
+    expect(x1.expanded!.blocks.find((b) => b.id === 'sub/__enable_inport__')).toEqual({
+      id: 'sub/__enable_inport__',
+      type: 'Inport',
+      params: { name: 'en', dtype: 'bool' },
+    });
+    expect(x1.guards).toEqual([{
+      instanceId: 'sub',
+      parentGuard: '',
+      guard: '\u0000sub',
+      enableSource: { block: 'sub/__enable_inport__', port: 'y' },
+      statesWhenEnabling: 'reset',
+      disabledOutput: 'reset',
+      initialOutput: 2.5,
+      outportSources: [{ name: 'y_out', source: { block: 'sub/g', port: 'y' }, initialOutput: 2.5 }],
+    }]);
+    expect(x1.expanded!.guards).toEqual(x1.guards);
+    expect(x1.expanded!.lines.some(
+      (l) => l.from.block === 'src' && l.to.block === 'sub/__enable_inport__' && l.to.port === 'y',
+    )).toBe(true);
+    expect(x1.expanded!.lines.find(
+      (l) => l.from.block === 'sub/g' && l.to.block === 'dst',
+    )?.guard).toBe('\u0000sub');
+    expect(x1.expanded!.lines.find(
+      (l) => l.from.block === 'src' && l.to.block === 'sub/g',
+    )?.guard).toBeUndefined();
+
+    const plain = enabledSemantic(undefined);
+    const v0 = validate(plain, compilerRegistry.blocks);
+    expect(v0.ok).toBe(true);
+    const x0 = expandSubsystems(v0.normalized!);
+    expect(x0.ok).toBe(true);
+    expect(x0.guards).toBeUndefined();
+    expect((x0.expanded as unknown as Record<string, unknown>).guards).toBeUndefined();
+    expect(x0.expanded!.lines.every((l) => l.guard === undefined)).toBe(true);
+
+    const { guards: _guards, ...rest } = x1.expanded! as typeof x1.expanded & { guards?: unknown };
+    const blocks = rest.blocks.filter((b) => b.id !== 'sub/__enable_inport__');
+    const lines = rest.lines
+      .filter((l) => l.to.block !== 'sub/__enable_inport__')
+      .map(({ guard: _guard, ...item }) => item);
+    const stripped = {
+      ...rest,
+      blocks,
+      lines,
+      blockOrder: blocks.map((b) => b.id),
+      lineOrder: lines.map((l) => l.id),
+    };
+    const renumber = (ls: typeof stripped.lines): typeof stripped.lines =>
+      ls.map((l, index) => ({ ...l, id: `L${index}` }));
+    expect({
+      ...stripped,
+      lines: renumber(stripped.lines),
+      lineOrder: stripped.lines.map((_l, index) => `L${index}`),
+    }).toEqual({
+      ...x0.expanded!,
+      lines: renumber(x0.expanded!.lines),
+      lineOrder: x0.expanded!.lines.map((_l, index) => `L${index}`),
+    });
+    // 无 enable 的展开 ID 序列与现状一致
+    expect(x0.expanded!.lineOrder).toEqual(['xsub-1', 'xsub-2']);
+  });
+
+  it('守卫域内全局 Goto 与 SignalWrite 报阻断诊断，且 path 定位到定义内块', () => {
+    const semantic = enabledSemantic({ portName: 'en' });
+    semantic.subsystems!.d1.blocks.push(
+      { id: 'g_out', type: 'Goto', params: { tag: 't', scope: 'global' } },
+      { id: 'w1', type: 'SignalWrite', params: { name: 'sig' } },
+    );
+    const v = validate(semantic, compilerRegistry.blocks);
+    expect(v.ok).toBe(true);
+    const x = expandSubsystems(v.normalized!);
+    expect(x.ok).toBe(false);
+    const globalGoto = x.diagnostics.find((d) => d.code === 'E_ENABLE_GLOBAL_GOTO');
+    expect(globalGoto?.origin?.blockId).toBe('sub/g_out');
+    expect(globalGoto?.path).toBe('/semantic/subsystems/d1/blocks/1/params/scope');
+    const signalWrite = x.diagnostics.find((d) => d.code === 'E_ENABLE_SIGNAL_WRITE');
+    expect(signalWrite?.origin?.blockId).toBe('sub/w1');
+    expect(signalWrite?.path).toContain('/semantic/subsystems/d1/blocks/4');
+  });
+});
+
+
+describe('使能子系统：compile 产物透传', () => {
+  it('guards 写入 executable / plans，FlattenedNode.guard 传播到 PlanNode.guard', () => {
+    const semantic = baseSemantic({
+      blocks: [
+        compute('src', 'def f(u):\n    return u'),
+        { id: 'sub', type: 'Subsystem', params: { definition: 'd1' } },
+        compute('dst', 'def f(u):\n    return add(u, 1)'),
+      ],
+      lines: [
+        line('r_en', 'src', 'y', 'sub', 'en'),
+        line('r_in', 'src', 'y', 'sub', 'in1'),
+        line('r_out', 'sub', 'y_out', 'dst', 'u'),
+      ],
+      outputs: [{ name: 'y_out' }],
+      subsystems: {
+        d1: {
+          enable: { portName: 'en', statesWhenEnabling: 'reset', disabledOutput: 'reset', initialOutput: 2.5 },
+          blocks: [
+            inport('i1', 'in1'),
+            compute('g', 'def f(u):\n    return mul(u, 2)'),
+            { id: 'd1', type: 'UnitDelay', params: { ts: 0.01, x0: 0 } },
+            outport('o1', 'y_out'),
+          ],
+          lines: [
+            line('l1', 'i1', 'y', 'g', 'u'),
+            line('l2', 'g', 'y', 'd1', 'u'),
+            line('l3', 'd1', 'y', 'o1', 'u'),
+          ],
+        },
+      },
+    });
+    const r = compile(semantic, { cache: false });
+    expect(r.ok).toBe(true);
+    const guards = (r.executable as typeof r.executable & { guards?: import('@ode/contracts').GuardDecl[] }).guards;
+    expect(guards).toHaveLength(1);
+    expect(guards![0].guard).toBe('\u0000sub');
+    expect(guards![0].enableSource).toEqual({ block: 'src', port: 'y' });
+    expect((r.plans!.discrete as import('@ode/contracts').ComputePlan & { guards?: unknown }).guards).toEqual(guards);
+    expect((r.plans!.continuous as import('@ode/contracts').ComputePlan & { guards?: unknown }).guards).toEqual(guards);
+    const guarded = r.plans!.discrete.nodes.filter(
+      (n) => (n as typeof n & { guard?: string }).guard === '\u0000sub',
+    );
+    expect(guarded.length).toBeGreaterThan(0);
+    expect(guarded.every((n) => n.blockId?.startsWith('sub/'))).toBe(true);
+    expect(r.plans!.discrete.nodes.every(
+      (n) => (n as typeof n & { guard?: string }).guard === undefined || n.blockId?.startsWith('sub/'),
+    )).toBe(true);
+  });
+});

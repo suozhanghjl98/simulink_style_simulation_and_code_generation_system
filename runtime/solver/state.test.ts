@@ -10,6 +10,7 @@ import { isDue } from '@ode/contracts';
 import type {
   ComputePlan,
   ExecutablePlan,
+  GuardDecl,
   ProbeBinding,
   RateGroup,
   Sink,
@@ -29,6 +30,7 @@ import {
   createSolverState,
   serializeState,
   setStateValueById,
+  attachGuardMeta,
   snapshotOf,
   stateEquals,
   stateValueById,
@@ -593,5 +595,57 @@ describe('R3 探针按分区读槽位、dx/ZOH 显式绑定缺失明确报错', 
     });
     expect(explicit.step().dx).toEqual([42]);
     expect(explicit.state.zoh[0]).toBe(42);
+  });
+});
+
+describe('使能子系统：Euler 求解器守卫门控', () => {
+  it('守卫非活动时跳过 ZOH 锁存、sink 写回与积分，步末提交 guardPrevActive/guardPrevSlots', () => {
+    const { plan } = hybridHarness([{ period: 'T_min', k: 1, m: 1 }]);
+    const guard = '\u0000sub';
+    const decl: GuardDecl = {
+      instanceId: 'sub',
+      parentGuard: '',
+      guard,
+      enableSource: { block: 'en', port: 'y' },
+      statesWhenEnabling: 'hold',
+      disabledOutput: 'hold',
+      initialOutput: 0,
+      outportSources: [],
+    };
+    (plan as ExecutablePlan & { guards?: GuardDecl[] }).guards = [decl];
+    plan.stateLayout.continuous[0].blockId = 'sub/x0';
+    plan.stateLayout.discrete[0].blockId = 'sub/d0';
+    plan.stateLayout.zoh[0].blockId = 'sub/z0';
+    plan.discretePlan.sinks[0].period = 'T_min';
+    plan.discretePlan.sinks[0].blockId = 'sub/d0';
+    let enabled = false;
+    const guardedOptions: EulerSolverOptions = {
+      continuousEval: (snap, time) => attachGuardMeta(
+        new Float64Array([2, 0, time, snap.continuous[0]]),
+        { guardActive: { [guard]: enabled } },
+      ),
+      discreteEval: (snap) => attachGuardMeta(
+        new Float64Array([snap.zoh[0], snap.discrete[0], snap.zoh[0] + 1, 0]),
+        { guardActive: { [guard]: enabled } },
+      ),
+    };
+    const solver = new EulerSolver(plan, guardedOptions);
+
+    const r1 = solver.step();
+    expect(r1.trace.some((e) => e.kind === 'zoh-latch')).toBe(false);
+    expect(r1.trace.some((e) => e.kind === 'sinks')).toBe(false);
+    expect(solver.state.continuous[0]).toBe(1);
+    expect(solver.state.discrete[0]).toBe(-5);
+    expect(solver.state.zoh[0]).toBe(-99);
+    expect(solver.state.guardPrevActive).toEqual({ [guard]: false });
+
+    enabled = true;
+    const r2 = solver.step();
+    expect(r2.trace.some((e) => e.kind === 'zoh-latch')).toBe(true);
+    expect(r2.trace.some((e) => e.kind === 'sinks')).toBe(true);
+    expect(solver.state.continuous[0]).toBeCloseTo(1.02, 10);
+    expect(solver.state.guardPrevActive).toEqual({ [guard]: true });
+    expect(solver.state.guardPrevSlots?.[2]).toBeCloseTo(0.01 + 1, 10);
+    expect(serializeState(solver.state).guardPrevActive).toEqual({ [guard]: true });
   });
 });

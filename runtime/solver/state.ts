@@ -10,6 +10,8 @@
  */
 import type {
   ExecutablePlan,
+  GuardDecl,
+  GuardKey,
   InitialValues,
   StateLayout,
   StateLayoutEntry,
@@ -19,6 +21,89 @@ import type {
 export type StateGroup = 'continuous' | 'discrete' | 'zoh';
 
 export const STATE_GROUPS: readonly StateGroup[] = ['continuous', 'discrete', 'zoh'];
+
+/* --------------------------- Guard 运行时扩展 --------------------------- */
+/* 复用 §3.0 契约类型，仅在 SolverState / StateSnapshot 上附加可选活动位 */
+
+export type { GuardKey } from '@ode/contracts';
+export type GuardDeclLike = GuardDecl;
+
+/** 激活重置的目标：状态分组内下标 + 初值 + 对应的固定源槽位（如有） */
+export interface GuardStateReset {
+  group: StateGroup;
+  index: number;
+  value: number;
+  slot?: number;
+}
+
+/** 带 guard 活动位历史的状态快照；`guardPrevActive` 即上一步步末提交的 active */
+export interface GuardedStateSnapshot extends StateSnapshot {
+  guardPrevActive?: Readonly<Record<GuardKey, boolean>>;
+  /** 上一步离散槽位向量；禁用步跳过受控节点时以此实现 v[] 自然 hold */
+  guardPrevSlots?: Readonly<number[]>;
+}
+
+/** 由纯函数 eval 通过非枚举属性附带在槽位向量上的单步元数据 */
+export interface GuardSlotMeta {
+  guardActive?: Readonly<Record<GuardKey, boolean>>;
+  guardResets?: readonly GuardStateReset[];
+  guardDiagnostics?: readonly string[];
+}
+
+/** 读取 eval 返回的槽位向量上附带的 guard 元数据（无 guard 时返回 undefined） */
+export function guardMetaOf(slots: SlotVectorLike): GuardSlotMeta | undefined {
+  return (slots as SlotVectorLike & { guardMeta?: GuardSlotMeta }).guardMeta;
+}
+
+/** 附着 guard 元数据；不修改任何跨步全局状态，保持 eval 纯函数语义 */
+export function attachGuardMeta<T extends SlotVectorLike>(slots: T, meta: GuardSlotMeta): T {
+  Object.defineProperty(slots, 'guardMeta', { value: meta, enumerable: false, configurable: true });
+  return slots;
+}
+
+type SlotVectorLike = readonly number[] | Float64Array;
+
+/** 把编译期/运行期的守卫标注按 blockId 归属到最深的 guard */
+export function guardOfBlockId(
+  blockId: string | undefined,
+  guards: readonly GuardDeclLike[],
+  nodeGuardByBlock?: ReadonlyMap<string, GuardKey>,
+): GuardKey | undefined {
+  if (!blockId) return undefined;
+  let best: GuardKey | undefined;
+  if (nodeGuardByBlock) {
+    for (const [key, guard] of nodeGuardByBlock) {
+      if (guard === undefined || guard === '') continue;
+      if (key === blockId || startsWithSegment(blockId, key)) {
+        if (best === undefined || guard.length > best.length) best = guard;
+      }
+    }
+  }
+  for (const decl of guards) {
+    const path = (decl.guard || decl.instanceId || '')
+      .split('\u0000').filter(Boolean).join('/');
+    if (path === '') continue;
+    if (startsWithSegment(blockId, path) || blockId === path) {
+      const guard = decl.guard || path;
+      if (best === undefined || guard.length > best.length) best = guard;
+    }
+  }
+  return best;
+}
+
+function startsWithSegment(text: string, prefix: string): boolean {
+  if (!text.startsWith(prefix)) return false;
+  const next = text[prefix.length];
+  return next === '/' || next === ':' || next === '.' || next === '\u0000';
+}
+
+/** 将激活重置写回求解器状态（不触及 prevActive） */
+export function applyGuardResets(state: SolverState, resets: readonly GuardStateReset[]): void {
+  for (const reset of resets) {
+    const group = state[reset.group];
+    if (reset.index >= 0 && reset.index < group.length) group[reset.index] = reset.value;
+  }
+}
 
 /** 布局条目 + 所属分组；`index` 为紧凑化后的组内下标 */
 export interface StateEntry extends StateLayoutEntry {
@@ -45,6 +130,10 @@ export interface SolverState {
   zoh: Float64Array;
   time: number;
   n: number;
+  /** 各 guard 上一步的 active；缺省表示无 guard（旧路径逐位不变） */
+  guardPrevActive?: Record<GuardKey, boolean>;
+  /** 上一步离散槽位向量（供 guard 禁用步 hold） */
+  guardPrevSlots?: Float64Array;
 }
 
 /**
@@ -116,22 +205,32 @@ export function createSolverState(
   };
   const n = plan.tick?.n ?? plan.tickTable?.n ?? 0;
   const h = plan.tick?.h ?? plan.tickTable?.h ?? plan.solverConfig.h;
+  const guards = (plan as ExecutablePlan & { guards?: readonly GuardDeclLike[] }).guards;
   return {
     continuous: make('continuous'),
     discrete: make('discrete'),
     zoh: make('zoh'),
     time: n * (h ?? 0),
     n,
+    ...(guards !== undefined && guards.length > 0
+      ? { guardPrevActive: Object.fromEntries(guards.map((g) => [g.guard, false])) }
+      : {}),
   };
 }
 
 /** 防御性快照：注入的 eval 拿到的是副本，无法改写求解器状态 */
-export function snapshotOf(state: SolverState, time: number = state.time): StateSnapshot {
+export function snapshotOf(state: SolverState, time: number = state.time): GuardedStateSnapshot {
   return {
     continuous: Array.from(state.continuous),
     discrete: Array.from(state.discrete),
     zoh: Array.from(state.zoh),
     time,
+    ...(state.guardPrevActive !== undefined
+      ? { guardPrevActive: { ...state.guardPrevActive } }
+      : {}),
+    ...(state.guardPrevSlots !== undefined
+      ? { guardPrevSlots: Array.from(state.guardPrevSlots) }
+      : {}),
   };
 }
 
@@ -142,6 +241,12 @@ export function cloneSolverState(state: SolverState): SolverState {
     zoh: new Float64Array(state.zoh),
     time: state.time,
     n: state.n,
+    ...(state.guardPrevActive !== undefined
+      ? { guardPrevActive: { ...state.guardPrevActive } }
+      : {}),
+    ...(state.guardPrevSlots !== undefined
+      ? { guardPrevSlots: new Float64Array(state.guardPrevSlots) }
+      : {}),
   };
 }
 
@@ -154,6 +259,13 @@ export function stateEquals(a: SolverState, b: SolverState): boolean {
     if (x.length !== y.length) return false;
     for (let i = 0; i < x.length; i += 1) if (!Object.is(x[i], y[i])) return false;
   }
+  const pa = a.guardPrevActive;
+  const pb = b.guardPrevActive;
+  if (pa !== undefined || pb !== undefined) {
+    if (pa === undefined || pb === undefined) return false;
+    const keys = new Set([...Object.keys(pa), ...Object.keys(pb)]);
+    for (const key of keys) if (pa[key] !== pb[key]) return false;
+  }
   return true;
 }
 
@@ -163,6 +275,7 @@ export interface SerializedState {
   zoh: number[];
   time: number;
   n: number;
+  guardPrevActive?: Record<GuardKey, boolean>;
 }
 
 export function serializeState(state: SolverState): SerializedState {
@@ -172,6 +285,9 @@ export function serializeState(state: SolverState): SerializedState {
     zoh: Array.from(state.zoh),
     time: state.time,
     n: state.n,
+    ...(state.guardPrevActive !== undefined
+      ? { guardPrevActive: { ...state.guardPrevActive } }
+      : {}),
   };
 }
 

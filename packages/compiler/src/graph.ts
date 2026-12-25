@@ -601,10 +601,19 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
     materializeLocals: false,
   };
   execute(body.statements, state);
+  const hasGuards = Array.isArray((ctx.flat as FlattenedModel & { guards?: unknown[] }).guards)
+    && ((ctx.flat as FlattenedModel & { guards?: unknown[] }).guards?.length ?? 0) > 0;
   state.outputs.forEach((src, index) => {
     if (src === undefined) return;
     const out = body.outputs[index];
-    if (out !== undefined) wire(src, resolve(ctx, { id: blockId, port: out }));
+    if (out !== undefined) {
+      wire(src, resolve(ctx, { id: blockId, port: out }));
+      // 仅使能模型：把 Compute 输出端口别名直接指向最终算子，便于守卫判据准确绑定
+      if (hasGuards) {
+        ctx.aliases.set(`${blockId}:${out}`, src);
+        ctx.aliases.set(`${blockId}.${out}`, src);
+      }
+    }
   });
 }
 
@@ -945,6 +954,14 @@ function discreteRoots(ctx: Ctx): string[] {
   for (const key of ctx.outputRoots) {
     if (ctx.E.some((e) => e.to === key)) keys.add(key);
   }
+  // 使能信号源与禁用输出源是守卫判据/复位的输入，纳入离散闭包 roots 以免被当作死代码裁剪
+  const guards = (ctx.flat as FlattenedModel & { guards?: readonly { enableSource: { block: string; port: string }; outportSources?: ReadonlyArray<{ source: { block: string; port: string } }> }[] }).guards;
+  for (const guard of guards ?? []) {
+    keys.add(resolve(ctx, { id: guard.enableSource.block, port: guard.enableSource.port }));
+    for (const out of guard.outportSources ?? []) {
+      keys.add(resolve(ctx, { id: out.source.block, port: out.source.port }));
+    }
+  }
   return [...keys].sort();
 }
 
@@ -996,7 +1013,8 @@ function withObserverClosures(
     for (const e of ctx.E) {
       if (e.to !== to) continue;
       if (from !== undefined && e.from !== from &&
-          !(observer.from?.port === undefined && e.from.startsWith(`${observer.from.block}:`))) continue;
+          !(observer.from !== undefined && observer.from.port === undefined &&
+            e.from.startsWith(`${observer.from.block}:`))) continue;
       observed.add(e.edge.id);
     }
   }
