@@ -10,3 +10,10 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# 开发/调试产生的临时与生成文件（可再生成）
+screenshots/
+output/
+
+# 编辑器 / 设计工具本地会话文件
+*.miora
