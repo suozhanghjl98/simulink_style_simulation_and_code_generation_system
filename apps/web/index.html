@@ -223,6 +223,7 @@
       }
       .ode-port.ode-port-in,
       .ode-port.ode-port-out {
+        position: absolute;
         width: 12px; height: 12px; min-width: 12px; min-height: 12px;
         border: 0; border-radius: 0; background: #111;
         clip-path: polygon(0 0, 100% 50%, 0 100%);
@@ -1217,14 +1218,23 @@
         .codegen-side { flex-direction: row; flex-wrap: wrap; }
         .codegen-side > .panel { flex: 1 1 260px; }
       }
-      /* 模型库页：左清单 + 右详情设置 */
-      .page-library { grid-template-columns: minmax(280px, 340px) minmax(420px, 1fr); align-items: stretch; }
-      .lib-list-panel, .lib-detail-panel { min-width: 0; min-height: 0; overflow: auto; }
-      .lib-toolbar { display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto; }
+      /* 模型库页：左筛选导航 + 中间网格检索器 + 右可拖动/可折叠详情 */
+      .page-library {
+        grid-template-columns: 220px minmax(0, 1fr) 6px var(--lib-detail-width, 380px);
+        align-items: stretch;
+      }
+      .page-library.is-detail-collapsed { grid-template-columns: 220px minmax(0, 1fr) 28px; }
+      .lib-nav-panel, .lib-browser-panel, .lib-detail-panel { min-width: 0; min-height: 0; overflow: auto; }
+      .lib-browser-panel { display: flex; flex-direction: column; overflow: hidden; }
+      .lib-toolbar { display: flex; flex-direction: column; gap: 8px; flex: 0 0 auto; }
       .lib-toolbar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .lib-nav-field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+      .lib-nav-field .lib-filter { width: 100%; }
+      .lib-nav-actions { display: flex; flex-direction: column; gap: 6px; }
+      .lib-nav-actions .lib-button { width: 100%; }
       .lib-heading { margin: 0; font-size: 15px; font-weight: 650; color: var(--ink); }
       .lib-search {
-        flex: 1 1 150px; min-width: 110px; padding: 5px 8px;
+        width: 100%; padding: 5px 8px;
         border: 1px solid var(--line); border-radius: 6px; background: #fff;
         color: var(--ink); font-size: 12px;
       }
@@ -1249,6 +1259,11 @@
       .lib-button-primary:hover:not(:disabled) { background: #245bc0; color: #fff; }
       .lib-button-danger { border-color: #e8a6a6; color: #c92a2a; }
       .lib-button-danger:hover:not(:disabled) { border-color: #c92a2a; color: #c92a2a; background: #fff4e6; }
+      .lib-browser-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 8px;
+        flex: 0 0 auto; padding-bottom: 8px; border-bottom: 1px solid var(--line);
+      }
+      .lib-detail-toggle { white-space: nowrap; }
       .lib-notice {
         display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
         margin-top: 8px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px;
@@ -1262,13 +1277,15 @@
         background: #fff; color: var(--muted); font-size: 10px;
       }
       .lib-list {
-        display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto;
-        min-height: 0; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line);
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+        grid-auto-rows: auto; /* 每行高度由该行最高卡片决定 */
+        gap: 10px; align-content: start; flex: 1 1 auto; min-height: 0;
+        overflow: auto; margin-top: 10px; padding: 2px 2px 8px;
       }
-      .lib-empty { margin: 0; padding: 18px 4px; color: var(--muted); font-size: 12px; text-align: center; }
+      .lib-empty { grid-column: 1 / -1; margin: 0; padding: 18px 4px; color: var(--muted); font-size: 12px; text-align: center; }
       .lib-item {
-        display: flex; flex-direction: column; align-items: stretch; gap: 3px;
-        width: 100%; text-align: left; padding: 7px 9px;
+        display: flex; flex-direction: column; align-items: stretch; gap: 4px;
+        min-width: 0; text-align: left; padding: 8px;
         border: 1px solid var(--line); border-radius: 6px; background: #fbfcff;
       }
       .lib-item:hover { border-color: var(--accent); background: var(--accent-soft); }
@@ -1278,6 +1295,14 @@
       }
       .lib-item.is-invalid { border-left: 3px solid #c92a2a; background: #fff7f2; }
       .lib-item.is-invalid.is-active { background: #fff4e6; }
+      /* 封装预览直接复用画板 .ode-block 绘制，仅留出三角端口外沿空间并限制中心名称宽度 */
+      .lib-encap { display: flex; align-items: center; justify-content: center; padding: 14px 10px 6px; }
+      .lib-encap .ode-block-type {
+        transform: translate(-50%, -50%);
+        max-width: calc(100% - 48px); max-height: calc(100% - 12px);
+        overflow: hidden; white-space: normal; overflow-wrap: anywhere;
+        line-height: 1.25; text-align: center;
+      }
       .lib-item-head { display: flex; align-items: center; gap: 6px; }
       .lib-item-name {
         flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
@@ -1294,6 +1319,19 @@
         margin: 2px 0 0; padding-left: 16px; font-size: 10px;
         color: #b23c00; line-height: 1.5; word-break: break-all;
       }
+      .lib-detail-resizer { position: relative; cursor: col-resize; background: var(--line); opacity: .65; }
+      .lib-detail-resizer::after { content: ''; position: absolute; inset: 0 -4px; }
+      .lib-detail-resizer:hover, .lib-detail-resizer:focus-visible { background: var(--accent); opacity: 1; outline: none; }
+      .page-library.is-resizing { user-select: none; cursor: col-resize; }
+      .lib-detail-rail {
+        display: flex; align-items: flex-start; justify-content: center;
+        padding-top: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+      }
+      .lib-detail-rail-button {
+        writing-mode: vertical-rl; padding: 8px 4px; border: 0;
+        background: transparent; color: var(--accent); font-size: 11px; font-weight: 650; cursor: pointer;
+      }
+      .lib-detail-rail-button:hover { text-decoration: underline; }
       .lib-detail-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
       .lib-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       .lib-badge {
@@ -1349,7 +1387,8 @@
       .lib-import-textarea { min-height: 90px; }
       .lib-file-input { font-size: 11px; color: var(--muted); max-width: 100%; }
       @media (max-width: 980px) {
-        .page-library { grid-template-columns: minmax(0, 1fr); }
+        .page-library, .page-library.is-detail-collapsed { grid-template-columns: minmax(0, 1fr); }
+        .lib-detail-resizer, .lib-detail-rail { display: none; }
       }
     </style>
   </head>

@@ -166,17 +166,24 @@ export function summarizeAsset(record: LibraryAssetRecord): LibraryAssetSummary 
   let blocks = 0;
   let lines = 0;
   let ports: string[] = [];
+  let inputPorts: string[] | undefined;
+  let outputPorts: string[] | undefined;
   let parameters = 0;
 
   if (record.kind === 'subsystem') {
     blocks = def?.blocks?.length ?? 0;
     lines = def?.lines?.length ?? 0;
-    ports = (def?.blocks ?? [])
-      .filter((block) => block.type === 'Inport' || block.type === 'Outport')
-      .map((block) => {
-        const name = block.params?.name;
-        return typeof name === 'string' && name.length > 0 ? name : block.id;
-      });
+    inputPorts = [];
+    outputPorts = [];
+    for (const block of def?.blocks ?? []) {
+      if (block.type !== 'Inport' && block.type !== 'Outport') continue;
+      const name = typeof block.params?.name === 'string' && block.params.name.length > 0
+        ? block.params.name
+        : block.id;
+      ports.push(name);
+      if (block.type === 'Inport') inputPorts.push(name);
+      else outputPorts.push(name);
+    }
     parameters = Object.keys(def?.parameters ?? {}).length;
   } else {
     blocks = semantic?.blocks?.length ?? 0;
@@ -198,6 +205,8 @@ export function summarizeAsset(record: LibraryAssetRecord): LibraryAssetSummary 
     blocks,
     lines,
     ports,
+    ...(inputPorts !== undefined ? { inputPorts } : {}),
+    ...(outputPorts !== undefined ? { outputPorts } : {}),
     parameters,
     ...(record.updatedAt !== undefined ? { updatedAt: record.updatedAt } : {}),
     validation: validateAssetRecord(record),

@@ -30,6 +30,10 @@ export interface LibraryAssetSummary {
   blocks: number;
   lines: number;
   ports: string[];
+  /** 封装输入端口名（按定义内 Inport 顺序）；仅子模块资产提供 */
+  inputPorts?: string[];
+  /** 封装输出端口名（按定义内 Outport 顺序）；仅子模块资产提供 */
+  outputPorts?: string[];
   parameters: number;
   updatedAt?: string;
   validation: { ok: boolean; diagnostics: string[] };

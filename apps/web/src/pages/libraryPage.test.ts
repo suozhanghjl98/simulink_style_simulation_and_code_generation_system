@@ -203,6 +203,151 @@ describe('模型库页 UI', () => {
     }
   });
 
+  it('检索器网格复用画板模块绘制：中心显示资产名称，端口锚点与画板同源，模板无端口', async () => {
+    const h = await mountPage();
+    try {
+      expect(h.q('[data-testid="page-library"]')?.textContent).toContain('模型库检索器');
+      expect(h.q('[data-testid="lib-detail"]')).not.toBeNull();
+      const encap = h.q('[data-testid="lib-item"][data-asset-id="asset-gain"] [data-testid="lib-encap"]');
+      const block = encap?.querySelector('[data-testid="lib-encap-block"]');
+      expect(block?.getAttribute('data-block-type')).toBe('Subsystem');
+      expect(block?.querySelector('.ode-block-type')?.textContent).toBe('增益子模块');
+      expect(block?.querySelectorAll('.ode-port[data-direction="in"]')).toHaveLength(1);
+      expect(block?.querySelectorAll('.ode-port[data-direction="out"]')).toHaveLength(1);
+      const inPort = block?.querySelector<HTMLElement>('.ode-port[data-direction="in"]');
+      const outPort = block?.querySelector<HTMLElement>('.ode-port[data-direction="out"]');
+      expect(inPort?.getAttribute('data-port-name')).toBe('u');
+      expect(outPort?.getAttribute('data-port-name')).toBe('y');
+      expect(inPort?.style.left).toBe('0px');
+      expect(outPort?.style.left).toBe('160px');
+      expect(inPort?.style.top).toBe('40px');
+      expect(outPort?.style.top).toBe('40px');
+      expect(encap?.getAttribute('data-input-count')).toBe('1');
+      expect(encap?.getAttribute('data-output-count')).toBe('1');
+      // 卡片名称位于封装矩形之后
+      const gainItem = h.q('[data-testid="lib-item"][data-asset-id="asset-gain"]');
+      const caption = gainItem?.querySelector('[data-testid="lib-item-name"]');
+      expect((block?.compareDocumentPosition(caption!) ?? 0) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      const templateEncap = h.q(
+        '[data-testid="lib-item"][data-asset-id="asset-template"] [data-testid="lib-encap"]',
+      );
+      expect(templateEncap?.getAttribute('data-input-count')).toBe('0');
+      expect(templateEncap?.getAttribute('data-output-count')).toBe('0');
+      expect(templateEncap?.querySelectorAll('.ode-port')).toHaveLength(0);
+      expect(
+        templateEncap?.querySelector('[data-testid="lib-encap-block"] .ode-block-type')?.textContent,
+      ).toBe('二阶系统模板');
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('后端 in:/out: 前缀端口摘要按方向渲染封装', async () => {
+    const summary: LibraryAssetSummary = {
+      ...summarizeAsset(subsystemRecord),
+      id: 'asset-backend',
+      name: '后端端口子模块',
+      ports: ['in:r', 'in:y', 'out:u'],
+    };
+    delete summary.inputPorts;
+    delete summary.outputPorts;
+    const h = await mountPage([subsystemRecord], [summary]);
+    try {
+      const encap = h.q('[data-testid="lib-item"][data-asset-id="asset-backend"] [data-testid="lib-encap"]');
+      expect(Array.from(encap?.querySelectorAll('.ode-port[data-direction="in"]') ?? []).map(
+        (el) => el.getAttribute('data-port-name'),
+      )).toEqual(['r', 'y']);
+      expect(Array.from(encap?.querySelectorAll('.ode-port[data-direction="out"]') ?? []).map(
+        (el) => el.getAttribute('data-port-name'),
+      )).toEqual(['u']);
+    } finally {
+      await h.dispose();
+    }
+  });
+
+  it('详情面板可折叠与展开，并跨页签保持折叠状态', async () => {
+    const first = await mountPage();
+    try {
+      const toggle = first.q<HTMLButtonElement>('[data-testid="lib-detail-toggle"]');
+      expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+      await click(toggle);
+      expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+      expect(first.q('[data-testid="lib-detail"]')).toBeNull();
+      expect(first.q('[data-testid="lib-detail-rail"]')).not.toBeNull();
+      expect(libraryViewStore.getState().detailCollapsed).toBe(true);
+
+      await click(first.q('[data-testid="lib-detail-expand"]'));
+      expect(first.q('[data-testid="lib-detail"]')).not.toBeNull();
+      expect(first.q('[data-testid="lib-detail-rail"]')).toBeNull();
+    } finally {
+      await first.dispose();
+    }
+
+    const second = await mountPage();
+    try {
+      await click(second.q('[data-testid="lib-detail-toggle"]'));
+      expect(second.q('[data-testid="lib-detail"]')).toBeNull();
+    } finally {
+      await second.dispose();
+    }
+
+    const third = await mountPage();
+    try {
+      expect(third.q('[data-testid="lib-detail"]')).toBeNull();
+      expect(third.q('[data-testid="lib-detail-toggle"]')?.getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      await third.dispose();
+    }
+  });
+
+  it('拖动分隔条调整详情宽度并限制上下限，跨页签保持宽度', async () => {
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1600 });
+    const first = await mountPage();
+    try {
+      const resizer = first.q('[data-testid="lib-detail-resizer"]');
+      expect(resizer?.getAttribute('aria-valuenow')).toBe('380');
+      await act(async () => {
+        resizer?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 1000 }));
+        window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 800 }));
+        window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      });
+      expect(libraryViewStore.getState().detailWidth).toBe(580);
+      expect(first.q('[data-testid="lib-detail-resizer"]')?.getAttribute('aria-valuenow')).toBe('580');
+      expect(first.q<HTMLElement>('[data-testid="page-library"]')?.style.getPropertyValue('--lib-detail-width')).toBe('580px');
+
+      // 超出上限与下限的拖动均被裁剪
+      await act(async () => {
+        first.q('[data-testid="lib-detail-resizer"]')?.dispatchEvent(
+          new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 1000 }),
+        );
+        window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 0 }));
+        window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      });
+      expect(libraryViewStore.getState().detailWidth).toBe(720);
+
+      await act(async () => {
+        first.q('[data-testid="lib-detail-resizer"]')?.dispatchEvent(
+          new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 0 }),
+        );
+        window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1000 }));
+        window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      });
+      expect(libraryViewStore.getState().detailWidth).toBe(280);
+    } finally {
+      await first.dispose();
+    }
+
+    const second = await mountPage();
+    try {
+      expect(second.q('[data-testid="lib-detail-resizer"]')?.getAttribute('aria-valuenow')).toBe('280');
+    } finally {
+      await second.dispose();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
+    }
+  });
+
   it('关键词搜索与来源类型筛选', async () => {
     const h = await mountPage();
     try {

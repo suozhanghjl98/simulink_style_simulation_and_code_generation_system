@@ -65,8 +65,8 @@ import {
   sameSignalJunctionPoints,
   type RoutedEdge,
 } from './routing';
-import { resolveNodeAppearance } from './nodeAppearance';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
+import { OdeBlockFace } from '../ui/nodes/OdeBlockFace';
 
 export interface FlowNodeData extends Record<string, unknown> {
   label: string;
@@ -176,42 +176,32 @@ function OdeBlockNode({ id, data, selected }: NodeProps): ReactElement {
   const compact = thin || flow.height <= COMPACT_NODE_HEIGHT;
   // Goto / From 五边形背景（尖角在左/右边界中点，端口三角尖端恰好落在尖角处）
   const shapePoints = thinShapePoints(flow.blockType, flow.width, flow.height);
-  // 外观配色：自定义颜色优先，缺省按块类型默认配色
-  const colors = resolveNodeAppearance(flow.blockType, flow.appearance);
-  // 中心主符号：派生符号（常量值 / `[tag]` / 接口名 / 源模式）优先，否则沿用类型显示名；
-  // 用 `??` 保留空串（tag/端口名为空时显示空串而非回退类型名）
-  const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;
-  const centerDetail = typeof flow.detail === 'string' && flow.detail.length > 0 ? flow.detail : undefined;
   // 缩放最小高度：80px 节点保持既有下限 80；紧凑节点按自身高度放宽到 40（薄型锁 30），
   // 但仍不低于端口数决定的最小高度（端口多时自动抬高）。
   const resizeBaseHeight = thin
     ? THIN_NODE_HEIGHT
     : Math.min(RESIZE_MIN_HEIGHT, flow.height);
-  return createElement(
-    'div',
-    {
-      className: 'ode-block',
-      style: {
-        width: flow.width,
-        height: flow.height,
-        position: 'relative',
-        boxSizing: 'border-box',
-        color: colors.text,
-        // Goto / From 容器透明，填充与描边交给内联 SVG 五边形
-        ...(shapePoints === undefined
-          ? { backgroundColor: colors.background, borderColor: colors.border }
-          : {}),
-      },
-      'data-block-type': flow.blockType,
-      ...(compact ? { 'data-compact': 'true' } : {}),
-      ...(thin ? { 'data-thin': 'true' } : {}),
-      ...(focused ? { 'data-node-focused': 'true' } : {}),
-      ...(matchHighlight ? { 'data-match-highlight': 'true' } : {}),
-      ...(dragInvalid ? { 'data-drag-invalid': 'true' } : {}),
-      ...(ghost ? { 'data-ghost': 'true' } : {}),
-    },
-    // 选中模块后显示缩放控制点；拖拽产生的尺寸/位置变化经 onNodesChange 写回 view
-    createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
+  // 与模型库封装预览共用同一套模块外观绘制；此处仅注入 React Flow 的缩放与 Handle
+  return createElement(OdeBlockFace, {
+    width: flow.width,
+    height: flow.height,
+    blockType: flow.blockType,
+    label: flow.label,
+    symbol: flow.symbol ?? flow.typeLabel,
+    detail: flow.detail,
+    ports,
+    anchors,
+    appearance: flow.appearance,
+    compact,
+    thin,
+    focused,
+    focusedPort,
+    matchHighlight,
+    dragInvalid,
+    ghost,
+    showPortLabels,
+    shapePoints,
+    leading: createElement(NodeResizer as unknown as (props: Record<string, unknown>) => ReactElement, {
       isVisible: selected === true && !ghost,
       minWidth: RESIZE_MIN_WIDTH,
       minHeight: Math.max(
@@ -223,82 +213,19 @@ function OdeBlockNode({ id, data, selected }: NodeProps): ReactElement {
       handleClassName: 'ode-resize-handle',
       lineClassName: 'ode-resize-line',
     }),
-    // Goto / From 五边形标签：内联 SVG polygon（填充+描边），绝对定位铺满、不拦截指针、位于文字下层
-    ...(shapePoints !== undefined
-      ? [
-          createElement(
-            'svg',
-            {
-              key: 'shape',
-              className: 'ode-node-shape',
-              viewBox: `0 0 ${flow.width} ${flow.height}`,
-              width: flow.width,
-              height: flow.height,
-              'aria-hidden': 'true',
-            },
-            createElement('polygon', {
-              points: shapePoints,
-              fill: colors.background,
-              stroke: colors.border,
-              strokeWidth: 1,
-            }),
-          ),
-        ]
-      : []),
-    // 模块自身的固有标签（类型/符号）居中，可带小字细节；用户设置的显示名称在最下方
-    createElement(
-      'span',
-      { className: 'ode-block-type' },
-      centerSymbol,
-      ...(centerDetail !== undefined
-        ? [createElement('span', { key: 'detail', className: 'ode-block-detail' }, centerDetail)]
-        : []),
-    ),
-    createElement('span', { className: 'ode-block-label' }, flow.label),
-    ...ports.flatMap((port) => {
-      const isOut = port.direction === 'out';
-      const anchor = anchors[port.name] ?? { x: 0, y: 0 };
-      // 聚焦端口按 port.name 匹配（端口清单只来自 BlockSpec.ports）
-      const portFocused = focusedPort !== undefined && focusedPort === port.name;
-      const portLabel = showPortLabels
-        ? createElement(
-            'span',
-            {
-              key: `label:${port.direction}:${port.name}`,
-              className: `ode-port-label ode-port-label-${isOut ? 'out' : 'in'}`,
-              style: { top: anchor.y, ...(isOut ? { right: 6 } : { left: 6 }) },
-              'data-port-name': port.name,
-              ...(portFocused ? { 'data-port-focused': 'true' } : {}),
-            },
-            port.name,
-          )
-        : null;
-      return [
-        // 内部紧邻端口的端口名文字（隐藏时仅不渲染文字，端口与锚点不变）
-        ...(portLabel ? [portLabel] : []),
-        // 明显的黑色小三角；inline top/left 让三角中心落在锚点上
-        createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
-          key: `handle:${port.direction}:${port.name}`,
-          id: port.name,
-          type: isOut ? 'source' : 'target',
-          position: isOut ? Position.Right : Position.Left,
-          className: `ode-port ode-port-${isOut ? 'out' : 'in'}${portFocused ? ' ode-port-focused' : ''}`,
-          'data-port-name': port.name,
-          ...(portFocused ? { 'data-port-focused': 'true' } : {}),
-          style: { top: anchor.y, left: anchor.x },
-        }),
-      ];
-    }),
-    ...(dragInvalid
-      ? [
-          createElement('span', {
-            key: 'drag-invalid-overlay',
-            className: 'ode-block-drag-invalid',
-            'aria-hidden': 'true',
-          }),
-        ]
-      : []),
-  );
+    renderPort: (port, anchor, isOut, className, portFocused) =>
+      createElement(Handle as unknown as (props: Record<string, unknown>) => ReactElement, {
+        key: `handle:${port.direction}:${port.name}`,
+        id: port.name,
+        type: isOut ? 'source' : 'target',
+        position: isOut ? Position.Right : Position.Left,
+        className,
+        'data-port-name': port.name,
+        'data-direction': port.direction,
+        ...(portFocused ? { 'data-port-focused': 'true' } : {}),
+        style: { top: anchor.y, left: anchor.x },
+      }),
+  });
 }
 
 const NODE_TYPES: NodeTypes = { 'ode-block': OdeBlockNode };

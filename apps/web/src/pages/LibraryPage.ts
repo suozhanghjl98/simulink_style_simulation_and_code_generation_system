@@ -8,9 +8,24 @@
  * - 异步错误以页面内提示呈现，JSON 保存前先做字段级校验，失败不提交。
  */
 import { createElement, useEffect, useState, useSyncExternalStore } from 'react';
-import type { ChangeEvent, ReactElement, ReactNode } from 'react';
-import { libraryViewStore, type LibraryKindFilter } from '../ui/library/libraryViewStore';
+import type {
+  ChangeEvent,
+  CSSProperties,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactElement,
+  ReactNode,
+} from 'react';
+import {
+  LIB_DETAIL_MAX_WIDTH,
+  LIB_DETAIL_MIN_WIDTH,
+  libraryViewStore,
+  type LibraryKindFilter,
+} from '../ui/library/libraryViewStore';
 import type { LibraryAssetKind, LibraryAssetRecord, LibraryAssetSummary } from '../ui/library/types';
+import type { PortSpec } from '@ode/contracts';
+import { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, minNodeHeightForPorts } from '../adapter/geometry';
+import { OdeBlockFace } from '../ui/nodes/OdeBlockFace';
 import {
   formatAssetJson,
   parseAssetRecordJson,
@@ -71,16 +86,62 @@ function DiagnosticsBox(props: {
   );
 }
 
+/** 从摘要派生封装的输入/输出端口；兼容后端 in:/out: 前缀、前端方向与无前缀旧摘要。 */
+function encapsulationPorts(item: LibraryAssetSummary): { inputs: string[]; outputs: string[] } {
+  if (item.kind === 'template') return { inputs: [], outputs: [] };
+  if (item.inputPorts !== undefined || item.outputPorts !== undefined) {
+    return { inputs: item.inputPorts ?? [], outputs: item.outputPorts ?? [] };
+  }
+  const inputs: string[] = [];
+  const outputs: string[] = [];
+  const plain: string[] = [];
+  for (const port of item.ports ?? []) {
+    if (port.startsWith('in:')) inputs.push(port.slice(3));
+    else if (port.startsWith('out:')) outputs.push(port.slice(4));
+    else plain.push(port);
+  }
+  return { inputs: inputs.length > 0 ? inputs : plain, outputs };
+}
+
+/** 直接复用画板 OdeBlockFace 绘制子模块封装：中心为资产名称，端口锚点与画板同源；模板无端口。 */
+function SubsystemEncapsulation(props: { item: LibraryAssetSummary }): ReactElement {
+  const { inputs, outputs } = encapsulationPorts(props.item);
+  const ports: PortSpec[] = [
+    ...inputs.map((name) => ({ name, direction: 'in' as const, type: 'real' as const })),
+    ...outputs.map((name) => ({ name, direction: 'out' as const, type: 'real' as const })),
+  ];
+  const height = minNodeHeightForPorts(ports, DEFAULT_NODE_HEIGHT);
+  return createElement(
+    'div',
+    {
+      className: 'lib-encap',
+      'data-testid': 'lib-encap',
+      'data-kind': props.item.kind,
+      'data-input-count': String(inputs.length),
+      'data-output-count': String(outputs.length),
+    },
+    createElement(OdeBlockFace, {
+      width: DEFAULT_NODE_WIDTH,
+      height,
+      blockType: 'Subsystem',
+      label: '',
+      symbol: props.item.name,
+      ports,
+      showPortLabels: true,
+      dataAttributes: { 'data-testid': 'lib-encap-block' },
+    }),
+  );
+}
+
 export function LibraryPage(props: LibraryPageProps): ReactElement {
   const [items, setItems] = useState<LibraryAssetSummary[]>([]);
   const [record, setRecord] = useState<LibraryAssetRecord | null>(null);
   const [listVersion, setListVersion] = useState(0);
   const [recordVersion, setRecordVersion] = useState(0);
 
-  const { query, kindFilter, categoryFilter, selectedId } = useSyncExternalStore(
-    libraryViewStore.subscribe,
-    libraryViewStore.getState,
-  );
+  const { query, kindFilter, categoryFilter, selectedId, detailWidth, detailCollapsed } =
+    useSyncExternalStore(libraryViewStore.subscribe, libraryViewStore.getState);
+  const [isResizing, setIsResizing] = useState(false);
 
   const [metaName, setMetaName] = useState('');
   const [metaCategory, setMetaCategory] = useState('');
@@ -400,6 +461,7 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
                   libraryViewStore.getState().setSelectedId(item.id);
                 },
               },
+              createElement(SubsystemEncapsulation, { item }),
               createElement(
                 'div',
                 { className: 'lib-item-head' },
@@ -436,12 +498,39 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
             );
           });
 
+  function startResize(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = detailWidth;
+    const onMove = (moveEvent: PointerEvent) => {
+      const maxWidth = Math.min(
+        LIB_DETAIL_MAX_WIDTH,
+        Math.max(LIB_DETAIL_MIN_WIDTH, window.innerWidth - 420),
+      );
+      libraryViewStore
+        .getState()
+        .setDetailWidth(Math.min(maxWidth, startWidth + (startX - moveEvent.clientX)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      setIsResizing(false);
+    };
+    setIsResizing(true);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  const rootStyle = { '--lib-detail-width': `${String(detailWidth)}px` } as CSSProperties;
+  const rootClass = `page page-library${detailCollapsed ? ' is-detail-collapsed' : ''}${isResizing ? ' is-resizing' : ''}`;
+
   return createElement(
     'main',
-    { className: 'page page-library', 'data-testid': 'page-library' },
+    { className: rootClass, style: rootStyle, 'data-testid': 'page-library' },
     createElement(
       'section',
-      { className: 'panel lib-list-panel' },
+      { className: 'panel lib-nav-panel' },
       createElement(
         'div',
         { className: 'lib-toolbar', 'data-testid': 'lib-toolbar' },
@@ -461,6 +550,30 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
             onChange: (event: ChangeEvent<HTMLInputElement>) =>
               libraryViewStore.getState().setQuery(event.target.value),
           }),
+        ),
+        createElement(
+          'label',
+          { className: 'lib-nav-field' },
+          '来源类型',
+          createElement(
+            'select',
+            {
+              className: 'lib-filter',
+              'data-testid': 'lib-kind-filter',
+              'aria-label': '按来源类型筛选',
+              value: kindFilter,
+              onChange: (event: ChangeEvent<HTMLSelectElement>) =>
+                libraryViewStore.getState().setKindFilter(event.target.value as KindFilter),
+            },
+            ...KIND_OPTIONS.map((option) =>
+              createElement('option', { key: option.value, value: option.value }, option.label),
+            ),
+          ),
+        ),
+        createElement(
+          'label',
+          { className: 'lib-nav-field' },
+          '分类',
           createElement(
             'select',
             {
@@ -476,29 +589,17 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
               createElement('option', { key: category, value: category }, category),
             ),
           ),
-          createElement(
-            'select',
-            {
-              className: 'lib-filter',
-              'data-testid': 'lib-kind-filter',
-              'aria-label': '按来源类型筛选',
-              value: kindFilter,
-              onChange: (event: ChangeEvent<HTMLSelectElement>) =>
-                libraryViewStore.getState().setKindFilter(event.target.value as KindFilter),
-            },
-            ...KIND_OPTIONS.map((option) =>
-              createElement('option', { key: option.value, value: option.value }, option.label),
-            ),
-          ),
+        ),
+        createElement(
+          'div',
+          { className: 'lib-toolbar-row' },
           createElement(
             'span',
             { className: 'lib-count', 'data-testid': 'lib-count' },
             `共 ${String(visibleItems.length)} / ${String(items.length)} 项`,
           ),
         ),
-        createElement(
-          'div',
-          { className: 'lib-toolbar-row' },
+        createElement('div', { className: 'lib-nav-actions' },
           createElement(
             'button',
             {
@@ -535,6 +636,27 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
           ),
         ),
       ),
+    ),
+    createElement(
+      'section',
+      { className: 'panel lib-browser-panel' },
+      createElement(
+        'div',
+        { className: 'lib-browser-head' },
+        createElement('h2', { className: 'lib-heading' }, '模型库检索器'),
+        createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'lib-button lib-detail-toggle',
+            'data-testid': 'lib-detail-toggle',
+            'aria-expanded': detailCollapsed ? 'false' : 'true',
+            'aria-controls': 'lib-detail',
+            onClick: () => libraryViewStore.getState().toggleDetailCollapsed(),
+          },
+          detailCollapsed ? '展开详情' : '收起详情',
+        ),
+      ),
       notice
         ? createElement(
             'div',
@@ -558,9 +680,46 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
         : null,
       createElement('div', { className: 'lib-list', 'data-testid': 'lib-list' }, listContent),
     ),
-    createElement(
+    detailCollapsed
+      ? createElement(
+          'div',
+          { className: 'lib-detail-rail', 'data-testid': 'lib-detail-rail' },
+          createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'lib-detail-rail-button',
+              'data-testid': 'lib-detail-expand',
+              'aria-label': '展开详细信息',
+              onClick: () => libraryViewStore.getState().setDetailCollapsed(false),
+            },
+            '详细信息',
+          ),
+        )
+      : createElement('div', {
+          className: 'lib-detail-resizer',
+          'data-testid': 'lib-detail-resizer',
+          role: 'separator',
+          'aria-orientation': 'vertical',
+          'aria-label': '拖动调整详细信息宽度',
+          'aria-controls': 'lib-detail',
+          'aria-valuenow': String(detailWidth),
+          'aria-valuemin': String(LIB_DETAIL_MIN_WIDTH),
+          'aria-valuemax': String(LIB_DETAIL_MAX_WIDTH),
+          tabIndex: 0,
+          onPointerDown: startResize,
+          onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => {
+            if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            const delta = event.key === 'ArrowLeft' ? 20 : -20;
+            libraryViewStore.getState().setDetailWidth(detailWidth + delta);
+          },
+        }),
+    detailCollapsed
+      ? null
+      : createElement(
       'section',
-      { className: 'panel lib-detail-panel', 'data-testid': 'lib-detail' },
+      { id: 'lib-detail', className: 'panel lib-detail-panel', 'data-testid': 'lib-detail' },
       !record || !structure
         ? createElement(
             'p',
@@ -851,6 +1010,6 @@ export function LibraryPage(props: LibraryPageProps): ReactElement {
               }),
             ),
           ),
-    ),
+      ),
   );
 }

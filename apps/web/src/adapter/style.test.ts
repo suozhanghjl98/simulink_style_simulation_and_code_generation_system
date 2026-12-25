@@ -46,6 +46,11 @@ import {
 const DEMO_PATH = fileURLToPath(new URL('../../../../examples/demo-model.json', import.meta.url));
 const HTML_PATH = fileURLToPath(new URL('../../index.html', import.meta.url));
 const XYFLOW_PATH = fileURLToPath(new URL('./xyflow.ts', import.meta.url));
+const FACE_PATH = fileURLToPath(new URL('../ui/nodes/OdeBlockFace.ts', import.meta.url));
+/** 画板外观由 xyflow.ts 与共用 OdeBlockFace.ts 共同构成 */
+function canvasDrawingSource(): string {
+  return `${readFileSync(XYFLOW_PATH, 'utf8')}\n${readFileSync(FACE_PATH, 'utf8')}`;
+}
 const demo = JSON.parse(readFileSync(DEMO_PATH, 'utf8')) as ModelDocument;
 
 function expectGridAligned(rect: Rect): void {
@@ -345,7 +350,7 @@ describe('受控画布节点：量化几何 + 注册表端口', () => {
 
 describe('外观结构：矩形、黑三角端口、端口名文字', () => {
   const css = readFileSync(HTML_PATH, 'utf8');
-  const source = readFileSync(XYFLOW_PATH, 'utf8');
+  const source = canvasDrawingSource();
 
   it('CSS：严格矩形 + 黑色小三角 + 端口名标签样式', () => {
     expect(css).toMatch(/\.ode-block\s*\{[^}]*border-radius:\s*0\s*;/);
@@ -366,9 +371,8 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-type\s*\{[^}]*top:\s*50%/);
     expect(source).toContain("className: 'ode-block-type'");
-    expect(source).toContain(
-      'const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;',
-    );
+    expect(source).toContain('symbol: flow.symbol ?? flow.typeLabel,');
+    expect(source).toContain('const centerSymbol = symbol ?? blockType;');
     expect(source).toContain("className: 'ode-block-detail'");
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*position:\s*absolute/);
     expect(css).toMatch(/\.ode-block-label\s*\{[^}]*bottom:\s*2px/);
@@ -425,7 +429,7 @@ describe('外观结构：矩形、黑三角端口、端口名文字', () => {
   });
 
   it('组件：端口类名/data-port-name/文字全由 flow.ports 派生，锚点 inline top/left 不变', () => {
-    expect(source).toMatch(/className: `ode-port ode-port-/);
+    expect(source).toMatch(/ode-port ode-port-\$\{isOut \? 'out' : 'in'\}/);
     expect(source).toMatch(/className: `ode-port-label ode-port-label-/);
     expect(source).toMatch(/'data-port-name': port\.name/);
     expect(source).toMatch(/port\.name,\s*\)/);
@@ -499,7 +503,7 @@ function brightness(hex: string): number {
 
 describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 网格点', () => {
   const css = readFileSync(HTML_PATH, 'utf8');
-  const source = readFileSync(XYFLOW_PATH, 'utf8');
+  const source = canvasDrawingSource();
 
   it('结构：使用库的 Background/Lines，参数与 GRID_SIZE 同源且颜色浅', () => {
     expect(source).toMatch(/createElement\(Background,\s*\{/);
@@ -632,7 +636,7 @@ describe('输入输出端口标签文字隐藏', () => {
   });
 
   it('渲染组件按 portLabelsVisible 决定是否输出端口名文字，端口手柄与锚点不变', () => {
-    const xyflowSource = readFileSync(XYFLOW_PATH, 'utf8');
+    const xyflowSource = canvasDrawingSource();
     expect(xyflowSource).toContain('flow.portLabelsVisible !== false');
     expect(xyflowSource).toContain('...(portLabel ? [portLabel] : [])');
   });
@@ -901,7 +905,7 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
 
   it('钢笔形标签：Goto 左尖 / From 右尖五边形，SVG polygon 填充描边，容器透明去边框', () => {
     const css = readFileSync(HTML_PATH, 'utf8');
-    const source = readFileSync(XYFLOW_PATH, 'utf8');
+    const source = canvasDrawingSource();
     // 顶点公式：h=30 → 尖角偏移 15
     expect(thinShapePoints('Goto', 120, 30)).toBe('15,0 120,0 120,30 15,30 0,15');
     expect(thinShapePoints('From', 120, 30)).toBe('0,0 105,0 120,15 105,30 0,30');
@@ -909,7 +913,7 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
     expect(thinShapePoints('Constant', 120, 40)).toBeUndefined();
     // 组件：内联 SVG polygon，viewBox 铺满节点，绝对定位不拦截指针
     expect(source).toContain("className: 'ode-node-shape'");
-    expect(source).toMatch(/viewBox: `0 0 \$\{flow\.width\} \$\{flow\.height\}`/);
+    expect(source).toMatch(/viewBox: `0 0 \$\{width\} \$\{height\}`/);
     expect(source).toContain('fill: colors.background');
     expect(source).toContain('stroke: colors.border');
     expect(source).toContain('strokeWidth: 1');
@@ -934,7 +938,7 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
 
   it('紧凑/薄型排版：40px 紧凑与 30px 薄型使用独立 CSS 作用域；拖拽预览与放置判定遵守薄型规则', () => {
     const css = readFileSync(HTML_PATH, 'utf8');
-    const source = readFileSync(XYFLOW_PATH, 'utf8');
+    const source = canvasDrawingSource();
     expect(css).toMatch(/\.ode-block\[data-compact="true"\]\s+\.ode-block-type\s*\{[^}]*font-size:\s*13px/);
     expect(css).toMatch(/\.ode-block\[data-compact="true"\]\s+\.ode-block-label\s*\{[^}]*opacity:/);
     expect(css).toMatch(/\.ode-block\[data-block-type="Constant"\]\s*\{/);
@@ -954,7 +958,7 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
     expect(source).toContain("...(compact ? { 'data-compact': 'true' } : {})");
     expect(source).toContain("...(thin ? { 'data-thin': 'true' } : {})");
     expect(source).toContain("className: 'ode-block-detail'");
-    expect(source).toContain('const centerSymbol = flow.symbol ?? flow.typeLabel ?? flow.blockType;');
+    expect(source).toContain('const centerSymbol = symbol ?? blockType;');
 
     // 拖拽预览：无输入源 Compute（40 高）保持紧凑高度；Constant / Goto（30 高薄型）保持 30 高且中心吸附格线
     const canvas = buildCanvasModel(compactSemantic, undefined, blockRegistry);
@@ -974,8 +978,8 @@ describe('紧凑节点：Constant / Goto / From / 无输入源 Compute', () => {
     expect(constant.height).toBe(THIN_NODE_HEIGHT);
     expect(constant.data.thin).toBe(true);
     expect((constant.position.y + constant.height! / 2) % GRID_SIZE).toBe(0);
-    const nodeSource = readFileSync(XYFLOW_PATH, 'utf8');
-    expect(nodeSource).toContain('resolveNodeAppearance(flow.blockType, flow.appearance)');
+    const nodeSource = canvasDrawingSource();
+    expect(nodeSource).toContain('resolveNodeAppearance(blockType, appearance)');
     expect(nodeSource).toContain('backgroundColor: colors.background');
     expect(nodeSource).toContain('borderColor: colors.border');
 
@@ -1151,7 +1155,7 @@ describe('模块外观颜色', () => {
     expect(node.data?.appearance).toEqual({ background: '#abcdef', text: '#123456' });
     const flow = toFlowNodes(canvas, { nodeIds: [], edgeIds: [] });
     expect(flow[0].data.appearance).toEqual({ background: '#abcdef', text: '#123456' });
-    const source = readFileSync(XYFLOW_PATH, 'utf8');
+    const source = canvasDrawingSource();
     expect(source).toContain('backgroundColor: colors.background');
     expect(source).toContain('borderColor: colors.border');
     expect(source).toContain('color: colors.text');

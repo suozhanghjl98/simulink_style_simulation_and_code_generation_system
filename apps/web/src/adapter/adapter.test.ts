@@ -769,9 +769,11 @@ describe('匹配项红框高亮：映射与 adapter 透传', () => {
     expect(marked.find((node) => node.id === 'b1')!.data.matchHighlight).toBeUndefined();
     expect(marked.find((node) => node.id === 'b2')!.data.matchHighlight).toBe(true);
     expect(marked.find((node) => node.id === 'b3')!.data.matchHighlight).toBeUndefined();
-    // 组件仅对 matchHighlight === true 输出 data-match-highlight
-    expect(readFileSync(join(process.cwd(), 'apps', 'web', 'src', 'adapter', 'xyflow.ts'), 'utf8'))
-      .toContain("...(matchHighlight ? { 'data-match-highlight': 'true' } : {})");
+    // 组件仅对 matchHighlight === true 输出 data-match-highlight（共用 OdeBlockFace 绘制）
+    const base = join(process.cwd(), 'apps', 'web', 'src');
+    expect(
+      `${readFileSync(join(base, 'adapter', 'xyflow.ts'), 'utf8')}\n${readFileSync(join(base, 'ui', 'nodes', 'OdeBlockFace.ts'), 'utf8')}`,
+    ).toContain("...(matchHighlight ? { 'data-match-highlight': 'true' } : {})");
   });
 
   function createRecordingBridge(): {
