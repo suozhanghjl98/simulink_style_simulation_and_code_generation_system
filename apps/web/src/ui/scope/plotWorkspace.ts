@@ -7,7 +7,7 @@
  * - 曲线样式：颜色、线型、线宽、计算点 marker 开关与大小。
  */
 import type { SignalCatalog } from './types';
-import { probeSeriesId } from './signals';
+import { probeElementIds } from './signals';
 
 export type PlotTool = 'box' | 'x' | 'y' | 'pan';
 export type LineDashStyle = 'solid' | 'dashed' | 'dotted' | 'dash-dot';
@@ -229,6 +229,8 @@ export function createPlotWorkspaceStore(): PlotWorkspaceStore {
   const listeners = new Set<() => void>();
   let initializedFromCatalog = false;
   let lastCatalogKey = '';
+  let lastAllowedIds = new Set<string>();
+  let lastProbeIds = new Set<string>();
   let state: PlotWorkspaceState = {
     panels: [createDefaultPanel('panel-1', '绘图面板 1')],
     activePanelId: 'panel-1',
@@ -375,31 +377,49 @@ export function createPlotWorkspaceStore(): PlotWorkspaceStore {
     },
     syncCatalog(catalog) {
       const allowed = new Set<string>();
-      for (const probe of catalog.probes) allowed.add(probeSeriesId(probe));
+      for (const probe of catalog.probes) {
+        for (const elementId of probeElementIds(probe)) allowed.add(elementId);
+      }
       for (const line of catalog.lines) allowed.add(line.id);
 
       const catalogKey = [
         ...catalog.probes.map(
           (probe) =>
-            `${probe.id}:${probe.label}:${probe.lineId ?? ''}:${probe.seriesId ?? ''}:${probe.group ?? ''}:${String(probe.enabled)}`,
+            `${probe.id}:${probe.label}:${probe.lineId ?? ''}:${probe.seriesId ?? ''}:${probe.group ?? ''}:${String(probe.enabled)}:${String(probe.size ?? 1)}:${probe.shape ?? ''}`,
         ),
         ...catalog.lines.map((line) => `#${line.id}`),
       ].join('|');
       const catalogChanged = lastCatalogKey !== catalogKey;
+      const previousAllowed = lastAllowedIds;
+      const previousProbeIds = lastProbeIds;
       lastCatalogKey = catalogKey;
+      lastAllowedIds = allowed;
+      lastProbeIds = new Set(catalog.probes.map((probe) => probe.id));
 
       const firstSync = !initializedFromCatalog && catalog.probes.length > 0;
       if (firstSync) initializedFromCatalog = true;
+
+      // 既有探针的元素层扩展（语义补全或帧信号动态发现）时补入首个面板；
+      // 新增的探针不自动塞入已初始化的面板，保留用户已取消的勾选
+      const addedIds = catalogChanged && !firstSync
+        ? catalog.probes
+            .filter((probe) => probe.enabled !== false && previousProbeIds.has(probe.id))
+            .flatMap(probeElementIds)
+            .filter((id) => allowed.has(id) && !previousAllowed.has(id))
+        : [];
 
       let changed = false;
       const panels = state.panels.map((panel, index) => {
         let curves = panel.curves.filter((curve) => allowed.has(curve.signalId));
         if (curves.length !== panel.curves.length) changed = true;
-        if (firstSync && index === 0 && curves.length === 0) {
-          for (const probe of catalog.probes) {
-            if (probe.enabled === false) continue;
-            const signalId = probeSeriesId(probe);
-            if (!allowed.has(signalId)) continue;
+        if (index === 0 && (firstSync || addedIds.length > 0)) {
+          const toAdd = firstSync
+            ? catalog.probes
+                .filter((probe) => probe.enabled !== false)
+                .flatMap(probeElementIds)
+                .filter((id) => allowed.has(id))
+            : addedIds;
+          for (const signalId of toAdd) {
             if (curves.some((curve) => curve.signalId === signalId)) continue;
             curves = [...curves, createCurveStyle(signalId, curves)];
             changed = true;

@@ -289,6 +289,159 @@ describe('T27 装配层接线', () => {
     }
   });
 
+  it('结果展示页波形树：向量/矩阵增加元素层，可单选元素或一键全画', async () => {
+    const base = emptyModelDocument();
+    const documentWithVectors: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'obs_scalar', type: 'Observer', params: { name: 'theta', group: '标量' } },
+          { id: 'obs_vec', type: 'Observer', params: { name: 'ring_a', group: '向量' } },
+          { id: 'obs_mat', type: 'Observer', params: { name: 'mat_a', group: '矩阵' } },
+        ],
+        lines: [
+          { id: 'L1', from: { block: 'i_theta', port: 'x' }, to: { block: 'obs_scalar', port: 'u' } },
+          {
+            id: 'L2',
+            from: { block: 'ud_ring', port: 'y' },
+            to: { block: 'obs_vec', port: 'u' },
+            shape: 'vec[3]',
+          },
+          {
+            id: 'L3',
+            from: { block: 'ud_mat', port: 'y' },
+            to: { block: 'obs_mat', port: 'u' },
+            shape: 'mat[2,2]',
+          },
+        ],
+      },
+    };
+    const { app, q, qAll, dispose } = await mountApp({
+      store: createAppStore(documentWithVectors),
+    });
+    try {
+      await act(async () => { app.route.set('results'); });
+      const activeCurveIds = (): string[] =>
+        app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId);
+      const expectedAll = [
+        'obs_scalar',
+        'obs_vec[0]', 'obs_vec[1]', 'obs_vec[2]',
+        'obs_mat[0]', 'obs_mat[1]', 'obs_mat[2]', 'obs_mat[3]',
+      ];
+      const expectedWithoutVec = ['obs_scalar', 'obs_mat[0]', 'obs_mat[1]', 'obs_mat[2]', 'obs_mat[3]'];
+      expect(activeCurveIds()).toEqual(expectedAll);
+      expect(q('[data-testid="scope-tree-signal-obs_vec"]')?.getAttribute('data-vector-size')).toBe('3');
+      expect(q('[data-testid="scope-tree-signal-obs_mat"]')?.getAttribute('data-vector-size')).toBe('4');
+      expect(q('[data-testid="scope-tree-signal-obs_scalar"]')?.getAttribute('data-vector-size')).toBeNull();
+      expect(qAll('[data-testid^="scope-element-toggle-obs_vec-"]')).toHaveLength(3);
+      expect(qAll('[data-testid^="scope-element-toggle-obs_mat-"]')).toHaveLength(4);
+      expect(qAll('[data-testid^="scope-element-toggle-obs_scalar-"]')).toHaveLength(0);
+      expect(q('[data-testid="scope-tree-root"]')?.textContent).toContain('8/8');
+      expect(q('[data-testid="curve-style-obs_vec[1]"]')?.textContent).toContain('ring_a[1]');
+
+      // 父节点复选框：一键取消/恢复该向量的全部元素
+      await fireClick(q('[data-testid="scope-signal-toggle-obs_vec"]'));
+      expect(activeCurveIds()).toEqual(expectedWithoutVec);
+      expect(q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_vec"]')!.checked).toBe(false);
+      expect(q<HTMLInputElement>('[data-testid="scope-tree-root-checkbox"]')!.indeterminate).toBe(true);
+
+      // 单选元素 [1]：父节点半选，只绘出该元素
+      await fireClick(q('[data-testid="scope-element-toggle-obs_vec-1"]'));
+      expect(activeCurveIds()).toEqual([...expectedWithoutVec, 'obs_vec[1]']);
+      expect(q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_vec"]')!.indeterminate).toBe(true);
+      expect(q('[data-testid="scope-tree-signal-obs_vec"]')?.textContent).toContain('1/3');
+
+      // 再次勾选父节点：全部元素绘出
+      await fireClick(q('[data-testid="scope-signal-toggle-obs_vec"]'));
+      expect(new Set(activeCurveIds())).toEqual(new Set(expectedAll));
+      expect(activeCurveIds()).toHaveLength(expectedAll.length);
+
+      // 元素层折叠/展开：选择不变
+      const curvesBeforeCollapse = activeCurveIds();
+      await fireClick(q('[data-testid="scope-tree-signal-caret-obs_vec"]'));
+      expect(q('[data-testid="scope-tree-element-obs_vec-0"]')).toBeNull();
+      expect(activeCurveIds()).toEqual(curvesBeforeCollapse);
+      await fireClick(q('[data-testid="scope-tree-signal-caret-obs_vec"]'));
+      expect(q('[data-testid="scope-tree-element-obs_vec-0"]')).not.toBeNull();
+      expect(activeCurveIds()).toEqual(curvesBeforeCollapse);
+
+      // 内核展平的 name[k] 帧信号逐元素落入对应曲线，无丢弃
+      await act(async () => {
+        app.scope.onFrame({
+          kind: 'frame', seq: 0, t0: 0, t1: 0.1, state: 'running',
+          signals: [
+            { id: 'obs_scalar', t: [0.1], min: [1], max: [1] },
+            { id: 'obs_vec[0]', t: [0.1], min: [10], max: [10] },
+            { id: 'obs_vec[1]', t: [0.1], min: [20], max: [20] },
+            { id: 'obs_vec[2]', t: [0.1], min: [30], max: [30] },
+            { id: 'obs_mat[0]', t: [0.1], min: [40], max: [40] },
+            { id: 'obs_mat[1]', t: [0.1], min: [50], max: [50] },
+            { id: 'obs_mat[2]', t: [0.1], min: [60], max: [60] },
+            { id: 'obs_mat[3]', t: [0.1], min: [70], max: [70] },
+          ],
+        });
+      });
+      expect(app.scope.snapshot().skippedSignals).toBe(0);
+      expect(app.scope.getData('obs_vec[0]')?.[1]).toEqual([10]);
+      expect(app.scope.getData('obs_vec[1]')?.[1]).toEqual([20]);
+      expect(app.scope.getData('obs_vec[2]')?.[1]).toEqual([30]);
+      expect(app.scope.getData('obs_mat[3]')?.[1]).toEqual([70]);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
+  it('结果展示页波形树：语义未标注形状时按帧信号动态补出元素层', async () => {
+    const base = emptyModelDocument();
+    const documentWithoutShape: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [{ id: 'obs_vec', type: 'Observer', params: { name: 'v', group: '向量' } }],
+        lines: [
+          { id: 'L2', from: { block: 'ud_ring', port: 'y' }, to: { block: 'obs_vec', port: 'u' } },
+        ],
+      },
+    };
+    const { app, q, qAll, dispose } = await mountApp({
+      store: createAppStore(documentWithoutShape),
+    });
+    try {
+      await act(async () => { app.route.set('results'); });
+      expect(q('[data-testid="scope-tree-signal-obs_vec"]')?.getAttribute('data-vector-size')).toBeNull();
+      await act(async () => {
+        app.scope.onFrame({
+          kind: 'frame', seq: 0, t0: 0, t1: 0.1, state: 'running',
+          signals: [
+            { id: 'obs_vec[0]', t: [0.1], v: [1] },
+            { id: 'obs_vec[1]', t: [0.1], v: [2] },
+          ],
+        });
+      });
+      expect(q('[data-testid="scope-tree-signal-obs_vec"]')?.getAttribute('data-vector-size')).toBe('2');
+      expect(qAll('[data-testid^="scope-element-toggle-obs_vec-"]')).toHaveLength(2);
+      expect(app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId)).toEqual([
+        'obs_vec[0]', 'obs_vec[1]',
+      ]);
+      expect(app.scope.getData('obs_vec[1]')?.[1]).toEqual([2]);
+      await fireClick(q('[data-testid="scope-element-toggle-obs_vec-0"]'));
+      expect(app.plotWorkspace.getActivePanel().curves.map((curve) => curve.signalId)).toEqual([
+        'obs_vec[1]',
+      ]);
+      expect(q<HTMLInputElement>('[data-testid="scope-signal-toggle-obs_vec"]')!.indeterminate).toBe(true);
+
+      // 文档重绑定（如视图类改动触发 configure）不丢失已发现的向量元素层
+      await act(async () => { app.scope.configure(app.store.getDocument().semantic); });
+      expect(q('[data-testid="scope-tree-signal-obs_vec"]')?.getAttribute('data-vector-size')).toBe('2');
+      expect(app.scope.getData('obs_vec[1]')?.[1]).toEqual([2]);
+    } finally {
+      await act(async () => { app.route.set('model'); });
+      await dispose();
+    }
+  });
+
   it('结果展示页绘图面板：多面板独立曲线、面板设置与缩放工具', async () => {
     const { app, q, qAll, dispose } = await mountApp({ store: createAppStore(observerDocument()) });
     try {

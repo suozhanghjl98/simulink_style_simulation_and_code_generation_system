@@ -965,6 +965,10 @@ export function createAppServices(
     controller.onFrame((frame) => {
       scope.onFrame(frame);
     }),
+    // 帧信号可能动态揭示向量/矩阵元素，目录变更时同步到绘图面板
+    scope.subscribe(() => {
+      plotWorkspace.syncCatalog(scope.getCatalog());
+    }),
     store.subscribe((next) => {
       scope.configure(next.semantic);
       plotWorkspace.syncCatalog(scope.getCatalog());

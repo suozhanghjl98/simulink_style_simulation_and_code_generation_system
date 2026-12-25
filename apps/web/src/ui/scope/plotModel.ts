@@ -30,10 +30,14 @@ export interface PanelSeriesSpec {
   mode: SignalMode;
 }
 
-/** 曲线在目录中的可读名称：探针 label 优先，其次 line id / 原始 id。 */
+/** 曲线在目录中的可读名称：探针 label 优先，向量元素追加 `[k]`，其次 line id / 原始 id。 */
 export function signalLabel(catalog: SignalCatalog, signalId: string): string {
   for (const probe of catalog.probes) {
-    if (probeSeriesId(probe) === signalId) return probe.label;
+    const base = probeSeriesId(probe);
+    if (signalId === base) return probe.label;
+    if (signalId.startsWith(`${base}[`) && signalId.endsWith(']')) {
+      return `${probe.label}${signalId.slice(base.length)}`;
+    }
   }
   const line = catalog.lines.find((item) => item.id === signalId);
   return line ? line.id : signalId;

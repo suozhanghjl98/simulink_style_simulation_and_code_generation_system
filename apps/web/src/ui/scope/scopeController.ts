@@ -14,7 +14,9 @@ import {
   buildSignalCatalog,
   catalogIds,
   enabledProbeIds,
+  probeElementIds,
   probeSeriesId,
+  probeSize,
 } from './signals';
 import type {
   ScopeAdapter,
@@ -44,8 +46,12 @@ export class ScopeController {
   private readonly retainAll: boolean;
   private readonly sequencer: FrameSequencer;
 
+  private semantic: Semantic | undefined;
   private catalog: SignalCatalog = { probes: [], lines: [] };
   private aliases = new Map<string, SignalResolution>();
+  private probeBaseIds = new Set<string>();
+  /** 帧信号动态发现的向量/矩阵元素数（key 为探针规范基 id） */
+  private discoveredSizes = new Map<string, number>();
   private selection = new Set<string>();
   private readonly slots = new Map<string, SeriesSlot>();
   private readonly listeners = new Set<() => void>();
@@ -89,8 +95,15 @@ export class ScopeController {
 
   /** 绑定语义：探针开关与可选信号以 semantic 为唯一来源。 */
   configure(semantic: Semantic): SignalCatalog {
-    this.catalog = buildSignalCatalog(semantic);
-    this.aliases = buildAliasMap(this.catalog);
+    this.semantic = semantic;
+    // 视图类变更也会触发 configure；仅淘汰已被语义静态形状覆盖的动态发现
+    const staticSizes = new Map(
+      buildSignalCatalog(semantic).probes.map((probe) => [probeSeriesId(probe), probeSize(probe)]),
+    );
+    for (const [id, size] of this.discoveredSizes) {
+      if ((staticSizes.get(id) ?? 0) >= size) this.discoveredSizes.delete(id);
+    }
+    this.rebuildCatalog();
     const allowed = new Set(catalogIds(this.catalog));
     this.selection = new Set(enabledProbeIds(this.catalog));
     for (const id of [...this.slots.keys()]) {
@@ -103,19 +116,56 @@ export class ScopeController {
     return this.catalog;
   }
 
+  /** 按语义重新构造目录，并合并运行期从帧信号发现的向量/矩阵元素数。 */
+  private rebuildCatalog(): void {
+    const base = this.semantic ? buildSignalCatalog(this.semantic) : { probes: [], lines: [] };
+    this.catalog = {
+      ...base,
+      probes: base.probes.map((probe) => {
+        const discovered = this.discoveredSizes.get(probeSeriesId(probe));
+        if (discovered === undefined || probeSize(probe) >= discovered) return probe;
+        return { ...probe, size: discovered };
+      }),
+    };
+    this.aliases = buildAliasMap(this.catalog);
+    this.probeBaseIds = new Set(this.catalog.probes.map(probeSeriesId));
+  }
+
+  /** 语义未声明形状时，按内核展平的 `base[k]` 帧信号补齐元素层。 */
+  private ensureElementSize(baseId: string, count: number): boolean {
+    const probe = this.catalog.probes.find((item) => probeSeriesId(item) === baseId);
+    if (!probe || probeSize(probe) >= count) return false;
+    const previousIds = new Set(probeElementIds(probe));
+    this.discoveredSizes.set(baseId, count);
+    this.rebuildCatalog();
+    const updated = this.catalog.probes.find((item) => probeSeriesId(item) === baseId);
+    if (updated?.enabled) {
+      for (const id of probeElementIds(updated)) {
+        if (!previousIds.has(id)) this.selection.add(id);
+      }
+    }
+    const allowed = new Set(catalogIds(this.catalog));
+    for (const id of [...this.slots.keys()]) {
+      if (!allowed.has(id)) this.destroySlot(id);
+    }
+    this.applyVisibility();
+    return true;
+  }
+
   getCatalog(): SignalCatalog {
     return this.catalog;
   }
 
-  /** 探针开关：只允许目录内的 probe.id / probe.name；不改变任何采样数据。 */
+  /** 探针开关：只允许目录内的 probe.id / probe.name；向量探针切换其全部元素。 */
   setProbeEnabled(probeId: string, enabled: boolean): boolean {
     const probe = this.catalog.probes.find(
       (item) => item.id === probeId || item.label === probeId,
     );
     if (!probe) return false;
-    const id = probeSeriesId(probe);
-    if (enabled) this.selection.add(id);
-    else this.selection.delete(id);
+    for (const id of probeElementIds(probe)) {
+      if (enabled) this.selection.add(id);
+      else this.selection.delete(id);
+    }
     this.applyVisibility();
     return true;
   }
@@ -130,11 +180,11 @@ export class ScopeController {
     return groups;
   }
 
-  /** 分组内全部观测信号（规范曲线 id）。 */
+  /** 分组内全部观测信号（含向量/矩阵元素曲线 id）。 */
   groupSeriesIds(group: string): string[] {
     return this.catalog.probes
       .filter((probe) => (probe.group ?? '默认') === group)
-      .map(probeSeriesId);
+      .flatMap(probeElementIds);
   }
 
   /** 分组选择：一键显示/隐藏该组全部观测信号；不改变已采集数据。 */
@@ -157,7 +207,11 @@ export class ScopeController {
   /** 信号选择：只接受目录内的规范 id（或其别名），未知 id 忽略。 */
   selectSignals(ids: readonly string[]): string[] {
     const allowed = new Set(catalogIds(this.catalog));
-    const normalized = ids.map((id) => this.aliases.get(id)?.id ?? id);
+    const normalized = ids.flatMap((id) => {
+      const resolved = this.aliases.get(id)?.id ?? id;
+      const probe = this.catalog.probes.find((item) => probeSeriesId(item) === resolved);
+      return probe ? probeElementIds(probe) : [resolved];
+    });
     this.selection = new Set(normalized.filter((id) => allowed.has(id)));
     this.applyVisibility();
     return [...this.selection];
@@ -170,7 +224,16 @@ export class ScopeController {
     for (const item of ready) {
       this.applyWindowPolicy(item.window);
       for (const signal of item.signals ?? []) {
-        const resolution = this.aliases.get(signal.id);
+        let resolution = this.aliases.get(signal.id);
+        if (!resolution) {
+          // 内核将向量/矩阵探针展开为 `base[k]`；语义未声明形状时按实际帧信号补齐元素层
+          const elementMatch = /^(.+)\[(\d+)\]$/.exec(signal.id);
+          const baseId = elementMatch?.[1];
+          if (baseId && this.probeBaseIds.has(baseId)) {
+            this.ensureElementSize(baseId, Number(elementMatch[2]) + 1);
+            resolution = this.aliases.get(signal.id);
+          }
+        }
         if (!resolution) {
           this.skippedSignalsValue += 1;
           continue;

@@ -5,7 +5,15 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { compile } from '../../../../../packages/compiler/src/index';
-import { buildAliasMap, buildSignalCatalog, catalogIds, probeSeriesId } from './signals';
+import {
+  buildAliasMap,
+  buildSignalCatalog,
+  catalogIds,
+  enabledProbeIds,
+  probeElementIds,
+  probeSeriesId,
+  shapeSpanOf,
+} from './signals';
 import type { Semantic } from '@ode/contracts';
 
 describe('buildSignalCatalog：子模块观测器', () => {
@@ -51,5 +59,40 @@ describe('buildSignalCatalog：子模块观测器', () => {
     } as unknown as Semantic;
     const catalog = buildSignalCatalog(semantic);
     expect(catalog.probes.map((probe) => probe.id).sort()).toEqual(['sub_a/mon', 'sub_b/mon']);
+  });
+
+  it('向量/矩阵探针按行主序展开元素 id 与别名，标量路径不变', () => {
+    expect(shapeSpanOf('scalar')).toBe(1);
+    expect(shapeSpanOf('vec[3]')).toBe(3);
+    expect(shapeSpanOf('mat[2,2]')).toBe(4);
+    expect(shapeSpanOf('bad')).toBe(1);
+    const semantic = {
+      blocks: [
+        { id: 'obs_s', type: 'Observer', params: { name: 'scalar' } },
+        { id: 'obs_v', type: 'Observer', params: { name: 'vec' } },
+        { id: 'obs_m', type: 'Observer', params: { name: 'mat' } },
+      ],
+      lines: [
+        { id: 'l_s', from: { block: 'a', port: 'y' }, to: { block: 'obs_s', port: 'u' } },
+        { id: 'l_v', from: { block: 'a', port: 'y' }, to: { block: 'obs_v', port: 'u' }, shape: 'vec[3]' },
+        { id: 'l_m', from: { block: 'a', port: 'y' }, to: { block: 'obs_m', port: 'u' }, shape: 'mat[2,2]' },
+      ],
+    } as unknown as Semantic;
+    const catalog = buildSignalCatalog(semantic);
+    expect(catalog.probes.find((p) => p.id === 'obs_v')).toMatchObject({ size: 3, shape: 'vec[3]' });
+    expect(catalog.probes.find((p) => p.id === 'obs_m')).toMatchObject({ size: 4, shape: 'mat[2,2]' });
+    expect(catalog.probes.find((p) => p.id === 'obs_s')?.size).toBeUndefined();
+    expect(probeElementIds(catalog.probes[1])).toEqual(['obs_v[0]', 'obs_v[1]', 'obs_v[2]']);
+    expect(catalogIds(catalog)).toEqual([
+      'obs_s',
+      'obs_v[0]', 'obs_v[1]', 'obs_v[2]',
+      'obs_m[0]', 'obs_m[1]', 'obs_m[2]', 'obs_m[3]',
+      'l_s', 'l_v', 'l_m',
+    ]);
+    expect(enabledProbeIds(catalog)).toEqual(catalogIds(catalog).slice(0, 8));
+    const aliases = buildAliasMap(catalog);
+    expect(aliases.get('obs_v[1]')).toEqual({ id: 'obs_v[1]', origin: 'probe' });
+    expect(aliases.get('vec[2]')).toEqual({ id: 'obs_v[2]', origin: 'probe' });
+    expect(aliases.get('obs_m[3]')).toEqual({ id: 'obs_m[3]', origin: 'probe' });
   });
 });

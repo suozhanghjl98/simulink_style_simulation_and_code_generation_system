@@ -1,14 +1,23 @@
 /**
- * 结果展示页左侧「波形选择」树：分组 → 观测信号，多选框控制当前绘图面板的曲线。
+ * 结果展示页左侧「波形选择」树：分组 → 观测信号 →（向量/矩阵）元素。
  *
  * - 可选波形与分组全部来自 `scope.getCatalog()`；
+ * - 标量信号直接作为叶节点；向量/矩阵信号增加一层元素节点，父节点可一键全选/全画，
+ *   元素节点可单独勾选；
  * - 勾选状态来自当前选中的绘图面板（workspace），不影响数据采集；
  * - 数据始终由 ScopeController 采集，此处只修改面板的显示曲线集合。
  */
-import { createElement, useReducer, useState, useSyncExternalStore, type ReactElement } from 'react';
+import {
+  createElement,
+  useCallback,
+  useReducer,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+} from 'react';
 import type { ScopeController } from './scopeController';
 import type { PlotWorkspaceStore } from './plotWorkspace';
-import { probeSeriesId } from './signals';
+import { probeElementIds, probeSeriesId } from './signals';
 import type { ProbeDescriptor } from './types';
 
 const ROOT_LABEL = '全部波形';
@@ -69,8 +78,12 @@ export interface ScopeSignalTreeProps {
 export function ScopeSignalTree(props: ScopeSignalTreeProps): ReactElement {
   const { scope, workspace } = props;
   const [, refresh] = useReducer((value: number) => value + 1, 0);
+  const subscribeScope = useCallback((cb: () => void) => scope.subscribe(cb), [scope]);
+  const getRevision = useCallback(() => scope.getRevision(), [scope]);
+  useSyncExternalStore(subscribeScope, getRevision, getRevision);
   const [rootCollapsed, setRootCollapsed] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedSignals, setCollapsedSignals] = useState<ReadonlySet<string>>(() => new Set());
   const workspaceState = useSyncExternalStore(
     workspace.subscribe,
     workspace.getState,
@@ -100,7 +113,7 @@ export function ScopeSignalTree(props: ScopeSignalTreeProps): ReactElement {
     workspaceState.panels[0];
   const selectedIds = new Set(activePanel.curves.map((curve) => curve.signalId));
   const groups = groupProbes(probes);
-  const allSeriesIds = probes.map(probeSeriesId);
+  const allSeriesIds = probes.flatMap(probeElementIds);
   const selectedTotal = allSeriesIds.filter((id) => selectedIds.has(id)).length;
   const allSelected = selectedTotal === allSeriesIds.length;
 
@@ -109,6 +122,15 @@ export function ScopeSignalTree(props: ScopeSignalTreeProps): ReactElement {
       const next = new Set(previous);
       if (next.has(name)) next.delete(name);
       else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleSignalExpanded = (id: string): void => {
+    setCollapsedSignals((previous) => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   };
@@ -158,7 +180,7 @@ export function ScopeSignalTree(props: ScopeSignalTreeProps): ReactElement {
   const branches = rootCollapsed
     ? []
     : groups.map((group) => {
-        const seriesIds = group.probes.map(probeSeriesId);
+        const seriesIds = group.probes.flatMap(probeElementIds);
         const selectedCount = seriesIds.filter((id) => selectedIds.has(id)).length;
         const groupAllSelected = selectedCount === seriesIds.length;
         const expanded = !collapsedGroups.has(group.name);
@@ -211,43 +233,123 @@ export function ScopeSignalTree(props: ScopeSignalTreeProps): ReactElement {
                 'div',
                 { className: 'scope-tree-children', role: 'group' },
                 group.probes.map((probe) => {
-                  const seriesId = probeSeriesId(probe);
-                  const selected = selectedIds.has(seriesId);
+                  const elements = probeElementIds(probe);
+                  const isVector = elements.length > 1;
+                  const probeSelectedCount = elements.filter((id) => selectedIds.has(id)).length;
+                  const probeAllSelected = probeSelectedCount === elements.length;
+                  const signalExpanded = isVector && !collapsedSignals.has(probe.id);
                   return createElement(
                     'div',
-                    {
-                      key: probe.id,
-                      className: 'scope-tree-node scope-tree-leaf',
-                      role: 'treeitem',
-                      'data-testid': `scope-tree-signal-${probe.id}`,
-                      'data-series-id': seriesId,
-                      'aria-selected': selected,
-                    },
-                    createElement('span', {
-                      className: 'scope-tree-spacer',
-                      'aria-hidden': 'true',
-                    }),
+                    { key: probe.id, className: 'scope-tree-branch', role: 'none' },
                     createElement(
-                      'label',
+                      'div',
                       {
-                        className: 'scope-tree-label scope-tree-signal-label',
-                        title: probe.lineId ? `${probe.label} ← ${probe.lineId}` : probe.label,
+                        className: `scope-tree-node ${isVector ? 'scope-tree-vector' : 'scope-tree-leaf'}`,
+                        role: 'treeitem',
+                        'aria-expanded': isVector ? signalExpanded : undefined,
+                        'aria-selected': isVector ? undefined : probeAllSelected,
+                        'data-testid': `scope-tree-signal-${probe.id}`,
+                        'data-series-id': probeSeriesId(probe),
+                        ...(isVector ? { 'data-vector-size': String(elements.length) } : {}),
                       },
-                      createElement(TreeCheckbox, {
-                        testId: `scope-signal-toggle-${probe.id}`,
-                        label: probe.label,
-                        checked: selected,
-                        indeterminate: false,
-                        onChange: (checked: boolean) => {
-                          workspace.setCurveEnabled(activePanel.id, seriesId, checked);
-                          refresh();
+                      isVector
+                        ? createElement(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'scope-tree-caret',
+                              'data-testid': `scope-tree-signal-caret-${probe.id}`,
+                              'aria-label': signalExpanded
+                                ? `折叠元素 ${probe.label}`
+                                : `展开元素 ${probe.label}`,
+                              'aria-expanded': signalExpanded,
+                              onClick: () => toggleSignalExpanded(probe.id),
+                            },
+                          )
+                        : createElement('span', {
+                            className: 'scope-tree-spacer',
+                            'aria-hidden': 'true',
+                          }),
+                      createElement(
+                        'label',
+                        {
+                          className: `scope-tree-label ${isVector ? 'scope-tree-vector-label' : 'scope-tree-signal-label'}`,
+                          title: isVector
+                            ? probe.lineId
+                              ? `${probe.label}（${elements.length} 个元素） ← ${probe.lineId}`
+                              : `${probe.label}（${elements.length} 个元素，勾选绘制全部）`
+                            : probe.lineId
+                              ? `${probe.label} ← ${probe.lineId}`
+                              : probe.label,
                         },
-                      }),
-                      createElement('span', { className: 'scope-tree-text' }, probe.label),
-                      probe.lineId
-                        ? createElement('span', { className: 'scope-tree-meta' }, probe.lineId)
-                        : null,
+                        createElement(TreeCheckbox, {
+                          testId: `scope-signal-toggle-${probe.id}`,
+                          label: isVector ? `${probe.label}（全部元素）` : probe.label,
+                          checked: probeAllSelected,
+                          indeterminate: probeSelectedCount > 0 && !probeAllSelected,
+                          onChange: (checked: boolean) => {
+                            workspace.setSignalsEnabled(activePanel.id, elements, checked);
+                            refresh();
+                          },
+                        }),
+                        createElement('span', { className: 'scope-tree-text' }, probe.label),
+                        isVector
+                          ? createElement(
+                              'span',
+                              { className: 'scope-tree-count' },
+                              `${String(probeSelectedCount)}/${String(elements.length)}`,
+                            )
+                          : probe.lineId
+                            ? createElement('span', { className: 'scope-tree-meta' }, probe.lineId)
+                            : null,
+                      ),
                     ),
+                    isVector && signalExpanded
+                      ? createElement(
+                          'div',
+                          { className: 'scope-tree-children', role: 'group' },
+                          elements.map((elementId, index) => {
+                            const selected = selectedIds.has(elementId);
+                            return createElement(
+                              'div',
+                              {
+                                key: elementId,
+                                className: 'scope-tree-node scope-tree-leaf scope-tree-element',
+                                role: 'treeitem',
+                                'data-testid': `scope-tree-element-${probe.id}-${String(index)}`,
+                                'data-series-id': elementId,
+                                'aria-selected': selected,
+                              },
+                              createElement('span', {
+                                className: 'scope-tree-spacer',
+                                'aria-hidden': 'true',
+                              }),
+                              createElement(
+                                'label',
+                                {
+                                  className: 'scope-tree-label scope-tree-signal-label',
+                                  title: `${probe.label}[${String(index)}]`,
+                                },
+                                createElement(TreeCheckbox, {
+                                  testId: `scope-element-toggle-${probe.id}-${String(index)}`,
+                                  label: `${probe.label}[${String(index)}]`,
+                                  checked: selected,
+                                  indeterminate: false,
+                                  onChange: (checked: boolean) => {
+                                    workspace.setCurveEnabled(activePanel.id, elementId, checked);
+                                    refresh();
+                                  },
+                                }),
+                                createElement(
+                                  'span',
+                                  { className: 'scope-tree-text' },
+                                  `[${String(index)}]`,
+                                ),
+                              ),
+                            );
+                          }),
+                        )
+                      : null,
                   );
                 }),
               )

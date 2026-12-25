@@ -61,6 +61,10 @@ export interface ProbeDescriptor {
   /** 结果展示分组（缺省「默认」） */
   group?: string;
   enabled: boolean;
+  /** 向量/矩阵探针的元素个数（>1 时波形树展示元素层）；缺省/1 表示标量 */
+  size?: number;
+  /** 形状文本（如 vec[3] / mat[2,2]），仅用于展示与元素数推导 */
+  shape?: string;
 }
 
 /** 由 `semantic.lines[].id` 映射出的可选信号。 */
