@@ -1150,8 +1150,14 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
   // 与内部状态/上游信号完全隔离，禁用步保持或回到 initialOutput。
   const guardByBlock = collectGuardByBlock(graph, g);
   const refOf = (token: Operand): Ref | undefined => lookup.get(String(token)) ?? edgeRefs.get(String(token));
-  /** 守卫 Outport 内部生产者节点 → 独立保持寄存器源键 */
-  const outportProducerToHold = new Map<string, { guard: string; holdKey: string }>();
+  /** 守卫 Outport 上游生产者引用 → 独立保持寄存器源键 */
+  const outportSourceAliases: Array<{
+    guard: string;
+    holdKey: string;
+    instanceId: string;
+    outName: string;
+    sourceRef: Ref | undefined;
+  }> = [];
   for (const decl of g.guards ?? []) {
     (decl.outportSources ?? []).forEach((out, index) => {
       const holdId = `${decl.guard}\u0000${out.name}`;
@@ -1173,25 +1179,58 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
       lookup.set(`${decl.instanceId}.${out.name}`, holdRef);
       edgeRefs.set(`${decl.instanceId}.${out.name}`, holdRef);
       const producerRef = refOf(`${out.source.block}:${out.source.port}`) ??
-        refOf(`${out.source.block}.${out.source.port}`);
-      if (producerRef?.kind === 'node') {
-        outportProducerToHold.set(producerRef.id, { guard: decl.guard, holdKey: holdId });
-      }
+        refOf(`${out.source.block}.${out.source.port}`) ??
+        (out.source.port === undefined ? refOf(out.source.block) : undefined);
+      outportSourceAliases.push({
+        guard: decl.guard,
+        holdKey: holdId,
+        instanceId: decl.instanceId,
+        outName: out.name,
+        sourceRef: producerRef,
+      });
     });
   }
-  // 跨守卫边界的输入操作数必须经独立保持寄存器读取；
-  // 展开阶段可能已将子系统 Outport 直接内联为内部生产者节点 ID，这里统一改绑。
-  if (outportProducerToHold.size > 0) {
+  const sameRef = (a: Ref | undefined, b: Ref | undefined): boolean => {
+    if (a === undefined || b === undefined || a.kind !== b.kind) return false;
+    if (a.kind === 'node' && b.kind === 'node') return a.id === b.id;
+    if (a.kind === 'source' && b.kind === 'source') return a.slot === b.slot;
+    return false;
+  };
+  const aliasFor = (ref: Ref | undefined, consumerGuard: string | undefined) => {
+    let best: (typeof outportSourceAliases)[number] | undefined;
+    for (const alias of outportSourceAliases) {
+      if (!sameRef(alias.sourceRef, ref)) continue;
+      if (consumerGuard === alias.guard || consumerGuard?.startsWith(alias.guard)) continue;
+      if (best === undefined || alias.guard.length > best.guard.length) best = alias;
+    }
+    return best;
+  };
+  // 跨守卫边界的输入操作数与边必须经独立保持寄存器读取；
+  // 展开阶段可能已将子系统 Outport 直接内联为内部生产者节点/源别名，这里统一改绑。
+  if (outportSourceAliases.length > 0) {
     for (const n of all) {
       const consumerGuard = guardOfWorkNode(n, g.guards ?? [], guardByBlock);
       for (let k = 0; k < n.in.length; k += 1) {
-        const ref = refOf(n.in[k]);
-        if (ref?.kind !== 'node') continue;
-        const mapping = outportProducerToHold.get(ref.id);
-        if (mapping === undefined) continue;
-        if (consumerGuard === mapping.guard || consumerGuard?.startsWith(mapping.guard)) continue;
-        n.in[k] = mapping.holdKey;
+        const alias = aliasFor(refOf(n.in[k]), consumerGuard);
+        if (alias !== undefined) n.in[k] = alias.holdKey;
       }
+    }
+    const remapCrossGuardEdge = (e: Edge): Edge => {
+      const ref = refOf(`${e.from.id}:${e.from.port}`) ??
+        (e.from.port !== undefined ? refOf(`${e.from.id}.${e.from.port}`) : undefined);
+      const consumerGuard = guardByBlock.get(e.to.id) ?? inferGuardOfId(e.to.id, g.guards ?? []);
+      const alias = aliasFor(ref, consumerGuard);
+      if (alias === undefined) return e;
+      const { signal: _signal, ...rest } = e;
+      return {
+        ...rest,
+        from: { id: alias.instanceId, port: alias.outName },
+      };
+    };
+    for (let i = 0; i < edges.length; i += 1) edges[i] = remapCrossGuardEdge(edges[i]);
+    for (const p of partitions) {
+      if (!p.edges) continue;
+      for (let i = 0; i < p.edges.length; i += 1) p.edges[i] = remapCrossGuardEdge(p.edges[i]);
     }
   }
   return {

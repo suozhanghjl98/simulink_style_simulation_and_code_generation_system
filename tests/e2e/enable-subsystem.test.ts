@@ -145,8 +145,10 @@ describe('使能子系统端到端契约', () => {
     // 输出保持值与内部状态分离：禁用后保持寄存器冻结，且与探针值一致
     expect(solver.state.guardHold![guard.guard]?.[0]).toBeCloseTo(uAtDisable, 10);
     expect(steps[299].probes.obs_u).toBeCloseTo(uAtDisable, 10);
-    // 下游连续对象以保持寄存器为输入，收敛到保持值
-    expect(steps[299].probes.obs_y).toBeCloseTo(uAtDisable, 2);
+    // 下游连续积分器以保持寄存器为输入：禁用后以恒定斜率 uAtDisable 线性积分
+    const slope = (steps[299].probes.obs_y - steps[215].probes.obs_y) /
+      (steps[299].time - steps[215].time);
+    expect(slope).toBeCloseTo(uAtDisable, 6);
   });
 
   it('demo-submodule-enable-delay：2.5 s 禁用后 u 保持、y 收敛到 u（默认策略）', () => {
