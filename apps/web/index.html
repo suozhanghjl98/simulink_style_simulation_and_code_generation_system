@@ -846,8 +846,8 @@
       .global-param-list { display: flex; flex-direction: column; gap: 4px; }
       .global-param-row {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
-        grid-template-areas: "name name remove" "value type tunable" "error error error";
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto;
+        grid-template-areas: "name name remove remove" "value type kind tunable" "error error error error";
         gap: 3px 4px; align-items: center;
         padding: 4px; border: 1px solid var(--line); border-radius: 5px; background: #fbfcff;
       }
@@ -867,6 +867,7 @@
       .global-param-name { grid-area: name; }
       .global-param-value { grid-area: value; }
       .global-param-type { grid-area: type; }
+      .global-param-kind { grid-area: kind; }
       .global-param-tunable-wrap {
         grid-area: tunable; display: flex; align-items: center; gap: 2px;
         font-size: 10px; color: var(--muted); white-space: nowrap; cursor: pointer;
@@ -928,7 +929,7 @@
       }
       .global-param-table-head {
         display: grid;
-        grid-template-columns: minmax(140px, 1.2fr) minmax(110px, 1fr) 150px 72px 64px;
+        grid-template-columns: minmax(140px, 1.2fr) minmax(110px, 1fr) 150px 90px 72px 64px;
         gap: 8px; align-items: center;
         padding: 6px 10px; border: 1px solid var(--line); border-bottom: 0;
         border-radius: 6px 6px 0 0; background: var(--bg);
@@ -938,8 +939,8 @@
         border: 1px solid var(--line); border-radius: 0 0 6px 6px; gap: 0; background: #fff;
       }
       .global-params-panel--page .global-param-row {
-        grid-template-columns: minmax(140px, 1.2fr) minmax(110px, 1fr) 150px 72px 64px;
-        grid-template-areas: "name value type tunable remove" "error error error error error";
+        grid-template-columns: minmax(140px, 1.2fr) minmax(110px, 1fr) 150px 90px 72px 64px;
+        grid-template-areas: "name value type kind tunable remove" "error error error error error error";
         gap: 4px 8px; align-items: center;
         padding: 6px 10px; border: 0; border-bottom: 1px solid var(--line);
         border-radius: 0; background: #fff;

@@ -364,7 +364,7 @@ const SOLVER_KEYS = [
 ] as const;
 const PROBE_KEYS = ['id', 'signal', 'name', 'enabled', 'group'] as const;
 const CODEGEN_KEYS = ['targets', 'defaultInt', 'defaultFloat'] as const;
-const PARAMETER_DECL_KEYS = ['value', 'type', 'tunable', 'shape'] as const;
+const PARAMETER_DECL_KEYS = ['value', 'type', 'tunable', 'shape', 'kind'] as const;
 const LOCAL_PARAMETER_DECL_KEYS = ['type', 'default', 'external'] as const;
 const SUBSYSTEM_DEF_KEYS = ['name', 'parameters', 'enable', 'blocks'] as const;
 const ENABLE_SPEC_KEYS = [
@@ -769,6 +769,9 @@ function parseParameters(value: unknown, path: string): Record<string, Parameter
       ...(decl.shape === undefined
         ? {}
         : { shape: parseOptionalShape(decl, 'shape', entryPath) }),
+      ...(decl.kind === undefined
+        ? {}
+        : { kind: checkEnum(decl.kind, ['constant', 'parameter'] as const, `${entryPath}.kind`) }),
       ...(decl.tunable === undefined
         ? {}
         : { tunable: requireBoolean(decl.tunable, `${entryPath}.tunable`) }),

@@ -22,14 +22,22 @@ const FILTER_OPTIONS: ReadonlyArray<{ value: ParamsTunableFilter; label: string 
   { value: 'fixed', label: '仅编译期固定' },
 ];
 
-function parameterStats(document: ModelDocument): { total: number; tunable: number; fixed: number } {
+function parameterStats(document: ModelDocument): {
+  total: number;
+  tunable: number;
+  fixed: number;
+  constants: number;
+  parameters: number;
+} {
   const table = document.semantic.parameters ?? {};
   const names = Object.keys(table);
   let tunable = 0;
+  let constants = 0;
   for (const name of names) {
     if (table[name]?.tunable === true) tunable += 1;
+    if (table[name]?.kind === 'constant') constants += 1;
   }
-  return { total: names.length, tunable, fixed: names.length - tunable };
+  return { total: names.length, tunable, fixed: names.length - tunable, constants, parameters: names.length - constants };
 }
 
 export function ParamsPage(props: ParamsPageProps): ReactElement {
@@ -43,6 +51,8 @@ export function ParamsPage(props: ParamsPageProps): ReactElement {
     ['模型名称', document.name || '(未命名)'],
     ['块 / 连线', `${String(document.semantic.blocks.length)} / ${String(document.semantic.lines.length)}`],
     ['参数总数', `${String(stats.total)} 项`],
+    ['常数（内联）', `${String(stats.constants)} 项`],
+    ['普通参数', `${String(stats.parameters)} 项`],
     ['运行时可调', `${String(stats.tunable)} 项`],
     ['编译期固定', `${String(stats.fixed)} 项`],
     ['语义状态', needsCompile ? '待编译' : '已编译'],
@@ -64,7 +74,7 @@ export function ParamsPage(props: ParamsPageProps): ReactElement {
           createElement(
             'p',
             { className: 'params-desc' },
-            '参数表是当前模型语义的一部分；修改后需重新编译。',
+            '常数与普通参数统一在此声明，函数体中直接使用名称；修改后需重新编译。',
           ),
         ),
         createElement('input', {
@@ -133,6 +143,7 @@ export function ParamsPage(props: ParamsPageProps): ReactElement {
           'ul',
           { className: 'help-list' },
           createElement('li', null, '参数名为标识符：字母或下划线开头，仅含字母、数字、下划线。'),
+          createElement('li', null, '类别选「常数」时编译期内联且不可调；选「参数」时进入 model_params 结构体。'),
           createElement('li', null, '新增、修改、删除均作为原子命令写入语义文档，可撤销与重做。'),
           createElement('li', null, '可调表示运行时可修改；被采样周期引用的参数必须不可调。'),
           createElement('li', null, '类型范围等语义诊断由编译器权威给出，本页只做就地格式校验。'),

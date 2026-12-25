@@ -176,9 +176,9 @@ export function validateAndResolveParameters(
       continue;
     }
     const decl = entry as Partial<ParameterDecl> & Record<string, unknown>;
-    // 只接受 value/type/tunable/shape，拒绝未知键，避免拼写错误静默失效
+    // 只接受 value/type/tunable/shape/kind，拒绝未知键，避免拼写错误静默失效
     for (const key of Object.keys(decl)) {
-      if (key !== 'value' && key !== 'type' && key !== 'tunable' && key !== 'shape') {
+      if (key !== 'value' && key !== 'type' && key !== 'tunable' && key !== 'shape' && key !== 'kind') {
         diagnostics.push(
           makeDiagnostic(
             EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
@@ -283,11 +283,33 @@ export function validateAndResolveParameters(
       );
       continue;
     }
+    if (decl.kind !== undefined && decl.kind !== 'constant' && decl.kind !== 'parameter') {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${path}/kind 类别非法：${String(decl.kind)}（仅允许 constant / parameter）`,
+          `${path}/kind`,
+          { origin: { signal: name } },
+        ),
+      );
+      continue;
+    }
     if (decl.tunable !== undefined && typeof decl.tunable !== 'boolean') {
       diagnostics.push(
         makeDiagnostic(
           EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
           `${path}/tunable 可调性必须为布尔值`,
+          `${path}/tunable`,
+          { origin: { signal: name } },
+        ),
+      );
+      continue;
+    }
+    if (decl.kind === 'constant' && decl.tunable === true) {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${path} 常数（kind='constant'）不可设为可调（tunable=true）`,
           `${path}/tunable`,
           { origin: { signal: name } },
         ),
@@ -318,6 +340,7 @@ export function validateAndResolveParameters(
       type: resolvedType,
       tunable: decl.tunable === true,
       declaredType,
+      kind: decl.kind === 'constant' ? 'constant' : 'parameter',
     } as ResolvedParameter;
   }
   const constants: Record<string, number> = {};

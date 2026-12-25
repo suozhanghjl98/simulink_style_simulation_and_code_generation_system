@@ -719,6 +719,13 @@ function boundaryDiagnostics(semantic: Semantic): Diagnostic[] {
     [append('/semantic', 'constants'), (semantic as unknown as UnknownRecord).constants],
   ] as const) {
     if (!isRecord(table)) continue;
+    if (Object.keys(table).length > 0) {
+      out.push(diag(
+        EXTENDED_DIAGNOSTIC_CODES.W_DEPRECATED_BOUNDARY_CONSTANTS,
+        `${source} 隐藏常量表已弃用，请移入 semantic.parameters 并标记 kind:'constant'`,
+        source,
+      ));
+    }
     for (const [key, value] of Object.entries(table)) {
       if (typeof value !== 'number' || !Number.isFinite(value)) {
         out.push(diag(EXTENDED_DIAGNOSTIC_CODES.E_BOUNDARY, `${append(source, key)} 编译器常量必须为有限数值`, append(source, key), { signal: key }));
@@ -996,6 +1003,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
             : Number(entry.value)) as import('@ode/contracts').ParameterDecl['value'],
           type: String(entry.type) as import('@ode/contracts').ParameterDecl['type'],
           ...(typeof entry.shape === 'string' ? { shape: entry.shape } : {}),
+          ...(entry.kind === 'constant' || entry.kind === 'parameter' ? { kind: entry.kind } : {}),
           ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
         };
       }

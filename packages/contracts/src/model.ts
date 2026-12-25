@@ -49,14 +49,16 @@ export interface ModelDocument {
   view?: View;
 }
 
-/** 全局参数声明：编译期常量，支持 defaultInt/defaultFloat 缺省类型别名 */
+/** 全局参数声明：常数与普通参数统一表，支持 defaultInt/defaultFloat 缺省类型别名 */
 export interface ParameterDecl {
   /** 行主序 JSON 数组：number[] → vec[N]，number[][] → mat[R,C]；缺省数组形状为 scalar */
   value: number | number[] | number[][];
   type: DtypeChoice;
   /** ShapeSpec 字符串；可选，缺省由数组嵌套层次推导 */
   shape?: string;
-  /** v1 恒为编译期常量（false）；被采样周期引用的参数必须为 false */
+  /** 'constant' 常数（编译期内联、不进 model_params）；'parameter'（缺省）普通参数（进 model_params） */
+  kind?: 'constant' | 'parameter';
+  /** v1 恒为编译期常量（false）；常数项禁止为 true，被采样周期引用的参数必须为 false */
   tunable?: boolean;
 }
 
@@ -66,6 +68,8 @@ export interface ResolvedParameter {
   type: DataType;
   tunable: boolean;
   declaredType: DtypeChoice;
+  /** 常数内联 / 普通参数进 model_params；缺省按 'parameter' 处理 */
+  kind?: 'constant' | 'parameter';
 }
 
 /** 信号变量存储元数据：由 Signal Write 定义、Signal Read 读取（先读后写） */

@@ -31,15 +31,26 @@ describe('elaborateBody：可静态展开的分支与循环无告警且展开长
     const flat = makeFlat({ id: 'c1', inputs: ['u'], outputs: ['y'], params: { body: STATIC_BODY } });
     const r = stage(flat, registry);
     expect(r.ok).toBe(true);
-    expect(r.warnings).toEqual([]);
-    expect(r.diagnostics).toEqual([]);
+    expect(r.warnings.map((w) => w.code)).toEqual([
+      'W_DEPRECATED_CONST_PREFIX', 'W_DEPRECATED_CONST_PREFIX', 'W_DEPRECATED_CONST_PREFIX',
+    ]);
+    expect(r.diagnostics.every((d) => d.severity === 'warning')).toBe(true);
     expect(Object.keys(r.bodies)).toEqual(['c1']);
     const body = r.bodies.c1!;
     expect(body.blockId).toBe('c1');
     expect(body.inputs).toEqual(['u']);
     expect(body.outputs).toEqual(['y']);
     expect(body.unrolled).toBe(true);
+    // body.warnings 仅含展开期告警；const. 弃用告警挂在 stage 级 r.warnings
     expect(body.warnings).toEqual([]);
+    const bareFlat = makeFlat({
+      id: 'c1', inputs: ['u'], outputs: ['y'],
+      params: { body: STATIC_BODY.replace(/\bconst\./g, '') },
+    });
+    const bare = stage(bareFlat, registry);
+    expect(bare.ok).toBe(true);
+    expect(bare.warnings).toEqual([]);
+    expect(bare.diagnostics).toEqual([]);
     expect(body.operators).toEqual(['add', 'mul']);
     expect(body.constants).toEqual({ N: 4, kp: 2.5 });
     expect(body.maxLoopBodySlots).toBeUndefined();

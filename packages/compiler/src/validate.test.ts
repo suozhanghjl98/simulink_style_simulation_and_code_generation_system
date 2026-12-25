@@ -131,12 +131,18 @@ function findCode(diagnostics: Diagnostic[], code: string): Diagnostic | undefin
 /* -------------------------- 诊断码与 path 定位 --------------------------- */
 
 describe('validate：四类非法输入的诊断码与 path 定位', () => {
-  it('合法模型 ok=true、无诊断并给出规范化结果', () => {
+  it('合法模型 ok=true；旧隐藏常量表给弃用警告并给出规范化结果', () => {
     const result = validate(baseSemantic, mockRegistry);
     expect(result.ok).toBe(true);
-    expect(result.diagnostics).toEqual([]);
+    expect(result.diagnostics.map((d) => d.code)).toEqual(['W_DEPRECATED_BOUNDARY_CONSTANTS']);
+    expect(result.diagnostics[0]?.severity).toBe('warning');
     expect(result.normalized?.blockOrder).toEqual(['b1', 'b2']);
     expect(result.normalized?.lineOrder).toEqual(['l1', 'l2']);
+    const clean = mutable();
+    clean.boundaries.constants = {};
+    const cleanResult = validate(clean as Semantic, mockRegistry);
+    expect(cleanResult.ok).toBe(true);
+    expect(cleanResult.diagnostics).toEqual([]);
   });
 
   it('非法块类型 → E_BLOCK_TYPE，path=/semantic/blocks/1/type 且带 origin', () => {

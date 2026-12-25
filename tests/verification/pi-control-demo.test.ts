@@ -36,7 +36,9 @@ function simulate(doc: ModelDocument): SimResult {
   expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
   const plan = result.computePlan!;
   const exe = result.executable!;
-  const c = doc.semantic.boundaries.constants;
+  const c = Object.fromEntries(
+    Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value as number]),
+  );
   const Ts = c.Ts!;
   const h = exe.tick!.h!;
   const kmin = exe.tick!.k_min!;
@@ -69,7 +71,9 @@ function simulate(doc: ModelDocument): SimResult {
 
 /** 独立参考：精确 ZOH 采样 PI + RK4 细步长积分二阶对象 */
 function reference(doc: ModelDocument, ticks: number): { y: number[]; i: number[]; u: number[] } {
-  const c = doc.semantic.boundaries.constants;
+  const c = Object.fromEntries(
+    Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value as number]),
+  );
   const wn2 = c.wn2!;
   const twoZetaWn = c.two_zeta_wn!;
   const r = c.r!;
@@ -131,7 +135,9 @@ describe('demo：连续二阶系统 + 离散采样 PI 控制器', () => {
 
   it('闭环采样值、积分状态与控制量均与独立参考一致，且离散 PI 更新律精确成立', () => {
     const doc = loadDemo();
-    const c = doc.semantic.boundaries.constants;
+    const c = Object.fromEntries(
+    Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value as number]),
+  );
     const sim = simulate(doc);
     const ref = reference(doc, sim.ticks);
 

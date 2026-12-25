@@ -89,7 +89,7 @@ if (!result.ok || !result.computePlan || !result.executable) {
 }
 const plan = result.computePlan;
 const exe = result.executable;
-const c = doc.semantic.boundaries.constants;
+const c = Object.fromEntries(Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value]));
 const { wn2, two_zeta_wn, r0, r1, r2, t_step1, t_step2, kp, ki, Ts, fpwm, vdc } = c;
 /** 给定参考阶跃指令（与模型 Compute 体同构；模型加 t_eps 仅用于对齐离散步边界） */
 const refAt = (t) =>

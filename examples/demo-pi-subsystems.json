@@ -318,13 +318,7 @@
     ],
     "boundaries": {
       "inputs": [],
-      "constants": {
-        "wn2": 16,
-        "two_zeta_wn": 5.6,
-        "kp": 1.5,
-        "ki": 3,
-        "Ts": 0.05
-      }
+      "constants": {}
     },
     "config": {
       "solver": {
@@ -369,7 +363,7 @@
             "id": "ctrl_pi_integral",
             "type": "Compute",
             "params": {
-              "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+              "body": "def f(i_prev, e):\n    return i_prev + ki * Ts * e"
             }
           },
           {
@@ -390,7 +384,7 @@
             "id": "ctrl_pi_output",
             "type": "Compute",
             "params": {
-              "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+              "body": "def f(e, i_new):\n    return kp * e + i_new"
             }
           },
           {
@@ -551,7 +545,7 @@
             "id": "plant_dyn",
             "type": "Compute",
             "params": {
-              "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+              "body": "def f(pos, vel, u):\n    return wn2 * (u - pos) - two_zeta_wn * vel"
             }
           },
           {
@@ -680,6 +674,33 @@
             }
           }
         ]
+      }
+    },
+    "parameters": {
+      "wn2": {
+        "value": 16,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "two_zeta_wn": {
+        "value": 5.6,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "kp": {
+        "value": 1.5,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "ki": {
+        "value": 3,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "Ts": {
+        "value": 0.05,
+        "type": "float64",
+        "kind": "constant"
       }
     }
   },

@@ -1445,6 +1445,8 @@ export function generateC99(
     const used = new Set<string>();
     for (const name of Object.keys(globalParams).sort(compareText)) {
       const param = globalParams[name]!;
+      // 标量常数已作为字面量内联（plan.constants），不进入 model_params 结构体
+      if (param.kind === 'constant' && !Array.isArray(param.value)) continue;
       const field = uniqueCFieldName(parameterCIdentifier(name), used);
       paramFields.set(name, field);
       const rawValue: unknown = (param as ResolvedParameter & { value?: unknown }).value;

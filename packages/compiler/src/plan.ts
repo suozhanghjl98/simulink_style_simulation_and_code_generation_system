@@ -709,6 +709,10 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
     ...(g.boundaries?.constants ?? {}),
     ...(g.constants ?? {}),
   };
+  // 常数项（kind='constant'）标量按编译期内联字面量处理，不进 model_params
+  for (const [name, decl] of Object.entries(g.parameters ?? {})) {
+    if (decl.kind === 'constant' && typeof decl.value === 'number') constants[name] = decl.value;
+  }
 
   // F 与 partitions[].nodes 合并：T06/T07 的真实算子节点只出现在分区里，
   // 不能只按 graph.F 构造 all，否则 add/mul 等算子会被漏掉（GAP-03）。

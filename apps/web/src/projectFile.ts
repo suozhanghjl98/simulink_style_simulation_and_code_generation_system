@@ -125,6 +125,9 @@ export function parseProject(text: string): ParseProjectResult {
       if (!isRecord(entry)) {
         return { ok: false, error: `全局参数 semantic.parameters[${name}] 必须是对象` };
       }
+      if (entry.kind !== undefined && entry.kind !== 'constant' && entry.kind !== 'parameter') {
+        return { ok: false, error: `全局参数 semantic.parameters[${name}].kind 仅允许 constant / parameter` };
+      }
     }
   }
   // 可选子模块内部视图：view.subsystems[defId] 必须为对象，nodes/edges 若存在必须为数组

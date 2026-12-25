@@ -11,10 +11,11 @@ import { parseOdePyProgram } from '../../../packages/odepy/src/parser';
 import type { SyntaxChecker } from './types';
 
 export function createSyntaxChecker(): SyntaxChecker {
-  return ({ body, language }) => {
-    // 单块语法检查没有模型级常量表；为 def 中声明的 const 参数填占位值，
-    // 避免合法的 ODEPy 签名被误报为「不是编译器常量」（模型级绑定仍由整模型编译校验）。
+  return ({ body, language, parameterNames }) => {
+    // 单块语法检查从请求携带当前模型的参数名（全局参数 + 子模块局部参数），
+    // 为这些已声明名称填占位值；ODEPy def 中声明的 const 形参同样占位。
     const constants: Record<string, number> = {};
+    for (const name of parameterNames ?? []) constants[name] = 1;
     if (language === 'odepy') {
       const { ast } = parseOdePyProgram(body);
       for (const param of ast.function?.params ?? []) {
@@ -34,6 +35,20 @@ export function createSyntaxChecker(): SyntaxChecker {
         offset: { start: violation.start, end: violation.end },
       }),
     );
+    // 与整模型编译一致的 const.<name> 弃用告警（非阻断）
+    const re = /\bconst\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(body)) !== null) {
+      const lineStart = body.lastIndexOf('\n', match.index) + 1;
+      if (body.slice(lineStart, match.index).includes('#')) continue;
+      const name = match[1]!;
+      diagnostics.push(makeDiagnostic(
+        'W_DEPRECATED_CONST_PREFIX',
+        `const.${name} 写法已弃用，请直接使用全局参数名 ${name}`,
+        '/params/body',
+        { origin: { blockId: 'syntax-check' }, offset: { start: match.index, end: match.index + match[0].length } },
+      ));
+    }
     return {
       ok: diagnostics.every((item) => item.severity !== 'error'),
       diagnostics,

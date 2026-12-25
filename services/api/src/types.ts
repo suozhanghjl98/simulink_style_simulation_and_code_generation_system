@@ -165,6 +165,8 @@ export type CodegenSubmitBody = CompileSubmitBody;
 export interface SyntaxCheckRequest {
   body: string;
   language?: string;
+  /** 当前模型的全局/子模块局部参数名，供单块检查解析裸名与 const.<name> */
+  parameterNames?: string[];
 }
 export interface SyntaxCheckResult {
   ok: boolean;

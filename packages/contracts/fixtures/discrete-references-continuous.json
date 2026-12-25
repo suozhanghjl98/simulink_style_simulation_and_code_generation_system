@@ -18,7 +18,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "def f(u):\n    return mul(u, const.kp)"
+            "body": "def f(u):\n    return mul(u, kp)"
           }
         },
         {
@@ -67,9 +67,7 @@
       ],
       "boundaries": {
         "inputs": [],
-        "constants": {
-          "kp": 0.5
-        },
+        "constants": {},
         "outputs": [
           {
             "name": "y"
@@ -87,7 +85,14 @@
         {
           "name": "y"
         }
-      ]
+      ],
+      "parameters": {
+        "kp": {
+          "value": 0.5,
+          "type": "float64",
+          "kind": "constant"
+        }
+      }
     },
     "view": {
       "nodes": [
@@ -161,7 +166,7 @@
   ],
   "goldenApplicable": false,
   "golden": {
-    "semanticHash": "d51e47c1f056712709302a89c804d872e4f14d83720d5f45194a8f8d267e8c99",
+    "semanticHash": "b9e3908e5caa6ffefb09599b658897038fb813f11e68b626fe943313ea998cf2",
     "computePlanHash": "<pending>",
     "executablePlanHash": "<pending>",
     "compilerVersion": "1.0.0-stage1",

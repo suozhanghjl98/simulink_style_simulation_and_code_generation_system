@@ -64,7 +64,9 @@ function simulate(doc: ModelDocument): Trace {
 
 describe('demo：连续二阶对象 + 离散 PI 跟踪（参考输入 + 阶跃指令）', () => {
   const doc = loadExample('demo-pi-subsystems.json');
-  const constants = doc.semantic.boundaries.constants;
+  const constants = Object.fromEntries(
+    Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value as number]),
+  );
   // 阶跃时刻由无输入 Compute 发生器给出（def f(): return 1.0），从其函数体读取设定值
   const stepGen = doc.semantic.blocks.find((block) => block.id === 'const_tstep');
   const tStep = Number(

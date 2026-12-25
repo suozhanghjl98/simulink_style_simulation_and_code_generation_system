@@ -621,6 +621,26 @@ describe('检查器语法检查与脚本文件读取端点', () => {
     });
     expect(ode.json().ok).toBe(true);
 
+    const bare = await app.inject({
+      method: 'POST',
+      url: '/api/check-syntax',
+      payload: { body: 'def f(i_prev, e):\n    return i_prev + ki * Ts * e', parameterNames: ['ki', 'Ts'] },
+    });
+    expect(bare.json()).toEqual({ ok: true, diagnostics: [] });
+
+    const legacy = await app.inject({
+      method: 'POST',
+      url: '/api/check-syntax',
+      payload: { body: 'def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e', parameterNames: ['ki', 'Ts'] },
+    });
+    expect(legacy.json().ok).toBe(true);
+    expect(legacy.json().diagnostics.map((d: { code: string }) => d.code)).toEqual([
+      'W_DEPRECATED_CONST_PREFIX', 'W_DEPRECATED_CONST_PREFIX',
+    ]);
+
+    expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: 'def f(): return ki' } })).json().ok).toBe(false);
+    expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: 'def f(): return 1', parameterNames: [1] } })).statusCode).toBe(400);
+
     expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: {} })).statusCode).toBe(400);
     expect((await app.inject({ method: 'POST', url: '/api/check-syntax', payload: { body: '', language: 1 } })).statusCode).toBe(400);
   });

@@ -33,28 +33,28 @@
           "id": "plant_dyn",
           "type": "Compute",
           "params": {
-            "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+            "body": "def f(pos, vel, u):\n    return wn2 * (u - pos) - two_zeta_wn * vel"
           }
         },
         {
           "id": "err",
           "type": "Compute",
           "params": {
-            "body": "def f(pos):\n    return const.r - pos"
+            "body": "def f(pos):\n    return r - pos"
           }
         },
         {
           "id": "pi_integral",
           "type": "Compute",
           "params": {
-            "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+            "body": "def f(i_prev, e):\n    return i_prev + ki * Ts * e"
           }
         },
         {
           "id": "pi_output",
           "type": "Compute",
           "params": {
-            "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+            "body": "def f(e, i_new):\n    return kp * e + i_new"
           }
         },
         {
@@ -305,20 +305,45 @@
       ],
       "boundaries": {
         "inputs": [],
-        "constants": {
-          "wn2": 16,
-          "two_zeta_wn": 5.6,
-          "r": 1,
-          "kp": 1.5,
-          "ki": 3,
-          "Ts": 0.05
-        }
+        "constants": {}
       },
       "config": {
         "solver": {
           "type": "fixed-step-euler",
           "h": 0.00025,
           "stop": 4
+        }
+      },
+      "parameters": {
+        "wn2": {
+          "value": 16,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "two_zeta_wn": {
+          "value": 5.6,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "r": {
+          "value": 1,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "kp": {
+          "value": 1.5,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "ki": {
+          "value": 3,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "Ts": {
+          "value": 0.05,
+          "type": "float64",
+          "kind": "constant"
         }
       }
     },

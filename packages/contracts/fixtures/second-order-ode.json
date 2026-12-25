@@ -25,7 +25,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "def f(x1, x0):\n    return add(mul(const.a, x1), mul(const.b, x0))"
+            "body": "def f(x1, x0):\n    return add(mul(a, x1), mul(b, x0))"
           }
         }
       ],
@@ -77,10 +77,7 @@
       ],
       "boundaries": {
         "inputs": [],
-        "constants": {
-          "a": -0.5,
-          "b": -2
-        },
+        "constants": {},
         "outputs": [
           {
             "name": "y"
@@ -105,7 +102,19 @@
         {
           "name": "y"
         }
-      ]
+      ],
+      "parameters": {
+        "a": {
+          "value": -0.5,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "b": {
+          "value": -2,
+          "type": "float64",
+          "kind": "constant"
+        }
+      }
     },
     "view": {
       "nodes": [
@@ -177,9 +186,9 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "52bb26d1f4f74619070bfcf5b583e8f0fa60392350a9c20802e6d0e34de101a6",
-    "computePlanHash": "d1ff626406e89b250a00d55c8faabd62c5d1dec62f900251b5b06c5e204cfcc7",
-    "executablePlanHash": "146fca7efe7531264465413a1d280fb27e9b5195096f87b21e11c0a879bc6abb",
+    "semanticHash": "89969601c8231c07ef9e1f18077664638c2046d80b2aab55439fb6b2c8af1eb1",
+    "computePlanHash": "53c63a5992ba022101767753f149c3b42330a3ed27ecfb0a198705a339fcbcf8",
+    "executablePlanHash": "543193b67e455547198f7124a275176ef7d00c126029a98eed70dfb7ed9490b4",
     "compilerVersion": "1.0.0-stage1",
     "acceptanceIds": [
       "A1"

@@ -150,7 +150,7 @@
 - `boundaries`（`InputDecl` / `OutputDecl`）、`config`（`SolverConfig` / `Probe` / `CodegenConfig`）、`parameters`（`ParameterDecl`）、`subsystems[].parameters`（`LocalParameterDecl`）**全部保持契约原字段名与结构**。
 - 所有布尔字段（`tunable` / `adaptiveRollback` / `enabled` / `external` / `collapsed` / `portLabelsVisible`）**在原文档中存在时**一律以原生 JSON 布尔 `true` / `false` 显式写出，禁止标记式；**不得为缺省字段补写 `false`**（例如 `ViewNode.portLabelsVisible` 缺省语义为「仅 Compute 类模块显示端口名」，与显式 `false`「全部隐藏」不等价，`model.ts:269`）。
 - `codegen.targets` 为契约必填字段，空数组 `[]` 必须写出；整行 `codegen` 省略仅表示 `config.codegen` 缺省。
-- **兼容别名**（`semantic.constants` ↔ `boundaries.constants`、`semantic.outputs` ↔ `boundaries.outputs`）：JSON 键路径天然区分作用域，两处深度相等时只输出规范来源（`boundaries.constants` 见 `schema:63-65`；`outputs` 两处均为合法声明，按 §5 步骤 2 归一）；两处非空且不等时**两处均原样输出**，无需额外作用域标记。
+- **兼容别名与弃用常量**（`semantic.constants` ↔ `boundaries.constants`、`semantic.outputs` ↔ `boundaries.outputs`）：`outputs` 两处均为合法声明，按 §5 步骤 2 归一；旧常量表 `boundaries.constants` / `semantic.constants` 非空时编译给 `W_DEPRECATED_BOUNDARY_CONSTANTS` 警告并仍兼容合并，新文档应将常数统一写入 `semantic.parameters`（`kind:'constant'`）且 `boundaries.constants` 输出空对象 `{}`；两处非空且不等时**两处均原样输出**，无需额外作用域标记。
 
 ### 3.5 子模块定义
 

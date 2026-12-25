@@ -83,6 +83,10 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_SIGNAL_UNCONNECTED: 'E_SIGNAL_UNCONNECTED',
   /** 信号变量：Signal Read 缺少对应 Signal Write（warning，输出 0） */
   W_SIGNAL_READ_NO_WRITE: 'W_SIGNAL_READ_NO_WRITE',
+  /** 弃用告警：boundaries.constants / semantic.constants 隐藏常量表（请移入 semantic.parameters 并标记 kind:'constant'） */
+  W_DEPRECATED_BOUNDARY_CONSTANTS: 'W_DEPRECATED_BOUNDARY_CONSTANTS',
+  /** 弃用告警：Compute 函数体中的 const.<name> 前缀（请改用裸名） */
+  W_DEPRECATED_CONST_PREFIX: 'W_DEPRECATED_CONST_PREFIX',
   /** Goto/From：From 缺少匹配 Goto（info，输出常量 0，不阻断） */
   I_FROM_NO_GOTO: 'I_FROM_NO_GOTO',
   /** 参数遮蔽：局部参数遮蔽更高层同名参数（info，不阻断） */
@@ -149,6 +153,8 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_SIGNAL_DOMAIN: 'error',
   E_SIGNAL_UNCONNECTED: 'error',
   W_SIGNAL_READ_NO_WRITE: 'warning',
+  W_DEPRECATED_BOUNDARY_CONSTANTS: 'warning',
+  W_DEPRECATED_CONST_PREFIX: 'warning',
   I_FROM_NO_GOTO: 'info',
   I_PARAM_SHADOWED: 'info',
   E_ENABLE_GLOBAL_GOTO: 'error',

@@ -78,7 +78,7 @@ pnpm -w run demo         # 单端口提供页面、API 与 WebSocket 运行时
       { "id": "i1", "type": "Integrator", "params": { "x0": 0 } },
       { "id": "i2", "type": "Integrator", "params": { "x0": 1 } },
       { "id": "c1", "type": "Compute", "params": {
-          "body": "def f(x1, x0):\n    return add(mul(const.a, x1), mul(const.b, x0))"
+          "body": "def f(x1, x0):\n    return add(mul(a, x1), mul(b, x0))"
       } }
     ],
     "lines": [
@@ -86,7 +86,11 @@ pnpm -w run demo         # 单端口提供页面、API 与 WebSocket 运行时
       { "id": "l2", "from": { "block": "c1", "port": "y" },  "to": { "block": "i1", "port": "dx/dt" } },
       { "id": "l3", "from": { "block": "i1", "port": "x" },  "to": { "block": "i2", "port": "dx/dt" } }
     ],
-    "boundaries": { "inputs": [], "constants": { "a": -0.5, "b": -2 }, "outputs": [{ "name": "y" }] },
+    "boundaries": { "inputs": [], "constants": {}, "outputs": [{ "name": "y" }] },
+    "parameters": {
+      "a": { "value": -0.5, "type": "float64", "kind": "constant" },
+      "b": { "value": -2, "type": "float64", "kind": "constant" }
+    },
     "config": {
       "solver": { "type": "ode45", "stop": 2, "absTol": 1e-6, "relTol": 1e-3, "minStep": 1e-6, "maxStep": 0.01 }
     }

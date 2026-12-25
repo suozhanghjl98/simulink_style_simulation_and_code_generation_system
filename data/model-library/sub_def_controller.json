@@ -44,7 +44,7 @@
         "id": "ctrl_pi_integral",
         "type": "Compute",
         "params": {
-          "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+          "body": "def f(i_prev, e):\n    return i_prev + ki * Ts * e"
         }
       },
       {
@@ -65,7 +65,7 @@
         "id": "ctrl_pi_output",
         "type": "Compute",
         "params": {
-          "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+          "body": "def f(e, i_new):\n    return kp * e + i_new"
         }
       },
       {

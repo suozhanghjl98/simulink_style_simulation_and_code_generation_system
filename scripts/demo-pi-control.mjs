@@ -75,7 +75,7 @@ if (!result.ok || !result.computePlan || !result.executable) {
 }
 const plan = result.computePlan;
 const exe = result.executable;
-const c = doc.semantic.boundaries.constants;
+const c = Object.fromEntries(Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value]));
 const { wn2, two_zeta_wn, r, kp, ki, Ts } = c;
 const h = exe.tick?.h ?? doc.semantic.config.solver.h;
 const kmin = exe.tick?.k_min ?? Math.round(Ts / h);

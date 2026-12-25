@@ -245,4 +245,27 @@ describe('全局参数：基础校验与解析', () => {
       'defaultFloat', 'defaultInt',
     ]);
   });
+
+  it('kind=constant 标记常数、禁止可调，旧常量表与 const. 前缀给非阻断弃用警告', () => {
+    const s = baseSemantic();
+    s.parameters = {
+      kp: { value: 2.5, type: 'float64', kind: 'constant' },
+      kp2: { value: 3, type: 'defaultFloat' },
+      x0p: { value: 1, type: 'defaultInt' },
+      n: { value: 4, type: 'int32' },
+      flag: { value: 1, type: 'bool' },
+      r: { value: 0.5, type: 'float32' },
+    };
+    const r = compile(s, { cache: false });
+    expect(r.ok).toBe(true);
+    expect(r.executable?.globalParameters?.kp?.kind).toBe('constant');
+    expect(r.executable?.globalParameters?.kp2?.kind).toBe('parameter');
+    expect(r.diagnostics.map((d) => d.code)).toContain('W_DEPRECATED_BOUNDARY_CONSTANTS');
+    expect(r.diagnostics.map((d) => d.code)).toContain('W_DEPRECATED_CONST_PREFIX');
+
+    s.parameters.kp = { value: 2.5, type: 'float64', kind: 'constant', tunable: true };
+    const bad = compile(s, { cache: false });
+    expect(bad.ok).toBe(false);
+    expect(bad.diagnostics.filter((d) => d.severity === 'error').map((d) => d.code)).toContain('E_PARAM');
+  });
 });

@@ -44,6 +44,8 @@ export interface GlobalParamsPanelProps {
 /** 参数名标识符格式（与后端参数校验同口径；保留字由后端诊断） */
 export const PARAM_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+export type ParameterKind = 'constant' | 'parameter';
+
 export interface ParameterRowDraft {
   /** 本地稳定行键（重命名时保持输入节点与焦点不变） */
   key: string;
@@ -51,6 +53,7 @@ export interface ParameterRowDraft {
   /** 数值输入原始文本（允许中间态如 "-" / "1."，非法时不派发） */
   value: string;
   type: DtypeChoice;
+  kind: ParameterKind;
   tunable: boolean;
   error?: string;
 }
@@ -89,6 +92,7 @@ function tableSignature(parameters: Readonly<Record<string, ParameterDecl>> | un
         name,
         String(decl?.value),
         String(decl?.type),
+        decl?.kind === 'constant' ? 'constant' : 'parameter',
         decl?.tunable === true ? '1' : '0',
       ].join('\u0000');
     })
@@ -118,6 +122,7 @@ function makeRows(
             ? String(decl.value)
             : String(decl?.value ?? ''),
         type: typeOfDecl(decl),
+        kind: decl?.kind === 'constant' ? 'constant' : 'parameter',
         tunable: decl?.tunable === true,
       };
     });
@@ -154,7 +159,8 @@ export function parametersFromRows(
     table[name] = {
       value: Number(row.value.trim()),
       type: row.type,
-      ...(row.tunable ? { tunable: true } : {}),
+      ...(row.kind === 'constant' ? { kind: 'constant' as const } : {}),
+      ...(row.kind === 'parameter' && row.tunable ? { tunable: true } : {}),
     };
   }
   return table;
@@ -241,6 +247,7 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
       name: nextDefaultName(rows),
       value: '0',
       type: 'float64',
+      kind: 'parameter',
       tunable: false,
     };
     applyRows(
@@ -265,8 +272,20 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
     applyRows(rows.map((row) => (row.key === key ? { ...row, type: value as DtypeChoice } : row)));
   };
 
+  const onKindChange = (key: string, kind: ParameterKind): void => {
+    applyRows(
+      rows.map((row) =>
+        row.key === key ? { ...row, kind, ...(kind === 'constant' ? { tunable: false } : {}) } : row,
+      ),
+    );
+  };
+
   const onTunableChange = (key: string, checked: boolean): void => {
-    applyRows(rows.map((row) => (row.key === key ? { ...row, tunable: checked } : row)));
+    applyRows(
+      rows.map((row) =>
+        row.key === key && row.kind === 'parameter' ? { ...row, tunable: checked } : row,
+      ),
+    );
   };
 
   // 筛选只影响展示：编辑/删除始终作用于完整 rows，隐藏行不会被误删
@@ -335,6 +354,7 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
                     createElement('span', null, '参数名'),
                     createElement('span', null, '值'),
                     createElement('span', null, '类型'),
+                    createElement('span', null, '类别'),
                     createElement('span', null, '可调'),
                     createElement('span', null, '操作'),
                   ),
@@ -402,10 +422,26 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
                 ),
               ),
               createElement(
+                'select',
+                {
+                  className: 'global-param-kind',
+                  'data-testid': 'global-param-kind',
+                  'aria-label': '参数类别',
+                  title: '常数编译期内联且不可调；普通参数进 model_params 参数结构体',
+                  value: row.kind,
+                  onChange: (event: ChangeEvent<HTMLSelectElement>) =>
+                    onKindChange(row.key, event.target.value as ParameterKind),
+                },
+                createElement('option', { value: 'parameter' }, '参数'),
+                createElement('option', { value: 'constant' }, '常数'),
+              ),
+              createElement(
                 'label',
                 {
                   className: 'global-param-tunable-wrap',
-                  title: '可调：运行时可修改（被采样周期引用的参数必须不可调）',
+                  title: row.kind === 'constant'
+                    ? '常数不可调，编译期内联'
+                    : '可调：运行时可修改（被采样周期引用的参数必须不可调）',
                 },
                 createElement('input', {
                   type: 'checkbox',
@@ -413,6 +449,7 @@ export function GlobalParamsPanel(props: GlobalParamsPanelProps): ReactElement {
                   'data-testid': 'global-param-tunable',
                   'aria-label': '运行时可调',
                   checked: row.tunable,
+                  disabled: row.kind === 'constant',
                   onChange: (event: ChangeEvent<HTMLInputElement>) =>
                     onTunableChange(row.key, event.target.checked),
                 }),

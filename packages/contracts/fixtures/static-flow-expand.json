@@ -11,7 +11,7 @@
           "id": "c1",
           "type": "Compute",
           "params": {
-            "body": "def f(u):\n    y = 0\n    if const.N > 0:\n        a = add(u, const.kp)\n        y = a\n    else:\n        b = mul(u, 2)\n        y = b\n    for i in range(const.N):\n        s = add(u, 1)\n    return y"
+            "body": "def f(u):\n    y = 0\n    if N > 0:\n        a = add(u, kp)\n        y = a\n    else:\n        b = mul(u, 2)\n        y = b\n    for i in range(N):\n        s = add(u, 1)\n    return y"
           }
         },
         {
@@ -49,10 +49,7 @@
       ],
       "boundaries": {
         "inputs": [],
-        "constants": {
-          "N": 3,
-          "kp": 2.5
-        },
+        "constants": {},
         "outputs": [
           {
             "name": "y"
@@ -70,7 +67,19 @@
         {
           "name": "y"
         }
-      ]
+      ],
+      "parameters": {
+        "N": {
+          "value": 3,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "kp": {
+          "value": 2.5,
+          "type": "float64",
+          "kind": "constant"
+        }
+      }
     },
     "view": {
       "nodes": [
@@ -142,9 +151,9 @@
   "expectedDiagnostics": [],
   "goldenApplicable": true,
   "golden": {
-    "semanticHash": "ca238b6d68631c17779bf07a459ca1d85515b31a045b1dda2855e59c8165d6cb",
-    "computePlanHash": "e02c137b9fc93ea776b8a188656f5a69fb67fc6e5826e180609f40ce2b4c7c64",
-    "executablePlanHash": "d18d9aab8c984369be20b2e70cb7ea52f5a9c792eda9aaff7150554d5c7c54b9",
+    "semanticHash": "ae209291bd061e4e5490724a41b599e44c09a1290e8f404f1e3ebe5a59ca73fb",
+    "computePlanHash": "f6b735a274eddca835e307d22030908060f1ad4f0e3bacfb1e8c11dda51ecbe0",
+    "executablePlanHash": "923f3264b46e7649a7c2e13599e1e8723a1cda3b4f5ee3da3dfaa7d55feb7291",
     "compilerVersion": "1.0.0-stage1",
     "acceptanceIds": [
       "A8"

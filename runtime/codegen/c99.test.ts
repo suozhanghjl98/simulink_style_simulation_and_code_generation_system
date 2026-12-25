@@ -554,6 +554,26 @@ describe('T13 全局参数与信号变量存储', () => {
     expect(result.source).not.toContain('const.kp');
   });
 
+  it('kind=constant 的标量参数编译期内联，不进入 ModelParams 结构体', () => {
+    const constExec = {
+      ...paramStoreExecutable,
+      globalParameters: {
+        kp: { ...paramStoreExecutable.globalParameters!.kp!, kind: 'constant' as const },
+        x0p: paramStoreExecutable.globalParameters!.x0p!,
+      },
+    };
+    const plan = {
+      ...paramStorePlan,
+      constants: { ...(paramStorePlan.constants ?? {}), kp: 2.5 },
+    };
+    const result = generateC99(plan, constExec);
+    expect(result.source).toContain('double x0p;');
+    expect(result.source).not.toContain('double kp;');
+    expect(result.source).not.toContain('.kp =');
+    expect(result.source).toContain('v[1] = 2.5;');
+    expect(result.source).toContain('v[4] = ((v[0]) + (2.5));');
+  });
+
   it('信号变量存储映射为文件作用域 SignalStore 结构体，不占用 s->x_d 槽位', () => {
     const result = generateC99(paramStorePlan, paramStoreExecutable);
     expect(result.source).toContain(

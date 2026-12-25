@@ -53,7 +53,8 @@
           },
           "type": { "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/DataType" },
           "tunable": { "type": "boolean" },
-          "declaredType": { "type": "string" }
+          "declaredType": { "type": "string" },
+          "kind": { "type": "string", "enum": ["constant", "parameter"] }
         }
       }
     },

@@ -331,12 +331,22 @@ export async function createApiServer(options: ApiServerOptions = {}): Promise<A
     if (body.language !== undefined && typeof body.language !== 'string') {
       return reply.code(400).send({ error: 'language must be a string' });
     }
+    if (body.parameterNames !== undefined) {
+      if (
+        !Array.isArray(body.parameterNames) ||
+        body.parameterNames.length > 1000 ||
+        !body.parameterNames.every((name) => typeof name === 'string')
+      ) {
+        return reply.code(400).send({ error: 'parameterNames must be an array of at most 1000 strings' });
+      }
+    }
     if (!options.syntaxCheck) {
       return reply.code(503).send({ error: 'syntax check is not configured' });
     }
     const result = await options.syntaxCheck({
       body: body.body,
       ...(body.language !== undefined ? { language: body.language } : {}),
+      ...(body.parameterNames !== undefined ? { parameterNames: body.parameterNames as string[] } : {}),
     });
     return result;
   });

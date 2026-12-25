@@ -75,7 +75,7 @@ const STEPS = 8;
 const doc = JSON.parse(fs.readFileSync(MODEL_PATH, 'utf8'));
 const computeBlock = doc.semantic.blocks.find((b) => b.type === 'Compute');
 const body = computeBlock.params.body;
-const constants = doc.semantic.boundaries.constants;
+const constants = Object.fromEntries(Object.entries(doc.semantic.parameters ?? {}).map(([k, v]) => [k, v.value]));
 const language = computeBlock.params.language;
 const x0 = doc.semantic.blocks.find((b) => b.type === 'UnitDelay').params.x0;
 

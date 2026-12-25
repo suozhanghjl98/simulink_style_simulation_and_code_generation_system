@@ -247,6 +247,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
             value: normalizeParameterValue(entry.value),
             type: String(entry.type) as import('./model').ParameterDecl['type'],
             ...(typeof entry.shape === 'string' ? { shape: entry.shape } : {}),
+            ...(entry.kind === 'constant' || entry.kind === 'parameter' ? { kind: entry.kind } : {}),
             ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
           };
         }

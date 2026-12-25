@@ -3120,6 +3120,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       },
       diagnostics: {
         checkSyntax: async (request) => {
+          const doc = services.store.getDocument();
+          const parameterNames = Array.from(new Set([
+            ...Object.keys(doc.semantic.parameters ?? {}),
+            ...(defId !== undefined
+              ? Object.keys(doc.semantic.subsystems?.[defId]?.parameters ?? {})
+              : []),
+          ]));
           const payload = await inspectorApiFetch<{ ok: boolean; diagnostics?: Diagnostic[] }>(
             '/api/check-syntax',
             {
@@ -3128,6 +3135,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
               body: JSON.stringify({
                 body: request.body,
                 ...(request.language !== undefined ? { language: request.language } : {}),
+                parameterNames,
               }),
             },
           );

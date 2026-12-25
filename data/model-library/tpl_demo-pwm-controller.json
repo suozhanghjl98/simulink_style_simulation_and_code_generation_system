@@ -33,14 +33,14 @@
           "id": "carrier",
           "type": "Compute",
           "params": {
-            "body": "def f(t):\n    ph = mod(t * const.fpwm, 1.0)\n    return const.vdc * (1.0 - 4.0 * abs(ph - 0.5))"
+            "body": "def f(t):\n    ph = mod(t * fpwm, 1.0)\n    return vdc * (1.0 - 4.0 * abs(ph - 0.5))"
           }
         },
         {
           "id": "ref_cmd",
           "type": "Compute",
           "params": {
-            "body": "def f(t):\n    return const.r0 + (const.r1 - const.r0) * ge(t + const.t_eps, const.t_step1) + (const.r2 - const.r1) * ge(t + const.t_eps, const.t_step2)"
+            "body": "def f(t):\n    return r0 + (r1 - r0) * ge(t + t_eps, t_step1) + (r2 - r1) * ge(t + t_eps, t_step2)"
           }
         },
         {
@@ -61,7 +61,7 @@
           "id": "plant_dyn",
           "type": "Compute",
           "params": {
-            "body": "def f(pos, vel, v_pwm):\n    return const.wn2 * (v_pwm - pos) - const.two_zeta_wn * vel"
+            "body": "def f(pos, vel, v_pwm):\n    return wn2 * (v_pwm - pos) - two_zeta_wn * vel"
           }
         },
         {
@@ -75,14 +75,14 @@
           "id": "pi_integral",
           "type": "Compute",
           "params": {
-            "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+            "body": "def f(i_prev, e):\n    return i_prev + ki * Ts * e"
           }
         },
         {
           "id": "pi_output",
           "type": "Compute",
           "params": {
-            "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+            "body": "def f(e, i_new):\n    return kp * e + i_new"
           }
         },
         {
@@ -110,7 +110,7 @@
           "id": "pwm_sw",
           "type": "Compute",
           "params": {
-            "body": "def f(m):\n    return const.vdc * sign(m)"
+            "body": "def f(m):\n    return vdc * sign(m)"
           }
         },
         {
@@ -479,21 +479,7 @@
       ],
       "boundaries": {
         "inputs": [],
-        "constants": {
-          "wn2": 16,
-          "two_zeta_wn": 5.6,
-          "r0": 0,
-          "r1": 1,
-          "r2": -0.5,
-          "t_step1": 0.2,
-          "t_step2": 3.4,
-          "t_eps": 1e-9,
-          "kp": 1.5,
-          "ki": 3,
-          "Ts": 0.05,
-          "fpwm": 60,
-          "vdc": 3
-        },
+        "constants": {},
         "outputs": [
           {
             "name": "sig_e"
@@ -512,8 +498,75 @@
       "config": {
         "solver": {
           "type": "fixed-step-euler",
-          "h": 0.000025,
+          "h": 2.5e-05,
           "stop": 6.8
+        }
+      },
+      "parameters": {
+        "wn2": {
+          "value": 16,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "two_zeta_wn": {
+          "value": 5.6,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "r0": {
+          "value": 0,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "r1": {
+          "value": 1,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "r2": {
+          "value": -0.5,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "t_step1": {
+          "value": 0.2,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "t_step2": {
+          "value": 3.4,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "t_eps": {
+          "value": 1e-09,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "kp": {
+          "value": 1.5,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "ki": {
+          "value": 3,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "Ts": {
+          "value": 0.05,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "fpwm": {
+          "value": 60,
+          "type": "float64",
+          "kind": "constant"
+        },
+        "vdc": {
+          "value": 3,
+          "type": "float64",
+          "kind": "constant"
         }
       }
     },

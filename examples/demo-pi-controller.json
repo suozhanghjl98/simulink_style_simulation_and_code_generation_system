@@ -7,182 +7,332 @@
       {
         "id": "plant_i_x",
         "type": "Integrator",
-        "params": { "x0": 0 }
+        "params": {
+          "x0": 0
+        }
       },
       {
         "id": "plant_i_v",
         "type": "Integrator",
-        "params": { "x0": 0 }
+        "params": {
+          "x0": 0
+        }
       },
       {
         "id": "plant_dyn",
         "type": "Compute",
         "params": {
-          "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+          "body": "def f(pos, vel, u):\n    return wn2 * (u - pos) - two_zeta_wn * vel"
         }
       },
       {
         "id": "err",
         "type": "Compute",
         "params": {
-          "body": "def f(pos):\n    return const.r - pos"
+          "body": "def f(pos):\n    return r - pos"
         }
       },
       {
         "id": "pi_integral",
         "type": "Compute",
         "params": {
-          "body": "def f(i_prev, e):\n    return i_prev + const.ki * const.Ts * e"
+          "body": "def f(i_prev, e):\n    return i_prev + ki * Ts * e"
         }
       },
       {
         "id": "pi_output",
         "type": "Compute",
         "params": {
-          "body": "def f(e, i_new):\n    return const.kp * e + i_new"
+          "body": "def f(e, i_new):\n    return kp * e + i_new"
         }
       },
       {
         "id": "hold_i",
         "type": "ZOH",
-        "params": { "ts": 0.05 }
+        "params": {
+          "ts": 0.05
+        }
       },
       {
         "id": "hold_u",
         "type": "ZOH",
-        "params": { "ts": 0.05 }
+        "params": {
+          "ts": 0.05
+        }
       },
       {
         "id": "obs_y",
         "type": "Observer",
-        "params": { "name": "位置 y", "group": "被控对象" }
+        "params": {
+          "name": "位置 y",
+          "group": "被控对象"
+        }
       },
       {
         "id": "obs_v",
         "type": "Observer",
-        "params": { "name": "速度 v", "group": "被控对象" }
+        "params": {
+          "name": "速度 v",
+          "group": "被控对象"
+        }
       },
       {
         "id": "obs_e",
         "type": "Observer",
-        "params": { "name": "误差 e", "group": "控制器" }
+        "params": {
+          "name": "误差 e",
+          "group": "控制器"
+        }
       },
       {
         "id": "obs_u",
         "type": "Observer",
-        "params": { "name": "控制量 u（ZOH 保持）", "group": "控制器" }
+        "params": {
+          "name": "控制量 u（ZOH 保持）",
+          "group": "控制器"
+        }
       },
       {
         "id": "obs_i",
         "type": "Observer",
-        "params": { "name": "积分状态 I[k]（ZOH 保持）", "group": "控制器" }
+        "params": {
+          "name": "积分状态 I[k]（ZOH 保持）",
+          "group": "控制器"
+        }
       }
     ],
     "lines": [
       {
         "id": "L0",
-        "from": { "block": "plant_i_v", "port": "x" },
-        "to": { "block": "plant_i_x", "port": "dx/dt" }
+        "from": {
+          "block": "plant_i_v",
+          "port": "x"
+        },
+        "to": {
+          "block": "plant_i_x",
+          "port": "dx/dt"
+        }
       },
       {
         "id": "L1",
-        "from": { "block": "plant_dyn", "port": "y" },
-        "to": { "block": "plant_i_v", "port": "dx/dt" }
+        "from": {
+          "block": "plant_dyn",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_i_v",
+          "port": "dx/dt"
+        }
       },
       {
         "id": "L2",
-        "from": { "block": "plant_i_x", "port": "x" },
-        "to": { "block": "plant_dyn", "port": "pos" }
+        "from": {
+          "block": "plant_i_x",
+          "port": "x"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "pos"
+        }
       },
       {
         "id": "L3",
-        "from": { "block": "plant_i_v", "port": "x" },
-        "to": { "block": "plant_dyn", "port": "vel" }
+        "from": {
+          "block": "plant_i_v",
+          "port": "x"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "vel"
+        }
       },
       {
         "id": "L4",
-        "from": { "block": "hold_u", "port": "y" },
-        "to": { "block": "plant_dyn", "port": "u" }
+        "from": {
+          "block": "hold_u",
+          "port": "y"
+        },
+        "to": {
+          "block": "plant_dyn",
+          "port": "u"
+        }
       },
       {
         "id": "L5",
-        "from": { "block": "plant_i_x", "port": "x" },
-        "to": { "block": "err", "port": "pos" }
+        "from": {
+          "block": "plant_i_x",
+          "port": "x"
+        },
+        "to": {
+          "block": "err",
+          "port": "pos"
+        }
       },
       {
         "id": "L6",
-        "from": { "block": "err", "port": "y" },
-        "to": { "block": "pi_integral", "port": "e" }
+        "from": {
+          "block": "err",
+          "port": "y"
+        },
+        "to": {
+          "block": "pi_integral",
+          "port": "e"
+        }
       },
       {
         "id": "L7",
-        "from": { "block": "hold_i", "port": "y" },
-        "to": { "block": "pi_integral", "port": "i_prev" }
+        "from": {
+          "block": "hold_i",
+          "port": "y"
+        },
+        "to": {
+          "block": "pi_integral",
+          "port": "i_prev"
+        }
       },
       {
         "id": "L8",
-        "from": { "block": "pi_integral", "port": "y" },
-        "to": { "block": "hold_i", "port": "u" },
+        "from": {
+          "block": "pi_integral",
+          "port": "y"
+        },
+        "to": {
+          "block": "hold_i",
+          "port": "u"
+        },
         "signal": "i_new"
       },
       {
         "id": "L9",
-        "from": { "block": "err", "port": "y" },
-        "to": { "block": "pi_output", "port": "e" }
+        "from": {
+          "block": "err",
+          "port": "y"
+        },
+        "to": {
+          "block": "pi_output",
+          "port": "e"
+        }
       },
       {
         "id": "L10",
-        "from": { "block": "pi_integral", "port": "y" },
-        "to": { "block": "pi_output", "port": "i_new" }
+        "from": {
+          "block": "pi_integral",
+          "port": "y"
+        },
+        "to": {
+          "block": "pi_output",
+          "port": "i_new"
+        }
       },
       {
         "id": "L11",
-        "from": { "block": "pi_output", "port": "y" },
-        "to": { "block": "hold_u", "port": "u" },
+        "from": {
+          "block": "pi_output",
+          "port": "y"
+        },
+        "to": {
+          "block": "hold_u",
+          "port": "u"
+        },
         "signal": "u_cmd"
       },
       {
         "id": "L12",
-        "from": { "block": "plant_i_x", "port": "x" },
-        "to": { "block": "obs_y", "port": "u" }
+        "from": {
+          "block": "plant_i_x",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_y",
+          "port": "u"
+        }
       },
       {
         "id": "L13",
-        "from": { "block": "plant_i_v", "port": "x" },
-        "to": { "block": "obs_v", "port": "u" }
+        "from": {
+          "block": "plant_i_v",
+          "port": "x"
+        },
+        "to": {
+          "block": "obs_v",
+          "port": "u"
+        }
       },
       {
         "id": "L14",
-        "from": { "block": "err", "port": "y" },
-        "to": { "block": "obs_e", "port": "u" }
+        "from": {
+          "block": "err",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_e",
+          "port": "u"
+        }
       },
       {
         "id": "L15",
-        "from": { "block": "hold_u", "port": "y" },
-        "to": { "block": "obs_u", "port": "u" }
+        "from": {
+          "block": "hold_u",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_u",
+          "port": "u"
+        }
       },
       {
         "id": "L16",
-        "from": { "block": "hold_i", "port": "y" },
-        "to": { "block": "obs_i", "port": "u" }
+        "from": {
+          "block": "hold_i",
+          "port": "y"
+        },
+        "to": {
+          "block": "obs_i",
+          "port": "u"
+        }
       }
     ],
     "boundaries": {
       "inputs": [],
-      "constants": {
-        "wn2": 16,
-        "two_zeta_wn": 5.6,
-        "r": 1,
-        "kp": 1.5,
-        "ki": 3,
-        "Ts": 0.05
-      }
+      "constants": {}
     },
     "config": {
       "solver": {
         "type": "fixed-step-euler",
         "h": 0.00025,
         "stop": 4
+      }
+    },
+    "parameters": {
+      "wn2": {
+        "value": 16,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "two_zeta_wn": {
+        "value": 5.6,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "r": {
+        "value": 1,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "kp": {
+        "value": 1.5,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "ki": {
+        "value": 3,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "Ts": {
+        "value": 0.05,
+        "type": "float64",
+        "kind": "constant"
       }
     }
   },
@@ -315,23 +465,57 @@
       }
     ],
     "edges": [
-      { "id": "L0" },
-      { "id": "L1" },
-      { "id": "L2" },
-      { "id": "L3" },
-      { "id": "L4" },
-      { "id": "L5" },
-      { "id": "L6" },
-      { "id": "L7" },
-      { "id": "L8" },
-      { "id": "L9" },
-      { "id": "L10" },
-      { "id": "L11" },
-      { "id": "L12" },
-      { "id": "L13" },
-      { "id": "L14" },
-      { "id": "L15" },
-      { "id": "L16" }
+      {
+        "id": "L0"
+      },
+      {
+        "id": "L1"
+      },
+      {
+        "id": "L2"
+      },
+      {
+        "id": "L3"
+      },
+      {
+        "id": "L4"
+      },
+      {
+        "id": "L5"
+      },
+      {
+        "id": "L6"
+      },
+      {
+        "id": "L7"
+      },
+      {
+        "id": "L8"
+      },
+      {
+        "id": "L9"
+      },
+      {
+        "id": "L10"
+      },
+      {
+        "id": "L11"
+      },
+      {
+        "id": "L12"
+      },
+      {
+        "id": "L13"
+      },
+      {
+        "id": "L14"
+      },
+      {
+        "id": "L15"
+      },
+      {
+        "id": "L16"
+      }
     ],
     "annotations": [
       {

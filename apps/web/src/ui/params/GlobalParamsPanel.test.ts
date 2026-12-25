@@ -358,4 +358,20 @@ describe('GlobalParamsPanel 编辑派发', () => {
     expect(store.getHistory().undo).toHaveLength(1);
     expect(store.getSemantic().parameters?.k?.value).toBe(3);
   });
+
+  it('类别选择可切换常数/参数，常数自动清空并禁用可调勾选', () => {
+    const store = createAppStore(makeDocument({ k: { value: 2, type: 'float64', tunable: true } }));
+    mount(store);
+    const kind = rows()[0].querySelector<HTMLSelectElement>('[data-testid="global-param-kind"]')!;
+    const tunable = rows()[0].querySelector<HTMLInputElement>('[data-testid="global-param-tunable"]')!;
+    expect(kind.value).toBe('parameter');
+    expect(tunable.disabled).toBe(false);
+    setSelectValue(kind, 'constant');
+    expect(store.getSemantic().parameters?.k).toEqual({ value: 2, type: 'float64', kind: 'constant' });
+    expect(tunable.checked).toBe(false);
+    expect(tunable.disabled).toBe(true);
+    setSelectValue(kind, 'parameter');
+    expect(store.getSemantic().parameters?.k).toEqual({ value: 2, type: 'float64' });
+    expect(tunable.disabled).toBe(false);
+  });
 });

@@ -32,30 +32,48 @@
     "lines": [
       {
         "id": "L0",
-        "from": { "block": "d1", "port": "y" },
-        "to": { "block": "c1", "port": "u" }
+        "from": {
+          "block": "d1",
+          "port": "y"
+        },
+        "to": {
+          "block": "c1",
+          "port": "u"
+        }
       },
       {
         "id": "L1",
-        "from": { "block": "c1", "port": "y" },
-        "to": { "block": "d1", "port": "u" }
+        "from": {
+          "block": "c1",
+          "port": "y"
+        },
+        "to": {
+          "block": "d1",
+          "port": "u"
+        }
       },
       {
         "id": "L2",
-        "from": { "block": "c1", "port": "flags" },
-        "to": { "block": "d2", "port": "u" }
+        "from": {
+          "block": "c1",
+          "port": "flags"
+        },
+        "to": {
+          "block": "d2",
+          "port": "u"
+        }
       }
     ],
     "boundaries": {
       "inputs": [],
-      "constants": {
-        "k": 0.25,
-        "mask": 1445,
-        "sh": 35
-      },
+      "constants": {},
       "outputs": [
-        { "name": "y" },
-        { "name": "flags" }
+        {
+          "name": "y"
+        },
+        {
+          "name": "flags"
+        }
       ]
     },
     "config": {
@@ -66,9 +84,30 @@
       }
     },
     "outputs": [
-      { "name": "y" },
-      { "name": "flags" }
-    ]
+      {
+        "name": "y"
+      },
+      {
+        "name": "flags"
+      }
+    ],
+    "parameters": {
+      "k": {
+        "value": 0.25,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "mask": {
+        "value": 1445,
+        "type": "float64",
+        "kind": "constant"
+      },
+      "sh": {
+        "value": 35,
+        "type": "float64",
+        "kind": "constant"
+      }
+    }
   },
   "view": {
     "nodes": [
@@ -94,9 +133,15 @@
       }
     ],
     "edges": [
-      { "id": "L0" },
-      { "id": "L1" },
-      { "id": "L2" }
+      {
+        "id": "L0"
+      },
+      {
+        "id": "L1"
+      },
+      {
+        "id": "L2"
+      }
     ],
     "annotations": [
       {

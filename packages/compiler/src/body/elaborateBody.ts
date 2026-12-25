@@ -34,6 +34,26 @@ import type { StaticContext } from './staticEval';
 import { rewriteIRConstants } from '../localParams';
 
 const TEXT_BODY_KEYS = ['body', 'functionBody', 'code', 'source'] as const;
+
+/** 旧 const.<name> 前缀写法的弃用告警（不阻断），按源码偏移定位 */
+function constPrefixWarnings(text: string, path: string, blockId: string): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  const re = /\bconst\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf('\n', match.index) + 1;
+    const linePrefix = text.slice(lineStart, match.index);
+    if (linePrefix.includes('#') || linePrefix.includes('%')) continue;
+    const name = match[1]!;
+    out.push(makeDiagnostic(
+      EXTENDED_DIAGNOSTIC_CODES.W_DEPRECATED_CONST_PREFIX,
+      `const.${name} 写法已弃用，请直接使用全局参数名 ${name}`,
+      path,
+      { origin: { blockId }, offset: { start: match.index, end: match.index + match[0].length } },
+    ));
+  }
+  return out;
+}
 /** 支持数组端口的两套方言；python-subset / undefined 冻结为既有标量路径 */
 const ARRAY_LANGUAGES = new Set(['odepy', 'matlab-subset']);
 const EXPANDED_SUFFIX = /^(.+)__(\d+)$/;
@@ -458,6 +478,12 @@ export const elaborateBody: (
 
     const errors = violationsToDiagnostics(parsed, path, blockId);
     diagnostics.push(...errors);
+
+    const prefixWarnings = source?.text !== undefined
+      ? constPrefixWarnings(source.text, path, blockId)
+      : [];
+    diagnostics.push(...prefixWarnings);
+    warnings.push(...prefixWarnings);
 
     // 数组方言：函数体展开端口形状 vs computePortSpecs 期望形状
     if (language !== undefined && ARRAY_LANGUAGES.has(language) && source?.text !== undefined) {

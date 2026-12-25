@@ -37,7 +37,7 @@
         "id": "plant_dyn",
         "type": "Compute",
         "params": {
-          "body": "def f(pos, vel, u):\n    return const.wn2 * (u - pos) - const.two_zeta_wn * vel"
+          "body": "def f(pos, vel, u):\n    return wn2 * (u - pos) - two_zeta_wn * vel"
         }
       },
       {
