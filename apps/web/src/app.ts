@@ -2772,7 +2772,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   );
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const gotoTagInputRef = useRef<HTMLInputElement | null>(null);
   const enableFieldsRef = useRef<SubsystemEnableFields | null>(null);
   /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
   const formFieldsRef = useRef<readonly string[] | null>(null);
@@ -2933,22 +2932,13 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       isSubsystemBlock && subsystemParamSchema !== undefined
         ? { parameterValues: subsystemParamSchema }
         : {};
-    // Goto 的 tag 改名需弹窗询问是否同步所有匹配 From，故从通用表单移出、由专用字段接管
-    const gotoProperties: Record<string, JsonSchema> = {};
-    if (isGotoBlock && spec) {
-      for (const [name, property] of Object.entries(spec.params.properties ?? {})) {
-        if (name !== 'tag') gotoProperties[name] = property;
-      }
-    }
     const inspectorProperties: Record<string, JsonSchema> | undefined = isLabelBlock
       ? labelProperties
       : isSubsystemBlock
         ? subsystemProperties
-        : isGotoBlock
-          ? gotoProperties
-          : undefined;
+        : undefined;
     const inspectorSpec =
-      (isLabelBlock || isSubsystemBlock || isGotoBlock) && spec
+      (isLabelBlock || isSubsystemBlock) && spec
         ? {
             ...spec,
             params: {
@@ -2959,10 +2949,9 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           }
         : spec;
     if (!inspectorSpec) return;
-    formFieldsRef.current = (isLabelBlock || isSubsystemBlock || isGotoBlock)
+    formFieldsRef.current = (isLabelBlock || isSubsystemBlock)
       ? Object.keys(inspectorSpec.params.properties ?? {})
       : null;
-    const observerBlock = block?.type === 'Observer';
     const initialParams = isSubsystemBlock
       ? subsystemInspectorParams({ ...snapshot.params }, subsystemDeclarations)
       : portLabelInspectorParams(
@@ -3051,24 +3040,61 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
             return;
           }
         }
+        // Goto 的 tag 改名需弹窗询问是否同步所有匹配 From；字段仍留在参数表单内，
+        // 这里仅拦截提交并走原子 set-goto-tag 命令，取消/空值时回写权威参数
+        if (isGotoBlock && cmd.kind === 'set-param') {
+          const payload = (cmd.payload ?? {}) as Record<string, unknown>;
+          const params = (payload.params ?? {}) as Record<string, unknown>;
+          const nextTag = typeof params.tag === 'string' ? params.tag : undefined;
+          if (nextTag !== undefined && nextTag !== latest.current.gotoTag) {
+            const oldTag = latest.current.gotoTag;
+            const trimmed = nextTag.trim();
+            const restore = (): void => {
+              queueMicrotask(() =>
+                services.holder.inspector?.paramPanel.setParams({ ...latest.current.params }),
+              );
+            };
+            if (trimmed === '' || trimmed === oldTag || gotoRenameStore.getState().request) {
+              restore();
+              return;
+            }
+            const matches = findMatchingFroms(services.store.getDocument(), defId, blockId);
+            gotoRenameStore.getState().open({
+              blockId,
+              ...(defId !== undefined ? { scopeId: defId } : {}),
+              oldTag,
+              newTag: trimmed,
+              matchingFromCount: matches.length,
+              onResolve: (syncFroms) => {
+                if (syncFroms === undefined) {
+                  restore();
+                  return;
+                }
+                services.store.dispatch({
+                  kind: 'set-goto-tag',
+                  target: 'semantic',
+                  payload: { blockId, tag: trimmed, syncFroms },
+                  ...scopeField,
+                });
+              },
+            });
+            return;
+          }
+        }
         // 检查器位于子模块定义作用域时必须携带 scope，否则 set-param 找不到定义内块
         services.store.dispatch({ ...cmd, ...scopeField });
       },
       document: services.document,
+      ...(isGotoBlock ? { commitOnBlurFields: { tag: 'goto-tag-input' } } : {}),
       label: snapshot.label,
-      // Observer 已有专用「观测名称」参数，不再重复显示通用显示名称
-      ...(observerBlock
-        ? {}
-        : {
-            onLabelChange: (value: string) => {
-              services.store.dispatch({
-                kind: 'set-label',
-                target: 'view',
-                payload: { id: blockId, label: value },
-                ...scopeField,
-              });
-            },
-          }),
+      onLabelChange: (value: string) => {
+        services.store.dispatch({
+          kind: 'set-label',
+          target: 'view',
+          payload: { id: blockId, label: value },
+          ...scopeField,
+        });
+      },
       portLabelsVisible,
       onPortLabelsChange: (visible: boolean) => {
         services.store.dispatch({
@@ -3121,7 +3147,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
       const info = doc.createElement('div');
       info.setAttribute('data-testid', 'subsystem-definition');
       info.textContent = `子模块定义：${typeof definition === 'string' ? definition : ''}`;
-      inspector.element.appendChild(info);
+      inspector.appendBeforeAppearance(info);
       if (subsystemDefinitionId && current.semantic.subsystems?.[subsystemDefinitionId]) {
         const defId = subsystemDefinitionId;
         const getEnable = (): SubsystemEnableConfig | undefined =>
@@ -3133,69 +3159,12 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
           getEnable,
           (next) => services.store.dispatch(subsystemEnableCommand(defId, next)),
         );
-        inspector.element.appendChild(enableFieldsRef.current.section);
+        inspector.appendBeforeAppearance(enableFieldsRef.current.section);
       }
-    }
-    if (isGotoBlock) {
-      const doc = services.document;
-      const field = doc.createElement('label');
-      field.setAttribute('data-testid', 'goto-tag-field');
-      field.textContent = '标签名称';
-      const input = doc.createElement('input');
-      input.type = 'text';
-      input.setAttribute('data-testid', 'goto-tag-input');
-      input.setAttribute('name', 'gotoTag');
-      input.value = typeof snapshot.params.tag === 'string' ? snapshot.params.tag : '';
-      let pending = false;
-      const commit = (): void => {
-        if (pending) return;
-        const oldTag = latest.current.gotoTag;
-        const nextTag = input.value.trim();
-        if (nextTag === '' || nextTag === oldTag) {
-          input.value = oldTag;
-          return;
-        }
-        pending = true;
-        const matches = findMatchingFroms(services.store.getDocument(), defId, blockId);
-        gotoRenameStore.getState().open({
-          blockId,
-          ...(defId !== undefined ? { scopeId: defId } : {}),
-          oldTag,
-          newTag: nextTag,
-          matchingFromCount: matches.length,
-          onResolve: (syncFroms) => {
-            pending = false;
-            if (syncFroms === undefined) {
-              input.value = oldTag;
-              return;
-            }
-            services.store.dispatch({
-              kind: 'set-goto-tag',
-              target: 'semantic',
-              payload: { blockId, tag: nextTag, syncFroms },
-              ...scopeField,
-            });
-            input.value = nextTag;
-          },
-        });
-      };
-      input.addEventListener('blur', commit);
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') {
-          event.preventDefault();
-          commit();
-        } else if (event.key === 'Escape') {
-          input.value = latest.current.gotoTag;
-        }
-      });
-      field.appendChild(input);
-      inspector.element.appendChild(field);
-      gotoTagInputRef.current = input;
     }
     host.appendChild(inspector.element);
     services.holder.inspector = inspector;
     return () => {
-      gotoTagInputRef.current = null;
       enableFieldsRef.current = null;
       const pendingRequest = gotoRenameStore.getState().request;
       if (pendingRequest?.blockId === blockId) {
@@ -3243,15 +3212,6 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     if (!inspector || !blockId) return;
     inspector.setAppearance(appearance);
   }, [services, blockId, appearance]);
-
-  // 外部回写 Goto 标签名称（撤销/重做/同步改名后同步输入框；聚焦时不打断输入）
-  useEffect(() => {
-    const input = gotoTagInputRef.current;
-    if (!input || !isGotoBlock) return;
-    if (input.value !== gotoTag && services.document.activeElement !== input) {
-      input.value = gotoTag;
-    }
-  }, [services, isGotoBlock, gotoTag]);
 
   // 外部回写子模块使能开关与状态子配置（撤销/重做/切换选中块/加载文档）
   useEffect(() => {

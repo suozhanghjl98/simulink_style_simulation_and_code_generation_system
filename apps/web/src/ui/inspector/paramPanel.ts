@@ -9,9 +9,9 @@
 import type { BlockSpec, Command } from '@ode/contracts';
 import Form from '@rjsf/core';
 import type { IChangeEvent } from '@rjsf/core';
-import type { RJSFSchema, UiSchema } from '@rjsf/utils';
+import type { RJSFSchema, UiSchema, WidgetProps } from '@rjsf/utils';
 import validator from '@rjsf/validator-ajv8';
-import { createElement } from 'react';
+import { createElement, useEffect, useRef, useState, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { appearanceUiSchema, assertAppearanceOnlyUiSchema } from './appearance';
 import type { CommandSink } from './types';
@@ -23,7 +23,66 @@ export interface ParamPanelOptions {
   dispatch: CommandSink;
   uiSchema?: UiSchema;
   document?: Document;
+  /** 仅外观：指定在失焦/回车时才提交、输入过程中不派发 Command 的字段（字段名 → data-testid） */
+  commitOnBlurFields?: Readonly<Record<string, string>>;
 }
+
+const COMMIT_ON_BLUR_WIDGET = 'inspector-commit-on-blur';
+
+/**
+ * 延迟提交文本框：输入过程只更新本地草稿，失焦/回车才向 rjsf 提交值；
+ * Esc 或空值还原为权威值。用于 Goto.tag 这类需弹窗确认的字段，避免逐字符弹窗。
+ */
+function CommitOnBlurWidget(props: WidgetProps): ReactElement {
+  const { id, value, disabled, readonly, placeholder, autofocus, options, onChange, onFocus } = props;
+  const authoritative = typeof value === 'string' ? value : '';
+  const [draft, setDraft] = useState(authoritative);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    setDraft(authoritative);
+  }, [authoritative]);
+  // 监听原生 blur（React 合成 onBlur 基于冒泡的 focusout，不响应直接派发的 blur）
+  useEffect(() => {
+    const node = inputRef.current;
+    if (!node) return;
+    const handleBlur = (): void => {
+      const trimmed = draft.trim();
+      if (trimmed === '' || trimmed === authoritative) {
+        setDraft(authoritative);
+        return;
+      }
+      if (draft !== authoritative) onChange(draft);
+    };
+    node.addEventListener('blur', handleBlur);
+    return () => node.removeEventListener('blur', handleBlur);
+  }, [draft, authoritative, onChange]);
+  return createElement('input', {
+    id,
+    ref: inputRef,
+    type: 'text',
+    name: props.htmlName || id,
+    className: 'form-control',
+    ...(typeof options.testId === 'string' ? { 'data-testid': options.testId } : {}),
+    readOnly: readonly,
+    disabled,
+    autoFocus: autofocus,
+    placeholder,
+    value: draft,
+    onChange: (event: { target: { value: string } }) => setDraft(event.target.value),
+    onFocus: (event: { target: { value: string } }) => onFocus(id, event.target.value),
+    onKeyDown: (event: { key: string; preventDefault(): void }) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        inputRef.current?.blur();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        setDraft(authoritative);
+      }
+    },
+  });
+}
+
+const COMMIT_ON_BLUR_WIDGETS = { [COMMIT_ON_BLUR_WIDGET]: CommitOnBlurWidget };
 
 export interface ParamPanel {
   readonly element: HTMLElement;
@@ -102,7 +161,16 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
 
   assertAppearanceOnlyUiSchema(options.uiSchema);
   const schema = options.spec.params as unknown as RJSFSchema;
-  const uiSchema = options.uiSchema ?? appearanceUiSchema(options.spec);
+  const uiSchema: UiSchema = { ...(options.uiSchema ?? appearanceUiSchema(options.spec)) };
+  const properties = options.spec.params.properties ?? {};
+  for (const [field, testId] of Object.entries(options.commitOnBlurFields ?? {})) {
+    if (!Object.prototype.hasOwnProperty.call(properties, field)) continue;
+    uiSchema[field] = {
+      ...(uiSchema[field] as Record<string, unknown> | undefined),
+      'ui:widget': COMMIT_ON_BLUR_WIDGET,
+      'ui:options': { testId },
+    };
+  }
   assertAppearanceOnlyUiSchema(uiSchema);
 
   const element = doc.createElement('div');
@@ -158,6 +226,7 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
         schema,
         uiSchema,
         validator,
+        widgets: COMMIT_ON_BLUR_WIDGETS,
         formData: current,
         onChange,
         liveValidate: true,

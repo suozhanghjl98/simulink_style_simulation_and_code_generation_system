@@ -4,6 +4,7 @@ import { act } from 'react';
 import type { BlockSpec, Command } from '@ode/contracts';
 import {
   COMPUTE_SPEC,
+  GOTO_SPEC,
   INTEGRATOR_SPEC,
   SIGNAL_READ_SPEC,
   SIGNAL_WRITE_SPEC,
@@ -389,6 +390,48 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     const empty = setup(emptySpec, {});
     expect(empty.panel.element.hidden).toBe(true);
     empty.dispose();
+  });
+
+  it('commitOnBlurFields 仅外观：输入过程不派发 Command，失焦提交，Esc 与外部回写同步草稿', () => {
+    const commands: Command[] = [];
+    let panel!: ReturnType<typeof createParamPanel>;
+    act(() => {
+      panel = createParamPanel({
+        spec: GOTO_SPEC,
+        blockId: 'g1',
+        params: { tag: 'old', scope: 'local' },
+        dispatch: (cmd) => commands.push(cmd),
+        commitOnBlurFields: { tag: 'goto-tag-input' },
+      });
+      document.body.appendChild(panel.element);
+    });
+    const input = panel.element.querySelector(
+      '[data-testid="goto-tag-input"]',
+    ) as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    expect(input).toBe(panel.element.querySelector('#root_tag'));
+    setInputValue(input!, 'new');
+    expect(commands).toEqual([]);
+    act(() => {
+      input!.dispatchEvent(new Event('blur'));
+    });
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({
+      kind: 'set-param',
+      target: 'semantic',
+      payload: { blockId: 'g1', params: { tag: 'new', scope: 'local' } },
+    });
+
+    act(() => panel.setParams({ tag: 'authoritative', scope: 'local' }));
+    expect(input!.value).toBe('authoritative');
+    setInputValue(input!, 'draft');
+    act(() => {
+      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(input!.value).toBe('authoritative');
+    expect(commands).toHaveLength(1);
+    act(() => panel.dispose());
+    document.body.replaceChildren();
   });
 
   it('JSON Pointer 定位到表单字段并高亮', () => {

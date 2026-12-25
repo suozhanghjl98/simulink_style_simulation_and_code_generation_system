@@ -31,6 +31,8 @@ export interface Inspector {
   setPortLabelsVisible(visible: boolean): void;
   /** 外部回写模块外观自定义颜色（撤销/重做或切换模块）；同值 no-op */
   setAppearance(appearance: NodeAppearance | undefined): void;
+  /** 在「外观」折叠区之前插入模块专属设置，保证外观始终位于检查器最末 */
+  appendBeforeAppearance(node: HTMLElement): void;
   /** 后端权威编译诊断回显入口 */
   showDiagnostics(diagnostics: readonly Diagnostic[]): void;
   /** 诊断列表点击后的统一定位（含 offset 字符区间高亮） */
@@ -184,6 +186,7 @@ export function createInspector(options: InspectorOptions): Inspector {
     params: options.params,
     dispatch: options.dispatch,
     ...(options.uiSchema ? { uiSchema: options.uiSchema } : {}),
+    ...(options.commitOnBlurFields ? { commitOnBlurFields: options.commitOnBlurFields } : {}),
     document: doc,
   });
   element.appendChild(paramPanel.element);
@@ -280,6 +283,10 @@ export function createInspector(options: InspectorOptions): Inspector {
       if (same) return;
       currentAppearance = next;
       syncAppearanceInputs();
+    },
+    appendBeforeAppearance(node) {
+      if (appearanceSection) element.insertBefore(node, appearanceSection);
+      else element.appendChild(node);
     },
     showDiagnostics(diagnostics) {
       diagnosticsPanel.setDiagnostics(diagnostics);

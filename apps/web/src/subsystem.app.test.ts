@@ -891,16 +891,20 @@ describe('模块设置精简（检查器）', () => {
     }
   });
 
-  it('Observer 参数面板只保留观测名称/分组，不再重复显示通用「显示名称」', async () => {
+  it('Observer 参数面板保留观测名称/分组，同时显示通用「显示名称」', async () => {
     const base = baseDoc();
     base.semantic.blocks.push({ id: 'obs', type: 'Observer', params: { name: 'out', group: '状态' } });
     base.semantic.lines.push({ id: 'l9', from: { block: 'z1', port: 'y' }, to: { block: 'obs', port: 'u' } });
+    base.view?.nodes?.push({ id: 'obs', x: 640, y: 40 });
     const { app, q, dispose } = await mountApp(createAppStore(base));
     try {
       await select(app, ['obs']);
       expect(q('#root_name')).not.toBeNull();
       expect(q('#root_group')).not.toBeNull();
-      expect(q('[data-testid="block-label-input"]')).toBeNull();
+      const labelInput = q<HTMLInputElement>('[data-testid="block-label-input"]');
+      expect(labelInput).not.toBeNull();
+      await setInputValue(labelInput, '角度波形');
+      expect(app.store.getView()?.nodes?.find((n) => n.id === 'obs')?.label).toBe('角度波形');
     } finally {
       await dispose();
     }
@@ -911,6 +915,12 @@ describe('模块设置精简（检查器）', () => {
     try {
       await packZeta(app);
       await select(app, ['Subsystem-1']);
+      const appearance = q('[data-testid="block-appearance"]') as HTMLDetailsElement | null;
+      expect(appearance).not.toBeNull();
+      expect(appearance!.open).toBe(false);
+      expect(q('[data-testid="inspector"]')?.lastElementChild).toBe(appearance);
+      expect(q('[data-testid="subsystem-definition"]')).not.toBeNull();
+      expect(q('[data-testid="subsystem-enable-config"]')).not.toBeNull();
       const checkbox = q<HTMLInputElement>('[data-testid="subsystem-enable-checkbox"]');
       const states = q<HTMLSelectElement>('[data-testid="subsystem-enable-states"]');
       expect(checkbox).not.toBeNull();

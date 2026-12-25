@@ -3303,6 +3303,32 @@ describe('Goto 改名同步 From 确认弹窗', () => {
     return String((block?.params as Record<string, unknown> | undefined)?.tag ?? '');
   };
 
+  it('Goto 标签名称位于参数框内，输入过程不弹窗，外观折叠区始终位于检查器最末', async () => {
+    const { q, dispose } = await mountApp({ store: createAppStore(renameDocument()) });
+    try {
+      await act(async () => {
+        selectionStore.getState().setSelection(['g1'], []);
+      });
+      const input = q('[data-testid="goto-tag-input"]') as HTMLInputElement;
+      expect(q('[data-testid="param-panel"]')?.contains(input)).toBe(true);
+      expect(q('[data-testid="goto-tag-field"]')).toBeNull();
+      expect(q('#root_scope')).not.toBeNull();
+      const appearance = q('[data-testid="block-appearance"]') as HTMLDetailsElement | null;
+      expect(appearance).not.toBeNull();
+      expect(appearance!.open).toBe(false);
+      expect(q('[data-testid="inspector"]')?.lastElementChild).toBe(appearance);
+
+      await setInputValue(input, 'renamed');
+      expect(q('[data-testid="goto-rename-dialog"]')).toBeNull();
+      await act(async () => {
+        input.dispatchEvent(new Event('blur'));
+      });
+      expect(q('[data-testid="goto-rename-dialog"]')).not.toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
+
   it('改名弹窗询问「是否同步修改所有匹配的from」，选「是」同步匹配 From 且不改其他 From，一步撤销', async () => {
     const { app, q, dispose } = await mountApp({ store: createAppStore(renameDocument()) });
     try {

@@ -52,6 +52,8 @@ export interface InspectorOptions {
   diagnostics?: DiagnosticSource;
   /** 仅用于外观；不得含 JSON Schema 语义键 */
   uiSchema?: UiSchema;
+  /** 仅外观：失焦/回车才提交、输入过程不派发 Command 的字段（字段名 → data-testid） */
+  commitOnBlurFields?: Readonly<Record<string, string>>;
   document?: Document;
   /** 当前显示名称（来自 view node label，为空表示默认 id） */
   label?: string;
