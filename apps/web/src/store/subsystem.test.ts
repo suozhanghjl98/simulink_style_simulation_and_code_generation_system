@@ -851,4 +851,49 @@ describe('使能子系统端口派生与原子命令', () => {
     const anchors = node?.data?.anchors as Record<string, { x: number; y: number }> | undefined;
     expect(anchors?.en).toEqual({ x: 0, y: anchors!.in1.y - 40 });
   });
+
+  it('禁用使能端口时实际断开 en 连线与视图边，普通连线保留且可一步撤销', () => {
+    const store = createAppStore(packedDoc());
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { enable: { statesWhenEnabling: 'reset' } },
+    });
+    store.dispatch({
+      kind: 'connect',
+      target: 'both',
+      payload: {
+        id: 'line_en',
+        line: {
+          id: 'line_en',
+          from: { block: 'src', port: 'y' },
+          to: { block: 'sub1', port: 'en' },
+        },
+        edge: { id: 'line_en' },
+      },
+    });
+    const before = store.getDocument();
+    expect(before.semantic.lines.some((l) => l.id === 'line_en')).toBe(true);
+    expect(before.view?.edges?.some((e) => e.id === 'line_en')).toBe(true);
+    const normalLineCount = before.semantic.lines.filter((l) => l.id !== 'line_en').length;
+
+    store.dispatch({
+      kind: 'set-subsystem-enable',
+      target: 'both',
+      scope: 'd1',
+      payload: { enable: undefined },
+    });
+    const after = store.getDocument();
+    expect('enable' in after.semantic.subsystems!.d1).toBe(false);
+    expect(after.semantic.lines.some((l) => l.id === 'line_en')).toBe(false);
+    expect(after.view?.edges?.some((e) => e.id === 'line_en')).toBe(false);
+    expect(after.semantic.lines.length).toBe(normalLineCount);
+
+    store.undo();
+    const restored = store.getDocument();
+    expect(restored.semantic.subsystems!.d1.enable?.statesWhenEnabling).toBe('reset');
+    expect(restored.semantic.lines.some((l) => l.id === 'line_en')).toBe(true);
+    expect(restored.view?.edges?.some((e) => e.id === 'line_en')).toBe(true);
+  });
 });

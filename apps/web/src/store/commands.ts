@@ -1427,7 +1427,22 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         const defRec = writableRecord(def);
         const enable = payload.enable;
         if (enable === undefined || enable === null) {
+          const prevEnable = isRecordLike(defRec.enable) ? defRec.enable : undefined;
+          const portName =
+            (typeof prevEnable?.portName === 'string' && prevEnable.portName.trim()) || 'en';
           if (Object.prototype.hasOwnProperty.call(defRec, 'enable')) delete defRec.enable;
+          // 禁用使能端口时实际断开所有引用该定义的实例上指向使能端口的连线与视图折点
+          for (const { scope: parent, instance } of instancesOfDefinition(draft, defId)) {
+            const removed = new Set<string>();
+            for (let i = parent.lines.length - 1; i >= 0; i -= 1) {
+              const line = parent.lines[i];
+              if (line.to.block === instance.id && line.to.port === portName) {
+                removed.add(line.id);
+                parent.lines.splice(i, 1);
+              }
+            }
+            if (parent.view && removed.size > 0) removeEdgeIds(parent.view, removed);
+          }
         } else if (isRecordLike(enable)) {
           defRec.enable = cloneValue(enable);
         }

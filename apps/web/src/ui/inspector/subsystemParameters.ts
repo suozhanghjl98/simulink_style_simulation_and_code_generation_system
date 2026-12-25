@@ -162,7 +162,8 @@ export function subsystemEnableCommand(
 ): Command {
   return {
     kind: 'set-subsystem-enable',
-    target: 'semantic',
+    // 禁用时需级联删除指向使能端口的连线与视图折点，故同时写 semantic/view
+    target: 'both',
     scope: definitionId,
     payload: { enable: enable ?? undefined },
   };
