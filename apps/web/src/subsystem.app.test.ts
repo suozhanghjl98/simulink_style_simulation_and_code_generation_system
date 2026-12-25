@@ -697,11 +697,11 @@ describe('复制子模块与保存加载', () => {
 });
 
 describe('模块设置精简（检查器）', () => {
-  it('Inport 可设置 dtype（仅浮点/整型 default），Outport 无 dtype，Subsystem 定义只读展示', async () => {
+  it('Inport 可设置 dtype（仅浮点/整型 default），Outport 无 dtype，Subsystem 定义在独立检查器区编辑', async () => {
     const { app, q, dispose } = await mountApp();
     try {
       await packZeta(app);
-      // Subsystem 实例：definition 只读展示，不再作为可编辑表单项
+      // Subsystem 实例：definition 不作为 rjsf 表单项，定义 ID 在独立检查器区编辑
       await select(app, ['Subsystem-1']);
       expect(q('[data-testid="subsystem-definition"]')?.textContent).toContain('sub-1');
       expect(q('#root_definition')).toBeNull();

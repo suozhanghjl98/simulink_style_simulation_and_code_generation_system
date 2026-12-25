@@ -2,17 +2,19 @@
  * 局部参数页：建模分组下的独立页面（#/local-params）。
  *
  * 纪律：
- * - 参数声明唯一来源为 `semantic.subsystems.<defId>.parameters`，按子模块定义切换编辑；
- * - 编辑/删除/新增全部复用 SubsystemParamsPanel 的 `set-subsystem-parameters`
- *   原子命令（scope=定义 ID），不另建 store；
- * - 默认选中当前子模块作用域栈顶的定义，也可直接切换模型中任意子模块定义；
- * - 页面只补充定义选择、全宽布局、概览与填写说明，不推导参数语义。
+ * - 可见性完全由当前作用域栈决定：全局参数 + 沿当前实例链由外到内的局部参数，
+ *   不在当前作用域链上的其它定义局部参数不可见（与编译器 expandSubsystems 同口径）；
+ * - 每行标出「定义层级 / 来源路径 / 生效状态」，仅当前作用域栈顶定义的参数可编辑；
+ * - 顶部作用域提示与画布同形但只读，本页面不提供切换作用域入口；
+ * - 定义名称只读展示；参数增删/编辑复用 `set-subsystem-parameters` 原子命令，
+ *   定义 ID 在检查器中编辑，本页面不推导参数语义。
  */
-import { createElement, useEffect, useState, useSyncExternalStore } from 'react';
+import { createElement, useSyncExternalStore } from 'react';
 import type { ReactElement } from 'react';
 import type { ModelDocument } from '@ode/contracts';
 import type { AppStoreHandle, ScopeStore } from '../store';
-import { SubsystemParamsPanel } from '../ui/params';
+import { ScopeAddressBar } from '../ui/ScopeAddressBar';
+import { SubsystemParamsPanel, scopePathSegments, visibleParamRows } from '../ui/params';
 
 export interface LocalParamsPageProps {
   store: AppStoreHandle;
@@ -23,16 +25,12 @@ function compareNames(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function definitionIdsOf(document: ModelDocument): string[] {
-  return Object.keys(document.semantic.subsystems ?? {}).sort(compareNames);
-}
-
-function parameterStats(
+function definitionParameterStats(
   document: ModelDocument,
   definitionId: string,
 ): { total: number; withDefault: number; external: number; required: number } {
   const table = document.semantic.subsystems?.[definitionId]?.parameters ?? {};
-  const names = Object.keys(table);
+  const names = Object.keys(table).sort(compareNames);
   let withDefault = 0;
   let external = 0;
   let required = 0;
@@ -53,35 +51,30 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
   const document = useSyncExternalStore(store.subscribe, store.getDocument);
   const needsCompile = useSyncExternalStore(store.subscribe, store.needsCompile);
   const scope = useSyncExternalStore(navigation.subscribe, navigation.getState);
-  const definitionIds = definitionIdsOf(document);
-  const scopeDefinitionId = scope.stack.length > 0
-    ? scope.stack[scope.stack.length - 1]?.definitionId ?? ''
+  const segments = scopePathSegments(document, scope.stack);
+  const visibleRows = visibleParamRows(document, scope.stack);
+  const activeFrame = scope.stack.length > 0 ? scope.stack[scope.stack.length - 1] : undefined;
+  const activeDefinitionId = activeFrame?.definitionId ?? '';
+  const activeName = activeDefinitionId
+    ? document.semantic.subsystems?.[activeDefinitionId]?.name ?? ''
     : '';
-  const [selectedId, setSelectedId] = useState<string>(() =>
-    scopeDefinitionId && document.semantic.subsystems?.[scopeDefinitionId]
-      ? scopeDefinitionId
-      : definitionIds[0] ?? '',
-  );
-
-  // 画布进入子模块后，切到本页默认聚焦当前子模块定义；页内手动切换不受文档回写覆盖
-  useEffect(() => {
-    if (scopeDefinitionId !== '') setSelectedId(scopeDefinitionId);
-  }, [scopeDefinitionId]);
-
-  const activeDefinitionId = selectedId && document.semantic.subsystems?.[selectedId]
-    ? selectedId
-    : scopeDefinitionId && document.semantic.subsystems?.[scopeDefinitionId]
-      ? scopeDefinitionId
-      : definitionIds[0] ?? '';
-  const stats = parameterStats(document, activeDefinitionId);
+  const stats = definitionParameterStats(document, activeDefinitionId);
+  const globalCount = visibleRows.filter((row) => row.level === 'global').length;
+  const localCount = visibleRows.filter((row) => row.level === 'local').length;
+  const shadowedCount = visibleRows.filter((row) => row.shadowed).length;
+  const editableCount = visibleRows.filter((row) => row.editable).length;
+  const scopePath = segments.length === 0
+    ? '主模型（根作用域）'
+    : segments.map((segment) => `${segment.label} (${segment.definitionId})`).join(' / ');
   const rows: ReadonlyArray<readonly [string, string]> = [
     ['模型名称', document.name || '(未命名)'],
-    ['子模块定义数', `${String(definitionIds.length)} 个`],
-    ['当前定义', activeDefinitionId || '(无)'],
-    ['局部参数总数', `${String(stats.total)} 项`],
-    ['外部可设', `${String(stats.external)} 项`],
-    ['有缺省值', `${String(stats.withDefault)} 项`],
-    ['外部必填', `${String(stats.required)} 项`],
+    ['当前作用域', scopePath],
+    ['当前定义 ID', activeDefinitionId || '(根作用域)'],
+    ['可见参数总数', `${String(visibleRows.length)} 项`],
+    ['全局参数', `${String(globalCount)} 项`],
+    ['局部参数', `${String(localCount)} 项`],
+    ['本层可编辑', `${String(editableCount)} 项`],
+    ['被遮蔽', `${String(shadowedCount)} 项`],
     ['语义状态', needsCompile ? '待编译' : '已编译'],
   ];
 
@@ -97,61 +90,66 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
         createElement(
           'div',
           { className: 'local-params-heading-wrap' },
-          createElement('h2', { className: 'local-params-heading' }, '局部参数'),
+          createElement('h2', { className: 'local-params-heading' }, '局部参数（当前作用域可见）'),
           createElement(
             'p',
             { className: 'local-params-desc' },
-            '局部参数由子模块定义声明且仅在定义内可见；勾选「外部设置」后，才可在实例检查器中给定数值。',
+            '仅显示当前作用域可见的全局参数与沿子模块层级继承的局部参数；其它子模块定义的参数不可见。',
           ),
         ),
         createElement(
           'span',
           { className: 'local-params-count', 'data-testid': 'local-params-count' },
-          `共 ${String(stats.total)} 项 · 外部可设 ${String(stats.external)} 项`,
+          `共 ${String(visibleRows.length)} 项 · 本层可编辑 ${String(editableCount)} 项`,
         ),
       ),
-      definitionIds.length === 0
+      createElement(ScopeAddressBar, {
+        document,
+        stack: scope.stack,
+        readonly: true,
+      }),
+      activeDefinitionId !== ''
         ? createElement(
-            'p',
-            { className: 'signals-empty', 'data-testid': 'local-params-no-definitions' },
-            '模型中暂无子模块定义；在建模画布中将模块打包为子模块后，可在此设置局部参数。',
-          )
-        : createElement(
             'div',
             {
-              className: 'local-params-def-list',
-              'data-testid': 'local-params-definitions',
-              role: 'group',
-              'aria-label': '子模块定义',
+              className: 'local-params-def-card',
+              'data-testid': 'local-params-definition',
+              'data-definition-id': activeDefinitionId,
             },
-            ...definitionIds.map((defId) => {
-              const count = Object.keys(
-                document.semantic.subsystems?.[defId]?.parameters ?? {},
-              ).length;
-              const active = defId === activeDefinitionId;
-              return createElement(
-                'button',
+            createElement(
+              'div',
+              { className: 'local-params-def-row' },
+              createElement(
+                'span',
+                { className: 'local-params-def-label' },
+                '当前子模块定义名称',
+              ),
+              createElement(
+                'span',
                 {
-                  key: defId,
-                  type: 'button',
-                  className: `local-params-def${active ? ' is-active' : ''}`,
-                  'data-testid': 'local-params-definition',
-                  'data-definition-id': defId,
-                  ...(active ? { 'aria-current': 'true' } : {}),
-                  title: `编辑子模块定义 ${defId} 的局部参数`,
-                  onClick: () => setSelectedId(defId),
+                  className: 'local-params-def-name',
+                  'data-testid': 'subsystem-definition-name',
                 },
-                `${defId} · ${String(count)} 项`,
-              );
-            }),
+                activeName || activeDefinitionId,
+              ),
+            ),
+            createElement(
+              'span',
+              { className: 'local-params-def-meta' },
+              `定义 ID：${activeDefinitionId} · 实例：${activeFrame?.instanceId ?? ''} · 本层参数 ${String(stats.total)} 项（外部可设 ${String(stats.external)} 项）`,
+            ),
+          )
+        : createElement(
+            'p',
+            { className: 'local-params-root-hint', 'data-testid': 'local-params-root-hint' },
+            '当前位于主模型根作用域，仅可见全局参数；在建模画布中进入子模块后，可查看并编辑该层局部参数。',
           ),
-      activeDefinitionId !== ''
-        ? createElement(SubsystemParamsPanel, {
-            store,
-            definitionId: activeDefinitionId,
-            variant: 'page',
-          })
-        : null,
+      createElement(SubsystemParamsPanel, {
+        store,
+        definitionId: activeDefinitionId,
+        variant: 'page',
+        visibleRows,
+      }),
     ),
     createElement(
       'aside',
@@ -176,11 +174,12 @@ export function LocalParamsPage(props: LocalParamsPageProps): ReactElement {
         createElement(
           'ul',
           { className: 'help-list' },
-          createElement('li', null, '参数名为标识符：字母或下划线开头，仅含字母、数字、下划线；同一定义内不可重名。'),
-          createElement('li', null, '全部局部参数在定义内部可见，可遮蔽同名全局参数；类型在定义内部固定声明，实例不可改类型。'),
-          createElement('li', null, '勾选「外部设置」后参数才出现在 Subsystem 实例检查器中；未勾选者仅在定义内取缺省值，不可在实例赋值。'),
-          createElement('li', null, '勾选外部设置且缺省值留空时实例必须给定数值；未勾选外部设置时须填写缺省值（须为有限数值）。'),
-          createElement('li', null, '新增、修改、删除均作为原子命令写入语义文档，可撤销与重做；类型范围与引用合法性由编译器诊断。'),
+          createElement('li', null, '可见范围由作用域决定：全局参数 + 当前实例路径上的各层局部参数；内层同名参数遮蔽外层，标为「被遮蔽」。'),
+          createElement('li', null, '「来源路径」标出参数定义层级与所属模块（含定义 ID）；本页面不切换作用域，请在建模画布中切换层级。'),
+          createElement('li', null, '当前作用域栈顶定义的行可直接新增、修改或删除；参数名为标识符，同层不可重名。'),
+          createElement('li', null, '局部参数在定义内部可见；勾选「外部设置」后参数才出现在 Subsystem 实例检查器中。'),
+          createElement('li', null, '未勾选外部设置时须填写缺省值；勾选外部设置且缺省值留空时实例必须给定数值。'),
+          createElement('li', null, '定义 ID 在子模块实例检查器中编辑，定义名称只读展示；参数与定义 ID 改动均作为原子命令写入语义文档，可撤销与重做，类型范围与引用合法性由编译器诊断。'),
         ),
       ),
     ),

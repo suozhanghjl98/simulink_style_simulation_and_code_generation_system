@@ -16,3 +16,12 @@ export {
   type SubsystemParamsPanelProps,
   type LocalParameterRowDraft,
 } from './SubsystemParamsPanel';
+export {
+  definitionDisplayName,
+  isShadowedName,
+  scopePathSegments,
+  visibleParamRows,
+  type ScopePathSegment,
+  type VisibleParamLevel,
+  type VisibleParamRow,
+} from './visibleParams';

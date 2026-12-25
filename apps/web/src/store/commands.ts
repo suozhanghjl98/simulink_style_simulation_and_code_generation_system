@@ -104,6 +104,7 @@ const BOTH_ONLY_KINDS = new Set([
   'duplicate-blocks',
   'insert-library-asset',
   'split-edge',
+  'rename-subsystem-definition',
 ]);
 
 /** 某些 kind 的写入段是固有的：与 target 不符时直接拒绝，避免静默丢弃交互 */
@@ -683,6 +684,31 @@ export function collectDefinitionClosure(
   };
   visit(rootDefId);
   return out;
+}
+
+export interface DefinitionIdCheck {
+  readonly ok: boolean;
+  readonly name?: string;
+  readonly message?: string;
+}
+
+/** 定义 ID 改名校验：非空、去首尾空白后不与已有定义 ID 重复 */
+export function validateSubsystemDefinitionId(
+  document: Pick<ModelDocument, 'semantic'>,
+  definitionId: string,
+  rawId: unknown,
+): DefinitionIdCheck {
+  const defs = document.semantic.subsystems;
+  if (!defs || !Object.prototype.hasOwnProperty.call(defs, definitionId)) {
+    return { ok: false, message: '子模块定义不存在' };
+  }
+  if (typeof rawId !== 'string') return { ok: false, message: '定义 ID 必须为文本' };
+  const next = rawId.trim();
+  if (next === '') return { ok: false, message: '定义 ID 不能为空' };
+  if (next !== definitionId && Object.prototype.hasOwnProperty.call(defs, next)) {
+    return { ok: false, message: `定义 ID「${next}」已存在` };
+  }
+  return { ok: true, name: next };
 }
 
 /** 标签改名校验：非空、去首尾空白后在该定义全部标签（输入+输出合计）内唯一 */
@@ -1450,6 +1476,34 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           if (Object.prototype.hasOwnProperty.call(defRec, 'parameters')) delete defRec.parameters;
         } else {
           defRec.parameters = next;
+        }
+        break;
+      }
+      case 'rename-subsystem-definition': {
+        // 定义 ID 重命名（target='both'）：级联更新 semantic.subsystems 键、
+        // view.subsystems 键与所有 Subsystem 实例的 params.definition，作为一条可撤销命令。
+        if (!sem || !view) break;
+        const oldId = scopeId ?? stringField(payload, 'definitionId') ?? '';
+        const check = validateSubsystemDefinitionId(draft as unknown as ModelDocument, oldId, payload.nextDefinitionId);
+        if (!check.ok || check.name === undefined || check.name === oldId) break;
+        const nextId = check.name;
+        const instances = instancesOfDefinition(draft, oldId);
+        const defs = writableRecord(draft.semantic).subsystems as Record<string, SubsystemDef>;
+        const nextDefs: Record<string, SubsystemDef> = {};
+        for (const [key, value] of Object.entries(defs)) {
+          nextDefs[key === oldId ? nextId : key] = value;
+        }
+        writableRecord(draft.semantic).subsystems = nextDefs;
+        const viewDefs = draft.view?.subsystems as Record<string, View> | undefined;
+        if (viewDefs && Object.prototype.hasOwnProperty.call(viewDefs, oldId)) {
+          const nextViewDefs: Record<string, View> = {};
+          for (const [key, value] of Object.entries(viewDefs)) {
+            nextViewDefs[key === oldId ? nextId : key] = value;
+          }
+          writableRecord(draft.view).subsystems = nextViewDefs;
+        }
+        for (const { instance } of instances) {
+          writableRecord(instance.params).definition = nextId;
         }
         break;
       }

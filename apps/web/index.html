@@ -805,14 +805,20 @@
         letter-spacing: .3px; user-select: none;
       }
       .scope-crumb {
+        display: inline-block;
         padding: 3px 8px; border: 1px solid transparent; border-radius: 5px;
         background: transparent; color: var(--muted); font-size: 11px;
         max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
       }
       .scope-crumb:hover { background: var(--accent-soft); color: var(--accent); }
+      .scope-address-bar--readonly .scope-crumb { cursor: default; }
+      .scope-address-bar--readonly .scope-crumb:hover { background: transparent; color: var(--muted); }
       .scope-crumb.is-current {
         background: var(--accent-soft); border-color: #b9cdf6;
         color: var(--accent); font-weight: 650;
+      }
+      .scope-address-bar--readonly .scope-crumb.is-current:hover {
+        background: var(--accent-soft); color: var(--accent);
       }
       .scope-sep { color: #9aa5b8; user-select: none; padding: 0 1px; }
       /* 子模块结构块的视觉区分：实例（虚线感双线框）与接口标签（圆角矩形、浅色底） */
@@ -960,7 +966,7 @@
         .params-side { flex-direction: row; flex-wrap: wrap; }
         .params-side > .panel { flex: 1 1 260px; }
       }
-      /* 局部参数页：建模分组子页，按子模块定义切换并全宽编辑参数声明表 */
+      /* 局部参数页：建模分组子页，按当前作用域展示可见参数并编辑栈顶定义 */
       .page-local-params { grid-template-columns: minmax(420px, 1fr) 280px; align-items: stretch; }
       .local-params-main { min-width: 0; overflow: auto; }
       .local-params-toolbar {
@@ -975,18 +981,24 @@
         background: var(--bg); border: 1px solid var(--line); border-radius: 999px;
         padding: 3px 10px; white-space: nowrap;
       }
-      .local-params-def-list {
-        display: flex; flex-wrap: wrap; gap: 6px;
-        padding-bottom: 10px; flex: 0 0 auto;
+      .page-local-params .scope-address-bar { margin-bottom: 8px; }
+      .local-params-def-card {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+        padding: 8px 10px; margin-bottom: 8px; flex: 0 0 auto;
+        border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
       }
-      .local-params-def {
-        padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
-        background: #fff; color: var(--muted); font-size: 12px;
+      .local-params-def-row { display: flex; align-items: center; gap: 6px; }
+      .local-params-def-label {
+        font-size: 11px; font-weight: 650; color: var(--muted);
       }
-      .local-params-def:hover { border-color: var(--accent); color: var(--accent); }
-      .local-params-def.is-active {
-        background: var(--accent-soft); border-color: #b9cdf6;
-        color: var(--accent); font-weight: 650;
+      .local-params-def-name {
+        font-size: 12px; font-weight: 650; color: var(--ink);
+      }
+      .local-params-def-meta { font-size: 11px; color: var(--muted); }
+      .local-params-root-hint {
+        margin: 0 0 8px; padding: 7px 10px; flex: 0 0 auto;
+        border: 1px dashed var(--line); border-radius: 6px;
+        font-size: 11px; color: var(--muted); background: var(--bg);
       }
       .local-params-side { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
       .local-params-side > .panel { flex: 0 0 auto; overflow: visible; }
@@ -1013,6 +1025,10 @@
         border-radius: 6px 6px 0 0; background: var(--bg);
         font-size: 11px; font-weight: 650; color: var(--muted);
       }
+      .local-param-table-head--scope,
+      .local-params-panel--page .local-param-scope-table .local-param-row {
+        grid-template-columns: minmax(90px, 1fr) 84px minmax(230px, 2.2fr) minmax(82px, 0.7fr) minmax(76px, 0.8fr) 80px 52px 64px;
+      }
       .local-params-panel--page .global-param-list {
         border: 1px solid var(--line); border-radius: 0 0 6px 6px; gap: 0; background: #fff;
       }
@@ -1023,17 +1039,39 @@
         padding: 6px 10px; border: 0; border-bottom: 1px solid var(--line);
         border-radius: 0; background: #fff;
       }
+      .local-params-panel--page .local-param-scope-table .local-param-row {
+        grid-template-areas: "name level source type defaultValue external effective remove" "error error error error error error error error";
+      }
       .local-params-panel--page .local-param-row:last-child { border-bottom: 0; }
       .local-params-panel--page .local-param-row.has-error { background: #fff7f2; }
+      .local-params-panel--page .local-param-row--readonly { background: #fafbfd; }
+      .local-params-panel--page .local-param-row.is-shadowed { color: var(--muted); }
       .local-params-panel--page .local-param-row input[type="text"],
       .local-params-panel--page .local-param-row select {
         padding: 5px 7px; font-size: 12px;
       }
+      .local-params-panel--page .global-param-name { grid-area: name; }
       .local-params-panel--page .global-param-type { grid-area: type; }
       .local-params-panel--page .global-param-value { grid-area: defaultValue; }
       .local-params-panel--page .local-param-external-wrap { grid-area: external; }
       .local-params-panel--page .global-param-remove { grid-area: remove; padding: 4px 8px; font-size: 11px; }
       .local-params-panel--page .global-param-error { font-size: 11px; }
+      .local-param-readonly-name,
+      .local-param-readonly-cell,
+      .local-param-source-path,
+      .local-param-level-badge,
+      .local-param-effective {
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px;
+      }
+      .local-param-readonly-name { font-weight: 650; color: var(--ink); }
+      .local-param-source-path { color: var(--muted); }
+      .local-param-level-badge {
+        display: inline-block; padding: 2px 6px; border-radius: 4px;
+        background: var(--accent-soft); color: var(--accent); font-weight: 600;
+      }
+      .local-param-level-badge.is-global { background: #eef1f6; color: #5b6880; }
+      .local-param-effective { color: #237a4b; font-weight: 600; }
+      .local-param-effective.is-shadowed { color: #b26a00; }
       @media (max-width: 980px) {
         .page-local-params { grid-template-columns: minmax(0, 1fr); }
         .local-params-side { flex-direction: row; flex-wrap: wrap; }
@@ -1042,6 +1080,15 @@
         .local-params-panel--page .local-param-row {
           grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
           grid-template-areas: "name type" "defaultValue remove" "external external" "error error";
+        }
+        .local-params-panel--page .local-param-scope-table .local-param-row {
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+          grid-template-areas:
+            "name level effective"
+            "source source source"
+            "type defaultValue external"
+            "remove remove remove"
+            "error error error";
         }
         .local-params-panel--page .global-param-remove { justify-self: end; width: auto; }
       }

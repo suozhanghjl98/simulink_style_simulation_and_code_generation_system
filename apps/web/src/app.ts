@@ -90,6 +90,7 @@ import {
   nextSplitTag,
   selectionStore,
   validatePortLabelName,
+  validateSubsystemDefinitionId,
   type AppStoreHandle,
   type MatchBlockType,
   type MatchRef,
@@ -118,6 +119,7 @@ import {
   type SubsystemEnableConfig,
 } from './ui/inspector/subsystemParameters';
 import { createModelUiStore, type CompileStatus, type ModelUiState, type ModelUiStore } from './ui/diagnostics';
+import { ScopeAddressBar, scopeCrumbs } from './ui/ScopeAddressBar';
 import {
   PanelSettings,
   PlotPanelsBoard,
@@ -387,30 +389,6 @@ function nextPortLabelName(blocks: readonly SemanticBlock[], type: string): stri
   let index = 1;
   while (used.has(`${prefix}${String(index)}`)) index += 1;
   return `${prefix}${String(index)}`;
-}
-
-/** 当前作用域面包屑：根标签用文档名称/主模型，子级回退实例 view label → 定义名 → 定义/实例 ID */
-function scopeCrumbs(
-  document: ModelDocument,
-  stack: readonly ScopeFrame[],
-): ReadonlyArray<{ readonly label: string; readonly depth: number }> {
-  const rawRootName = (document.name ?? '').trim();
-  const rootName =
-    rawRootName && rawRootName.toLowerCase() !== 'untitled' ? rawRootName : '主模型';
-  const crumbs: Array<{ label: string; depth: number }> = [
-    { label: rootName, depth: 0 },
-  ];
-  stack.forEach((frame, index) => {
-    const def = document.semantic.subsystems?.[frame.definitionId];
-    const parentView =
-      index === 0 ? document.view : document.view?.subsystems?.[stack[index - 1]?.definitionId ?? ''];
-    const node = (parentView?.nodes ?? []).find((item) => item.id === frame.instanceId);
-    const instanceLabel = typeof node?.label === 'string' ? node.label.trim() : '';
-    const defName = typeof def?.name === 'string' ? def.name.trim() : '';
-    const label = instanceLabel || defName || frame.definitionId || frame.instanceId;
-    crumbs.push({ label, depth: index + 1 });
-  });
-  return crumbs;
 }
 
 /** 通道地址由当前页面地址派生，避免内嵌任何主机/端口配置 */
@@ -2362,42 +2340,16 @@ const COMPILE_STATUS_TEXT: Record<CompileStatus, string> = {
   failed: '编译失败',
 };
 
-/** 作用域地址栏（面包屑）：主模型 / 子模块 / …；点击任意一级切换当前编辑层级 */
-function ScopeAddressBar(props: { services: AppServices }): ReactElement {
+/** 画布作用域地址栏：主模型 / 子模块 / …；点击任意一级切换当前编辑层级 */
+function CanvasScopeAddressBar(props: { services: AppServices }): ReactElement {
   const { services } = props;
   const current = useCurrentDocument(services.store);
   const scope = useScopeState(services);
-  const crumbs = scopeCrumbs(current, scope.stack);
-  const lastDepth = crumbs.length - 1;
-  return createElement(
-    'nav',
-    {
-      className: 'scope-address-bar',
-      'data-testid': 'scope-address-bar',
-      'aria-label': '当前作用域',
-    },
-    createElement('span', { className: 'scope-address-title' }, '作用域'),
-    ...crumbs.flatMap((crumb, index) => {
-      const isCurrent = index === lastDepth;
-      const item = createElement(
-        'button',
-        {
-          key: `crumb-${String(crumb.depth)}`,
-          type: 'button',
-          className: `scope-crumb${isCurrent ? ' is-current' : ''}`,
-          'data-testid': `scope-crumb-${String(crumb.depth)}`,
-          'data-depth': String(crumb.depth),
-          ...(isCurrent ? { 'aria-current': 'location' } : {}),
-          title: isCurrent ? '当前作用域' : '切换到此层级',
-          onClick: () => services.jumpScope(crumb.depth),
-        },
-        crumb.label,
-      );
-      return index === 0
-        ? [item]
-        : [createElement('span', { key: `sep-${String(index)}`, className: 'scope-sep', 'aria-hidden': true }, '/'), item];
-    }),
-  );
+  return createElement(ScopeAddressBar, {
+    document: current,
+    stack: scope.stack,
+    onJump: (depth) => services.jumpScope(depth),
+  });
 }
 
 /** 建模页工具条：撤销/重做/删除选中连线/拆分/自动微调/复制模块/子模块打包与解包（编译与诊断在仿真页） */
@@ -2690,6 +2642,114 @@ function syncSubsystemEnableFields(
   fields.select.value = normalizeStatesWhenEnabling(enable?.statesWhenEnabling);
 }
 
+interface SubsystemDefinitionFields {
+  readonly defId: string;
+  readonly section: HTMLDivElement;
+  readonly nameText: HTMLSpanElement;
+  readonly input: HTMLInputElement;
+}
+
+/** 同步定义名称只读文本与定义 ID 输入框（仅非编辑态回写，避免打断输入） */
+function syncSubsystemDefinitionFields(
+  fields: SubsystemDefinitionFields | null,
+  name: string,
+  defId: string,
+): void {
+  if (!fields || fields.defId !== defId) return;
+  fields.nameText.textContent = name || `未命名（默认 ${defId}）`;
+  if (fields.input.ownerDocument.activeElement === fields.input) return;
+  fields.input.value = defId;
+}
+
+/** 构造「子模块定义」区：定义名称只读文本；定义 ID 可编辑（失焦/回车提交、Esc 还原） */
+function createSubsystemDefinitionSection(
+  doc: Document,
+  defId: string,
+  name: string,
+  getDocument: () => ModelDocument,
+  onIdChange: (next: string) => void,
+): SubsystemDefinitionFields {
+  const section = doc.createElement('div');
+  section.setAttribute('data-testid', 'subsystem-definition');
+  section.style.cssText =
+    'flex:0 0 auto;border-top:1px solid #dce3ef;padding:8px 10px;display:flex;flex-direction:column;gap:4px;';
+
+  const title = doc.createElement('h3');
+  title.className = 'match-panel-title';
+  title.textContent = '子模块定义';
+  section.appendChild(title);
+
+  const nameRow = doc.createElement('div');
+  nameRow.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11px;color:#7d8fb3;';
+  nameRow.appendChild(doc.createTextNode('定义名称'));
+  const nameText = doc.createElement('span');
+  nameText.setAttribute('data-testid', 'subsystem-definition-name');
+  nameText.style.cssText = 'font-size:12px;font-weight:650;color:#2b3a55;';
+  nameText.textContent = name || `未命名（默认 ${defId}）`;
+  nameRow.appendChild(nameText);
+  section.appendChild(nameRow);
+
+  const idRow = doc.createElement('label');
+  idRow.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11px;color:#7d8fb3;';
+  idRow.appendChild(doc.createTextNode('定义 ID'));
+  const input = doc.createElement('input');
+  input.type = 'text';
+  input.setAttribute('data-testid', 'subsystem-definition-id');
+  input.setAttribute('aria-label', '子模块定义 ID');
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.style.cssText =
+    'flex:1;min-width:0;padding:5px 7px;border:1px solid #dce3ef;border-radius:5px;font-size:12px;font-family:inherit;';
+  input.value = defId;
+  idRow.appendChild(input);
+  section.appendChild(idRow);
+
+  const error = doc.createElement('div');
+  error.setAttribute('data-testid', 'subsystem-definition-id-error');
+  error.setAttribute('role', 'alert');
+  error.style.cssText = 'font-size:11px;color:#c2482c;';
+  error.hidden = true;
+  section.appendChild(error);
+
+  let suppressBlur = false;
+  const commit = (): void => {
+    const check = validateSubsystemDefinitionId(getDocument(), defId, input.value);
+    if (!check.ok || check.name === undefined) {
+      error.textContent = check.message ?? '定义 ID 无效';
+      error.hidden = false;
+      input.value = defId;
+      return;
+    }
+    error.hidden = true;
+    error.textContent = '';
+    if (check.name !== defId) onIdChange(check.name);
+    else input.value = defId;
+  };
+  input.addEventListener('blur', () => {
+    if (suppressBlur) {
+      suppressBlur = false;
+      return;
+    }
+    commit();
+  });
+  input.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      suppressBlur = true;
+      commit();
+      input.blur();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      suppressBlur = true;
+      error.hidden = true;
+      error.textContent = '';
+      input.value = defId;
+      input.blur();
+    }
+  });
+  return { defId, section, nameText, input };
+}
+
 /** 构造「使能端口」复选框 + 「禁用→使能时状态」下拉的独立 section */
 function createSubsystemEnableSection(
   doc: Document,
@@ -2777,6 +2837,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
   const outerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const enableFieldsRef = useRef<SubsystemEnableFields | null>(null);
+  const definitionNameFieldsRef = useRef<SubsystemDefinitionFields | null>(null);
   /** 当前检查器表单可见字段；null 表示使用完整 schema 参数 */
   const formFieldsRef = useRef<readonly string[] | null>(null);
   const blockId = selected[0];
@@ -3155,11 +3216,34 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     });
     if (isSubsystemBlock) {
       const doc = services.document;
-      const definition = snapshot.params.definition;
-      const info = doc.createElement('div');
-      info.setAttribute('data-testid', 'subsystem-definition');
-      info.textContent = `子模块定义：${typeof definition === 'string' ? definition : ''}`;
-      inspector.appendBeforeAppearance(info);
+      if (subsystemDefinitionId && current.semantic.subsystems?.[subsystemDefinitionId]) {
+        const defId = subsystemDefinitionId;
+        const defName = current.semantic.subsystems[defId]?.name ?? '';
+        definitionNameFieldsRef.current = createSubsystemDefinitionSection(
+          doc,
+          defId,
+          defName,
+          () => services.store.getDocument(),
+          (nextId) => {
+            services.store.dispatch({
+              kind: 'rename-subsystem-definition',
+              target: 'both',
+              scope: defId,
+              payload: { nextDefinitionId: nextId },
+            });
+            // 导航栈是当前 UI 状态（不写文档），级联同步其中的定义 ID
+            const stack = services.navigation.getState().stack;
+            if (stack.some((frame) => frame.definitionId === defId)) {
+              services.navigation.getState().setStack(
+                stack.map((frame) =>
+                  frame.definitionId === defId ? { ...frame, definitionId: nextId } : frame,
+                ),
+              );
+            }
+          },
+        );
+        inspector.appendBeforeAppearance(definitionNameFieldsRef.current.section);
+      }
       if (subsystemDefinitionId && current.semantic.subsystems?.[subsystemDefinitionId]) {
         const defId = subsystemDefinitionId;
         const getEnable = (): SubsystemEnableConfig | undefined =>
@@ -3178,6 +3262,7 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     services.holder.inspector = inspector;
     return () => {
       enableFieldsRef.current = null;
+      definitionNameFieldsRef.current = null;
       const pendingRequest = gotoRenameStore.getState().request;
       if (pendingRequest?.blockId === blockId) {
         gotoRenameStore.getState().close();
@@ -3225,10 +3310,17 @@ function InspectorHost(props: { services: AppServices }): ReactElement {
     inspector.setAppearance(appearance);
   }, [services, blockId, appearance]);
 
-  // 外部回写子模块使能开关与状态子配置（撤销/重做/切换选中块/加载文档）
+  // 外部回写子模块定义名称与使能开关（撤销/重做/局部参数页改名/加载文档）
   useEffect(() => {
+    const defNameFields = definitionNameFieldsRef.current;
+    if (!defNameFields || !subsystemDefinitionId || defNameFields.defId !== subsystemDefinitionId) return;
+    syncSubsystemDefinitionFields(
+      defNameFields,
+      current.semantic.subsystems?.[subsystemDefinitionId]?.name ?? '',
+      subsystemDefinitionId,
+    );
     const fields = enableFieldsRef.current;
-    if (!fields || !subsystemDefinitionId || fields.defId !== subsystemDefinitionId) return;
+    if (!fields || fields.defId !== subsystemDefinitionId) return;
     syncSubsystemEnableFields(
       fields,
       subsystemEnableOf(current.semantic.subsystems?.[subsystemDefinitionId]),
@@ -3849,7 +3941,7 @@ function ModelPage(props: { services: AppServices }): ReactElement {
       'section',
       { className: 'panel' },
       createElement('h2', { className: 'panel-title' }, '受控画布'),
-      createElement(ScopeAddressBar, { services }),
+      createElement(CanvasScopeAddressBar, { services }),
       createElement(ModelToolbar, { services }),
       createElement(
         'div',
