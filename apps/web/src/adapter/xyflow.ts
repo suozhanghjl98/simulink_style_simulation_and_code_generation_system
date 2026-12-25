@@ -35,6 +35,7 @@ import {
   type NodeTypes,
   type OnConnect,
   type OnConnectEnd,
+  type OnConnectStart,
   type OnEdgesChange,
   type OnNodesChange,
   type OnReconnect,
@@ -603,6 +604,31 @@ export function isValidFlowConnection(
   return !isTargetPortOccupied(canvas, connection, excludeEdgeId);
 }
 
+/**
+ * 从输入端口拖到某条信号线上时的连接解析：
+ * 取该信号线原源端（source 块及其输出端口）作为新连线的源，输入端口作为目标，
+ * 从而在同一输出端口上形成分支；沿用端口方向与目标端口单驱动校验。
+ */
+export function resolveConnectionFromEdgeDrop(
+  canvas: CanvasModel,
+  edgeId: string,
+  fromTarget: { nodeId: string; handleId: string },
+): FlowConnectionLike | undefined {
+  const edge = canvas.edges.find((item) => item.id === edgeId);
+  if (!edge) return undefined;
+  const sourceNode = canvas.nodes.find((node) => node.id === edge.source);
+  const sourceHandle =
+    edge.sourceHandle ?? sourceNode?.ports.find((port) => port.direction === 'out')?.name;
+  if (!sourceHandle) return undefined;
+  const connection: FlowConnectionLike = {
+    source: edge.source,
+    sourceHandle,
+    target: fromTarget.nodeId,
+    targetHandle: fromTarget.handleId,
+  };
+  return isValidFlowConnection(canvas, connection) ? connection : undefined;
+}
+
 export interface FlowBridge {
   mount(container: unknown): void;
   update(
@@ -1005,6 +1031,9 @@ export function createFlowBridge(
   let suppressContextUntil = 0;
   let suppressPaneClickUntil = 0;
   let highlightedHandle: Element | undefined;
+  let highlightedEdge: Element | undefined;
+  /** 从输入端口（target handle）发起的连线拖拽起点，用于识别拖到信号线的分支连接 */
+  let connectFromTarget: { nodeId: string; handleId: string } | undefined;
   let previewSvg: SVGSVGElement | undefined;
   let previewPath: SVGPathElement | undefined;
   let selectionBoxEl: HTMLDivElement | undefined;
@@ -1144,22 +1173,88 @@ export function createFlowBridge(
     return undefined;
   };
 
+  const handleConnectStart: OnConnectStart = (_event, params) => {
+    connectFromTarget =
+      params.handleType === 'target' && params.nodeId && params.handleId
+        ? { nodeId: params.nodeId, handleId: params.handleId }
+        : undefined;
+  };
+
+  const clearHighlightedEdge = (): void => {
+    if (highlightedEdge) {
+      highlightedEdge.classList.remove('ode-edge-drop-target');
+      highlightedEdge = undefined;
+    }
+  };
+
+  /** 指针正下方的信号线元素（端口在节点层、位于连线层之上，故命中端口时不会误判为信号线） */
+  const edgeElementAt = (point: { x: number; y: number }): Element | undefined => {
+    const element = ownerDocument()?.elementFromPoint(point.x, point.y);
+    const edgeEl =
+      element && typeof element.closest === 'function'
+        ? element.closest('.react-flow__edge')
+        : null;
+    return edgeEl && hostElement?.contains(edgeEl) ? edgeEl : undefined;
+  };
+
+  /** 从输入端口拖线期间，悬停可分支的信号线时高亮该线 */
+  const updateEdgeDropHighlight = (point: { x: number; y: number }): void => {
+    const fromTarget = connectFromTarget;
+    const edgeEl = fromTarget ? edgeElementAt(point) : undefined;
+    const next =
+      edgeEl &&
+      fromTarget &&
+      resolveConnectionFromEdgeDrop(
+        latestCanvas,
+        edgeEl.getAttribute('data-id') ?? '',
+        fromTarget,
+      )
+        ? edgeEl
+        : undefined;
+    if (highlightedEdge === next) return;
+    clearHighlightedEdge();
+    if (next) {
+      next.classList.add('ode-edge-drop-target');
+      highlightedEdge = next;
+    }
+  };
+
   /**
    * 松手时落在端子上但连接非法才提示（落在空白画布视为取消）。
+   * 从输入端口拖到信号线上时，取该线原源端作为新连线源端形成分支（库中无合法 handle 的落点）；
    * 方向不匹配时库可能不填 state.toHandle（例如拖到 src 型 handle），
    * 因而用 elementFromPoint 兜底判断指针下方是否确为端口 handle。
    * 改接拖拽期间先由 onConnectEnd 记录，再交给 onReconnectEnd 决定，避免同一次拖放提示两次。
    */
   const handleConnectEnd: OnConnectEnd = (event, state) => {
+    const fromTarget = connectFromTarget;
+    connectFromTarget = undefined;
+    clearHighlightedEdge();
     if (reconnecting) return;
     if (state === handledConnectionState) return;
     handledConnectionState = state;
+    const point = clientPointOf(event);
+    if (point && fromTarget && state.isValid !== true) {
+      const edgeEl = edgeElementAt(point);
+      if (edgeEl) {
+        const connection = resolveConnectionFromEdgeDrop(
+          latestCanvas,
+          edgeEl.getAttribute('data-id') ?? '',
+          fromTarget,
+        );
+        if (connection) {
+          onEvent({ type: 'connect', connection });
+          return;
+        }
+        notify(rejectionNoticeForHandle({ nodeId: fromTarget.nodeId, id: fromTarget.handleId }));
+        return;
+      }
+    }
     if (isRejectedHandleDrop(state)) {
       notify(rejectionNoticeForHandle(state.toHandle));
       return;
     }
     if (state.isValid === false) {
-      const point = clientPointOf(event);
       const element =
         point && typeof document !== 'undefined'
           ? document.elementFromPoint(point.x, point.y)
@@ -1183,6 +1278,8 @@ export function createFlowBridge(
     (_event, edge) => {
       reconnecting = true;
       reconnectingEdgeId = edge.id;
+      connectFromTarget = undefined;
+      clearHighlightedEdge();
     };
 
   const handleReconnect: OnReconnect<FlowEdge> = (oldEdge, connection) => {
@@ -1418,6 +1515,7 @@ export function createFlowBridge(
         onNodesChange: handleNodesChange,
         onEdgesChange: handleEdgesChange,
         onConnect: handleConnect,
+        onConnectStart: handleConnectStart,
         onConnectEnd: handleConnectEnd,
         onReconnect: handleReconnect,
         onReconnectStart: handleReconnectStart,
@@ -1783,6 +1881,9 @@ export function createFlowBridge(
       updateBoxGesture(event);
       return;
     }
+    if (connectFromTarget) {
+      updateEdgeDropHighlight({ x: event.clientX, y: event.clientY });
+    }
     const gesture = rightGesture;
     if (!gesture) return;
     if (!gesture.moved) {
@@ -1868,6 +1969,8 @@ export function createFlowBridge(
     suppressContextUntil = 0;
     suppressPaneClickUntil = 0;
     clearHighlightedHandle();
+    clearHighlightedEdge();
+    connectFromTarget = undefined;
     removeConnectPreview();
     removeSelectionBox();
     rightGesture = undefined;

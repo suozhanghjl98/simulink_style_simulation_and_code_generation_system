@@ -322,6 +322,11 @@
         background: #2f6fd6;
         box-shadow: 0 0 0 4px rgba(75, 131, 214, .32);
       }
+      /* 从输入端口拖到信号线时可分支落点的高亮 */
+      .react-flow__edge.ode-edge-drop-target .react-flow__edge-path {
+        stroke: #2f6fd6;
+        stroke-width: 2.8;
+      }
       /* Signal Write / Signal Read：双线边框矩形（高度同薄型 1.5 格）。
          双线边框由内缩伪元素绘制、模块盒自身 border 为 0，
          避免 3px 边框把按锚点绝对定位的端口三角与端口标签挤离格点 */

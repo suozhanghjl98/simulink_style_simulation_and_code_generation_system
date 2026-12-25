@@ -35,6 +35,7 @@ import {
   flowEventsFromNodeChanges,
   isTargetPortOccupied,
   isValidFlowConnection,
+  resolveConnectionFromEdgeDrop,
   toFlowEdges,
   toFlowNodes,
   type CanvasSelection,
@@ -671,6 +672,22 @@ describe('T17 改接 / coalesce 透传 / 聚焦标记 / 桥接', () => {
     // 改接 l1 本身时排除原线即合法
     expect(isValidFlowConnection(canvas, second, 'l1')).toBe(true);
     expect(isTargetPortOccupied(canvas, second, 'l1')).toBe(false);
+  });
+
+  it('从输入端口拖到信号线：以该线原源端为源形成分支，目标端口已占用则拒绝', () => {
+    const canvas = selectCanvasModel(makeDocument().semantic, undefined, registry);
+    // l1: b1.y -> b2.u；从 b3.u 拖到 l1 上应连到 b1.y
+    expect(resolveConnectionFromEdgeDrop(canvas, 'l1', { nodeId: 'b3', handleId: 'u' })).toEqual({
+      source: 'b1',
+      sourceHandle: 'y',
+      target: 'b3',
+      targetHandle: 'u',
+    });
+    // b2.u 已由 l1 驱动（单驱动），不得再分支到该端口
+    expect(resolveConnectionFromEdgeDrop(canvas, 'l1', { nodeId: 'b2', handleId: 'u' })).toBeUndefined();
+    // 不存在的线 / 不存在的输入端口
+    expect(resolveConnectionFromEdgeDrop(canvas, 'missing', { nodeId: 'b3', handleId: 'u' })).toBeUndefined();
+    expect(resolveConnectionFromEdgeDrop(canvas, 'l1', { nodeId: 'b3', handleId: 'y' })).toBeUndefined();
   });
 
   it('headless FlowBridge：toFlowPosition 安全返回 undefined，聚焦/更新/销毁静默', () => {
