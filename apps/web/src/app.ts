@@ -1631,6 +1631,7 @@ export function createAppServices(
     resetSelectionForProject();
     const normalized = materializeLoadedViewNodes(next);
     store.reset(normalized);
+    runPanel.syncSolverConfig(normalized.semantic.config?.solver);
     adapter.render(normalized);
     currentProjectFile = handle;
     const boundName = handle?.name ?? filename;

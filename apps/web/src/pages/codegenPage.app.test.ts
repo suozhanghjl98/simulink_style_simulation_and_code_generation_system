@@ -9,6 +9,7 @@ import type { ModelDocument } from '@ode/contracts';
 import { createEditorAdapter } from '../adapter';
 import { createApp, type AppServices } from '../app';
 import { createAppStore, selectionStore } from '../store';
+import { parseProjectByFormat } from '../projectFile';
 import { MockRuntimeServer } from '../ui/controls/mockRuntimeServer';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -311,6 +312,55 @@ describe('代码生成页', () => {
       expect(q('[data-testid="codegen-diagnostics"]')).not.toBeNull();
       expect(page?.style.gridTemplateColumns).toContain('520px');
     } finally {
+      await act(async () => {
+        app.dispose();
+      });
+    }
+  });
+
+  it('代码生成设置随工程保存与重新加载往返保留', async () => {
+    const doc = makeDocument();
+    const { app, q } = await mountApp(doc);
+    const captured: { blob?: Blob } = {};
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: (blob: Blob) => {
+        captured.blob = blob;
+        return 'blob:fake-codegen-url';
+      },
+    });
+    try {
+      await click(q('[data-testid="codegen-target-Subsystem-1"]'));
+      await setSelectValue(q<HTMLSelectElement>('[data-testid="codegen-default-int"]'), 'int16');
+      await setSelectValue(q<HTMLSelectElement>('[data-testid="codegen-default-float"]'), 'float32');
+      expect(app.store.getDocument().semantic.config.codegen).toEqual({
+        targets: ['Subsystem-1'],
+        defaultInt: 'int16',
+        defaultFloat: 'float32',
+      });
+
+      expect(app.saveProjectAs('代码生成工程.odem')).toBe(true);
+      const parsed = parseProjectByFormat(await captured.blob!.text());
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.document.semantic.config.codegen).toEqual({
+        targets: ['Subsystem-1'],
+        defaultInt: 'int16',
+        defaultFloat: 'float32',
+      });
+
+      await act(async () => {
+        app.loadProject(parsed.document);
+        app.route.set('codegen');
+      });
+      expect((q<HTMLInputElement>('[data-testid="codegen-target-Subsystem-1"]'))?.checked).toBe(true);
+      expect(q<HTMLSelectElement>('[data-testid="codegen-default-int"]')?.value).toBe('int16');
+      expect(q<HTMLSelectElement>('[data-testid="codegen-default-float"]')?.value).toBe('float32');
+    } finally {
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
       await act(async () => {
         app.dispose();
       });

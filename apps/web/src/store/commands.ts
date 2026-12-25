@@ -1460,6 +1460,10 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         // 界面不再手工设置 h：未携带 h/step 时清除旧值，让编译器按离散模块自动推导
         if (!Object.prototype.hasOwnProperty.call(patch, 'h')) delete next.h;
         if (!Object.prototype.hasOwnProperty.call(patch, 'step')) delete next.step;
+        // 停止时间清空时显式下发 stop: undefined，删除旧值而非保留
+        if (Object.prototype.hasOwnProperty.call(patch, 'stop') && patch.stop === undefined) {
+          delete next.stop;
+        }
         draft.semantic.config.solver = next;
         break;
       }

@@ -14,6 +14,8 @@ import type { RunController } from './runController';
 export interface RunControlPanel {
   readonly element: HTMLElement;
   readonly status: HTMLElement;
+  /** 文档整体替换（加载/新建工程）后同步求解器设置与停止时间控件 */
+  syncSolverConfig(solver?: Partial<SolverConfig>): void;
   dispose(): void;
 }
 
@@ -68,20 +70,22 @@ export function createRunControlPanel(
   bar.className = 'run-grid run-grid--actions';
 
   /* ----------------------------- 求解器设置 ----------------------------- */
-  const initial: SolverConfig = {
-    type: options.initialSolver?.type ?? 'odeN',
-    ...(options.initialSolver?.stop !== undefined ? { stop: options.initialSolver.stop } : {}),
-    ...(options.initialSolver?.absTol !== undefined
-      ? { absTol: options.initialSolver.absTol }
-      : options.initialSolver?.tolerance !== undefined
-        ? { absTol: options.initialSolver.tolerance }
+  const solverFromPartial = (solver?: Partial<SolverConfig>): SolverConfig => ({
+    type: solver?.type ?? 'odeN',
+    ...(solver?.stop !== undefined ? { stop: solver.stop } : {}),
+    ...(solver?.absTol !== undefined
+      ? { absTol: solver.absTol }
+      : solver?.tolerance !== undefined
+        ? { absTol: solver.tolerance }
         : { absTol: 1e-6 }),
-    relTol: options.initialSolver?.relTol ?? 1e-3,
-    minStep: options.initialSolver?.minStep ?? 1e-6,
-    maxStep: options.initialSolver?.maxStep ?? 0.01,
-    adaptiveRollback: options.initialSolver?.adaptiveRollback ?? true,
-    ...(options.initialSolver?.order !== undefined ? { order: options.initialSolver.order } : {}),
-  };
+    relTol: solver?.relTol ?? 1e-3,
+    minStep: solver?.minStep ?? 1e-6,
+    maxStep: solver?.maxStep ?? 0.01,
+    adaptiveRollback: solver?.adaptiveRollback ?? true,
+    ...(solver?.order !== undefined ? { order: solver.order } : {}),
+    ...(solver?.precisionMode !== undefined ? { precisionMode: solver.precisionMode } : {}),
+  });
+  const initial = solverFromPartial(options.initialSolver);
 
   const solverBox = doc.createElement('div');
   solverBox.setAttribute('data-testid', 'solver-settings');
@@ -184,10 +188,16 @@ export function createRunControlPanel(
       status.textContent = message;
       options.onDiagnostic?.(makeDiagnostic('E_PARAM', message, pointer));
     };
+    const rawStop = stopInput.value.trim();
+    const stop = rawStop === '' ? undefined : Number(rawStop);
+    if (stop !== undefined && (!Number.isFinite(stop) || stop <= 0)) {
+      return reject('停止时间必须是有限正数', '/solverConfig/stop');
+    }
     // h 由编译器按离散模块最小采样周期自动推导，界面不再手工设置
     const next: SolverConfig = {
+      ...(lastSolver.precisionMode !== undefined ? { precisionMode: lastSolver.precisionMode } : {}),
       type,
-      ...(lastSolver.stop !== undefined ? { stop: lastSolver.stop } : {}),
+      ...(stop === undefined ? { stop: undefined } : { stop }),
     };
     if (usesTolerances(type)) {
       const absTol = Number(absInput.value);
@@ -236,6 +246,40 @@ export function createRunControlPanel(
   }
   stopLabel.appendChild(stopInput);
   bar.appendChild(stopLabel);
+
+  // 停止时间属于求解器配置：输入变化即写回语义文档，保存工程时不会丢失
+  stopInput.addEventListener('change', () => {
+    const raw = stopInput.value.trim();
+    const stop = raw === '' ? undefined : Number(raw);
+    if (stop !== undefined && (!Number.isFinite(stop) || stop <= 0)) {
+      status.textContent = '停止时间必须是有限正数';
+      options.onDiagnostic?.(makeDiagnostic('E_PARAM', '停止时间必须是有限正数', '/stop'));
+      return;
+    }
+    lastSolver = {
+      ...lastSolver,
+      ...(stop === undefined ? { stop: undefined } : { stop }),
+    };
+    options.onSolverConfigChange?.(lastSolver);
+  });
+
+  /** 加载 / 新建工程替换文档后，把面板控件同步到新文档的求解器配置 */
+  const syncSolverConfig = (solver?: Partial<SolverConfig>): void => {
+    const next = solverFromPartial(solver);
+    if (!types.includes(next.type)) types.unshift(next.type);
+    solverSelect.value = next.type;
+    absInput.value = String(next.absTol);
+    relInput.value = String(next.relTol);
+    minInput.value = String(next.minStep);
+    maxInput.value = String(next.maxStep);
+    orderInput.value = String(next.order ?? 4);
+    rollbackSelect.value = next.adaptiveRollback === false ? 'false' : 'true';
+    stopInput.value =
+      next.stop !== undefined && Number.isFinite(next.stop) && next.stop > 0 ? String(next.stop) : '';
+    applySolverFieldState(next.type);
+    lastSolver = next;
+    status.textContent = 'idle';
+  };
 
   for (const { action, cmd, label } of BUTTONS) {
     const button = doc.createElement('button');
@@ -383,6 +427,7 @@ export function createRunControlPanel(
   return {
     element,
     status,
+    syncSolverConfig,
     dispose() {
       element.replaceChildren();
     },

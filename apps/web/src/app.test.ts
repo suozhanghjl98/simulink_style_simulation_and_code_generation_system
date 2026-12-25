@@ -20,7 +20,7 @@ import {
 } from './adapter';
 import { createAppStore, emptyModelDocument, selectionStore } from './store';
 import { createApp, createAppServices, type AppServices } from './app';
-import { serializeProject } from './projectFile';
+import { parseProjectByFormat, serializeProject } from './projectFile';
 import { canonicalize, serializeOdem } from './projectFormat';
 import { PALETTE_DND_MIME } from './ui/palette';
 import type { AckResult } from './ui/controls';
@@ -1896,6 +1896,76 @@ describe('工程保存与加载', () => {
       else Reflect.deleteProperty(URL, 'createObjectURL');
       if (hadRevoke) Object.defineProperty(URL, 'revokeObjectURL', hadRevoke);
       else Reflect.deleteProperty(URL, 'revokeObjectURL');
+      await dispose();
+    }
+  });
+
+  it('仿真设置写入语义文档并随 .odem 保存与加载往返保留', async () => {
+    const { app, dispose } = await mountApp({
+      store: createAppStore(loadedProjectDocument()),
+    });
+    const captured: { blob?: Blob } = {};
+    const hadCreate = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: (blob: Blob) => {
+        captured.blob = blob;
+        return 'blob:fake-solver-url';
+      },
+    });
+    try {
+      const stopInput = app.runPanel.element.querySelector(
+        '[data-testid="stop-time"]',
+      ) as HTMLInputElement;
+      const solverSelect = app.runPanel.element.querySelector(
+        '[data-testid="solver-type"]',
+      ) as HTMLSelectElement;
+      expect(stopInput.value).toBe('1');
+
+      await act(async () => {
+        stopInput.value = '4.5';
+        stopInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(app.store.getDocument().semantic.config.solver.stop).toBe(4.5);
+
+      await act(async () => {
+        solverSelect.value = 'ode45';
+        solverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      expect(app.store.getDocument().semantic.config.solver).toMatchObject({
+        type: 'ode45',
+        stop: 4.5,
+      });
+
+      expect(app.saveProjectAs('仿真设置.odem')).toBe(true);
+      const parsed = parseProjectByFormat(await captured.blob!.text());
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect(parsed.document.semantic.config.solver).toMatchObject({ type: 'ode45', stop: 4.5 });
+      }
+
+      // 加载另一工程后，运行面板仿真设置必须同步为新文档，保存不回写旧值
+      const other = loadedProjectDocument();
+      other.semantic.config.solver = { type: 'ode23', stop: 0.75, absTol: 1e-5, relTol: 1e-4 };
+      await act(async () => {
+        app.loadProject(other);
+      });
+      expect(
+        (app.runPanel.element.querySelector('[data-testid="stop-time"]') as HTMLInputElement).value,
+      ).toBe('0.75');
+      expect(
+        (app.runPanel.element.querySelector('[data-testid="solver-type"]') as HTMLSelectElement).value,
+      ).toBe('ode23');
+      expect(app.saveProjectAs('再次保存.odem')).toBe(true);
+      const reparsed = parseProjectByFormat(await captured.blob!.text());
+      expect(reparsed.ok).toBe(true);
+      if (reparsed.ok) {
+        expect(reparsed.document.semantic.config.solver).toMatchObject({ type: 'ode23', stop: 0.75 });
+      }
+    } finally {
+      if (hadCreate) Object.defineProperty(URL, 'createObjectURL', hadCreate);
+      else Reflect.deleteProperty(URL, 'createObjectURL');
       await dispose();
     }
   });

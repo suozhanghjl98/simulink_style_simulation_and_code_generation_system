@@ -276,4 +276,35 @@ describe('createRunControlPanel', () => {
     expect(changes.at(-1)?.adaptiveRollback).toBeUndefined();
     panel.dispose();
   });
+
+  it('停止时间随求解器设置回调持久化，清空时下发 undefined，且保留未展示的 precisionMode', () => {
+    const changes: SolverConfig[] = [];
+    const diagnostics: Diagnostic[] = [];
+    const panel = createRunControlPanel(controller, {
+      initialSolver: { type: 'ode45', stop: 1, precisionMode: 'fast' },
+      onSolverConfigChange: (config) => changes.push(config),
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    document.body.appendChild(panel.element);
+    const q = (id: string): HTMLInputElement | HTMLSelectElement =>
+      panel.element.querySelector(`[data-testid="${id}"]`) as HTMLInputElement | HTMLSelectElement;
+
+    q('stop-time').value = '3.5';
+    q('stop-time').dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode45', stop: 3.5, precisionMode: 'fast' });
+
+    q('solver-type').value = 'ode23';
+    q('solver-type').dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode23', stop: 3.5, precisionMode: 'fast' });
+
+    q('stop-time').value = '';
+    q('stop-time').dispatchEvent(new Event('change'));
+    expect(changes.at(-1)).toMatchObject({ type: 'ode23', stop: undefined, precisionMode: 'fast' });
+
+    q('stop-time').value = '-2';
+    q('stop-time').dispatchEvent(new Event('change'));
+    expect(diagnostics.at(-1)?.code).toBe('E_PARAM');
+    expect(changes).toHaveLength(3);
+    panel.dispose();
+  });
 });
