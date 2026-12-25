@@ -7,6 +7,7 @@ import type { Command, ModelDocument } from '@ode/contracts';
 import {
   INPORT_OUTPUT_PORT,
   OUTPORT_INPUT_PORT,
+  orderedPortLabelIds,
   subsystemPorts,
 } from '../../../../packages/blockspecs/src/blockPorts';
 import { blockRegistry, reorderPortLabels } from '../../../../packages/blockspecs/src/index';
@@ -443,6 +444,105 @@ describe('set-port-label：端口标签改名（原子更新父级连线）', ()
     const doc = store.getDocument();
     expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'beta' && l.to.block === 'dst')).toBe(true);
     expect(doc.semantic.lines.some((l) => l.from.port === 'out1')).toBe(false);
+  });
+
+  it('复制输出标签分配唯一端口名；重命名副本不改动父级连线', () => {
+    const store = createAppStore(packedDoc());
+    const doc0 = store.getDocument();
+    const outLabel = doc0.semantic.subsystems!.d1.blocks.find((b) => b.type === 'Outport')!;
+    const dupId = 'Outport-2';
+    store.dispatch({
+      kind: 'duplicate-blocks',
+      target: 'both',
+      scope: 'd1',
+      payload: { blocks: [{ id: dupId, sourceId: outLabel.id, node: { x: 400, y: 40 } }], lines: [] },
+    });
+    let doc = store.getDocument();
+    expect(doc.semantic.subsystems!.d1.blocks.find((b) => b.id === dupId)?.params.name).toBe('out1_1');
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'out1')).toBe(true);
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'out1_1')).toBe(false);
+
+    store.dispatch({
+      kind: 'set-port-label',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { blockId: dupId, name: 'u2' },
+    });
+    doc = store.getDocument();
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'out1' && l.to.block === 'dst')).toBe(true);
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'u2')).toBe(false);
+    expect(store.getHistory().undo.at(-1)?.cmd.kind).toBe('set-port-label');
+  });
+
+  it('复制输入输出标签后排在同向端口最后，保持既有显示顺序且一步撤销', () => {
+    const base = baseDoc();
+    base.semantic.subsystems = {
+      d1: {
+        blocks: [
+          { id: 'ctrl_in_r', type: 'Inport', params: { name: 'r' } },
+          { id: 'ctrl_in_y', type: 'Inport', params: { name: 'y' } },
+          { id: 'ctrl_out_u', type: 'Outport', params: { name: 'u', order: 1 } },
+          { id: 'ctrl_out_I', type: 'Outport', params: { name: 'I', order: 2 } },
+        ],
+        lines: [],
+      },
+    };
+    base.view = {
+      ...base.view,
+      subsystems: {
+        d1: {
+          nodes: [
+            { id: 'ctrl_in_r', x: 40, y: 40 },
+            { id: 'ctrl_in_y', x: 40, y: 120 },
+            { id: 'ctrl_out_u', x: 40, y: 200 },
+            { id: 'ctrl_out_I', x: 40, y: 280 },
+          ],
+          edges: [],
+        },
+      },
+    };
+    const store = createAppStore(base);
+    store.dispatch({
+      kind: 'duplicate-blocks',
+      target: 'both',
+      scope: 'd1',
+      payload: {
+        blocks: [
+          { id: 'Inport-1', sourceId: 'ctrl_in_r', node: { x: 200, y: 40 } },
+          { id: 'Outport-1', sourceId: 'ctrl_out_u', node: { x: 200, y: 200 } },
+          { id: 'Outport-2', sourceId: 'ctrl_out_u', node: { x: 200, y: 280 } },
+        ],
+        lines: [],
+      },
+    });
+    const def = store.getDocument().semantic.subsystems!.d1;
+    expect(orderedPortLabelIds(def, 'Inport')).toEqual(['ctrl_in_r', 'ctrl_in_y', 'Inport-1']);
+    expect(orderedPortLabelIds(def, 'Outport')).toEqual([
+      'ctrl_out_u',
+      'ctrl_out_I',
+      'Outport-1',
+      'Outport-2',
+    ]);
+    expect(def.blocks.find((b) => b.id === 'Outport-1')?.params.order).toBe(3);
+    expect(def.blocks.find((b) => b.id === 'Outport-2')?.params.order).toBe(4);
+    store.undo();
+    expect(store.getDocument()).toEqual(base);
+  });
+
+  it('历史同名端口下改名其中一个时保留父级连线（旧名仍被其它标签承接）', () => {
+    const doc0 = structuredClone(packedDoc());
+    const outLabel = doc0.semantic.subsystems!.d1.blocks.find((b) => b.type === 'Outport')!;
+    doc0.semantic.subsystems!.d1.blocks.push({ ...structuredClone(outLabel), id: 'dup_out' });
+    const store = createAppStore(doc0);
+    store.dispatch({
+      kind: 'set-port-label',
+      target: 'semantic',
+      scope: 'd1',
+      payload: { blockId: 'dup_out', name: 'u2' },
+    });
+    const doc = store.getDocument();
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'out1' && l.to.block === 'dst')).toBe(true);
+    expect(doc.semantic.lines.some((l) => l.from.block === 'sub1' && l.from.port === 'u2')).toBe(false);
   });
 });
 

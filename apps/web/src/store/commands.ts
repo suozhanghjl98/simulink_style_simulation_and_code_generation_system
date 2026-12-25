@@ -28,6 +28,7 @@ import {
   INPORT_OUTPUT_PORT,
   OUTPORT_INPUT_PORT,
   isStructuralBlockType,
+  orderedPortLabelIds,
   portLabelName,
   resolveBlockPorts,
   subsystemEnableSpec,
@@ -893,6 +894,7 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         const rawBlocks = asArray(payload.blocks);
         const semanticRec = writableRecord(draft.semantic);
         const created = new Set<string>();
+        const createdLabels: Array<{ id: string; type: 'Inport' | 'Outport' }> = [];
         // 视图惰性 ensure：全部候选都被跳过时不触碰 view（不产生 annotations 等空 patch）
         let viewRef: WritableView | undefined;
         const peekView = (): View | undefined =>
@@ -912,6 +914,23 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           const source = scope.blocks.find((block) => block.id === sourceId);
           if (!source) continue;
           const params = cloneValue(isRecordLike(source.params) ? source.params : {});
+          // 接口标签复制后必须保持定义内端口名唯一（输入输出合计），否则父级端口与连线冲突
+          if (String(source.type) === 'Inport' || String(source.type) === 'Outport') {
+            const base =
+              portLabelName(source as unknown as SemanticBlock) ||
+              (String(source.type) === 'Inport' ? 'in' : 'out');
+            const usedNames = new Set<string>();
+            for (const block of scope.blocks) {
+              if (block.type !== 'Inport' && block.type !== 'Outport') continue;
+              usedNames.add(portLabelName(block as unknown as SemanticBlock));
+            }
+            let suffix = 1;
+            let unique = base;
+            while (usedNames.has(unique)) unique = `${base}_${String(suffix++)}`;
+            params.name = unique;
+            // 位次由下方统一重排写入同向最后一位
+            delete params.order;
+          }
           if (String(source.type) === 'Subsystem') {
             const oldDefId = typeof params.definition === 'string' ? params.definition : '';
             const defsAny = semanticRec.subsystems;
@@ -939,6 +958,9 @@ export function commandRecipe(cmd: Command): CommandRecipe {
             params: params as BlockDraft['params'],
           });
           created.add(newId);
+          if (source.type === 'Inport' || source.type === 'Outport') {
+            createdLabels.push({ id: newId, type: source.type });
+          }
           const w = asNumber(node.w);
           const h = asNumber(node.h);
           const label = stringField(node, 'label');
@@ -964,6 +986,20 @@ export function commandRecipe(cmd: Command): CommandRecipe {
           });
         }
         if (created.size === 0) break;
+        // 复制出的接口标签按复制顺序固定排在同向端口最后：既有标签保持当前显示顺序，整体稠密写入 1..N
+        for (const type of ['Inport', 'Outport'] as const) {
+          const labels = createdLabels.filter((label) => label.type === type);
+          if (labels.length === 0) continue;
+          const defLike = { blocks: scope.blocks } as unknown as SubsystemDef;
+          const ordered = orderedPortLabelIds(defLike, type).filter((id) => !created.has(id));
+          for (const label of labels) ordered.push(label.id);
+          ordered.forEach((id, index) => {
+            const target = scope.blocks.find((block) => block.id === id);
+            if (target && (target.type === 'Inport' || target.type === 'Outport')) {
+              writableRecord(target.params).order = index + 1;
+            }
+          });
+        }
         const targetView = viewRef ?? scope.view();
         const usedLineIds = new Set<string>();
         for (const line of scope.lines) usedLineIds.add(line.id);
@@ -1548,8 +1584,15 @@ export function commandRecipe(cmd: Command): CommandRecipe {
         const oldName = typeof targetParams.name === 'string' ? targetParams.name.trim() : '';
         if (oldName === nextName && targetParams.name === nextName) break;
         targetParams.name = nextName;
-        // 原子更新父级实例上引用旧端口名的连线
-        if (oldName !== '' && oldName !== nextName) {
+        // 原子更新父级实例上引用旧端口名的连线；旧名仍被其它标签占用时说明另有同名端口承接，不改动父级
+        const oldNameStillUsed =
+          oldName !== '' &&
+          def.blocks.some((block) => {
+            if (!block || block.id === blockId) return false;
+            if (block.type !== 'Inport' && block.type !== 'Outport') return false;
+            return portLabelName(block as unknown as SemanticBlock) === oldName;
+          });
+        if (oldName !== '' && oldName !== nextName && !oldNameStillUsed) {
           for (const { scope: parent, instance } of instancesOfDefinition(draft, defId)) {
             if (parent.defId === defId) continue;
             for (const line of parent.lines) {
