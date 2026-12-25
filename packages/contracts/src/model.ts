@@ -51,8 +51,11 @@ export interface ModelDocument {
 
 /** 全局参数声明：编译期常量，支持 defaultInt/defaultFloat 缺省类型别名 */
 export interface ParameterDecl {
-  value: number;
+  /** 行主序 JSON 数组：number[] → vec[N]，number[][] → mat[R,C]；缺省数组形状为 scalar */
+  value: number | number[] | number[][];
   type: DtypeChoice;
+  /** ShapeSpec 字符串；可选，缺省由数组嵌套层次推导 */
+  shape?: string;
   /** v1 恒为编译期常量（false）；被采样周期引用的参数必须为 false */
   tunable?: boolean;
 }
@@ -149,7 +152,13 @@ export interface GuardDecl {
   /** 禁用/初始输出值；默认 0 */
   initialOutput: number;
   /** 该实例 Outport 名 → 展平后作为该端口信号源的端点（供 disabledOutput='reset' 写回） */
-  outportSources: Array<{ name: string; source: PortRef; initialOutput: number }>;
+  outportSources: Array<{
+    name: string;
+    source: PortRef;
+    initialOutput: number;
+    /** 逐端口禁用步输出策略；缺省继承 GuardDecl.disabledOutput */
+    disabledOutput?: 'hold' | 'reset';
+  }>;
 }
 
 export interface SubsystemDef {
@@ -187,6 +196,8 @@ export interface Line {
   to: PortRef;
   type?: ValueType;
   dimension?: number;
+  /** ShapeSpec 字符串；缺省 = scalar（历史 dimension/type 语义不变） */
+  shape?: string;
   signal?: string;
   /** 守卫键；缺省即无条件 */
   guard?: GuardKey;
@@ -204,7 +215,9 @@ export interface InputDecl {
   name: string;
   type: ValueType;
   dimension?: number;
-  default?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
+  default?: number | number[];
   tunable?: boolean;
   /** 组件代码生成时的标量数据类型（整模型仿真可缺省） */
   dtype?: DtypeChoice;
@@ -214,6 +227,8 @@ export interface OutputDecl {
   name: string;
   type?: ValueType;
   dimension?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
   slot?: number;
   /** 组件代码生成时的标量数据类型（整模型仿真可缺省；可为 defaultFloat/defaultInt） */
   dtype?: DtypeChoice;

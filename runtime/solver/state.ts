@@ -8,6 +8,7 @@
  * `snapshotOf` 返回防御性副本（普通 number[]，符合冻结 `StateSnapshot`），
  * 保证注入的 `ComputePlanEval` 无状态、无法反向污染求解器状态。
  */
+import { shapeSize } from '@ode/contracts';
 import type {
   ExecutablePlan,
   GuardDecl,
@@ -22,17 +23,74 @@ export type StateGroup = 'continuous' | 'discrete' | 'zoh';
 
 export const STATE_GROUPS: readonly StateGroup[] = ['continuous', 'discrete', 'zoh'];
 
+/** 布局条目的跨度长度：size 优先，其次由 shape 推导，缺省 1（标量） */
+export function spanSize(entry: Pick<StateLayoutEntry, 'size' | 'shape'>): number {
+  if (typeof entry.size === 'number' && Number.isInteger(entry.size) && entry.size >= 1) {
+    return entry.size;
+  }
+  if (typeof entry.shape === 'string' && entry.shape !== 'scalar') {
+    try {
+      const derived = shapeSize(entry.shape);
+      if (Number.isInteger(derived) && derived >= 1) return derived;
+    } catch {
+      // 非法 ShapeSpec 时退回标量长度，避免运行时崩溃
+    }
+  }
+  return 1;
+}
+
+/** 条目在所属分组内占用的连续标量下标区间 [index, index + size) */
+export function spanOf(entry: Pick<StateLayoutEntry, 'index' | 'size' | 'shape'>): [number, number] {
+  const begin = Number.isInteger(entry.index) ? entry.index : 0;
+  return [begin, begin + spanSize(entry)];
+}
+
+/** 按 ShapeSpec 字符串求跨度长度；缺省或非法均按 1 处理 */
+export function shapeSpanSize(shape: string | undefined): number {
+  return spanSize({ shape });
+}
+
+/** 由 GuardStateReset 读取第 k 个元素的重置值 */
+export function resetValueAt(reset: GuardStateReset, k: number): number {
+  if (Array.isArray(reset.values)) {
+    const fromValues = reset.values[k];
+    if (typeof fromValues === 'number') return fromValues;
+  }
+  if (Array.isArray(reset.value)) {
+    const fromArray = reset.value[k];
+    if (typeof fromArray === 'number') return fromArray;
+  } else if (k === 0) {
+    return reset.value;
+  }
+  return 0;
+}
+
+/** GuardStateReset 的跨度长度（标量重置恒为 1） */
+export function resetSpanSize(reset: GuardStateReset): number {
+  if (typeof reset.size === 'number' && Number.isInteger(reset.size) && reset.size >= 1) {
+    return reset.size;
+  }
+  if (Array.isArray(reset.values) && reset.values.length >= 1) return reset.values.length;
+  if (Array.isArray(reset.value) && reset.value.length >= 1) return reset.value.length;
+  return 1;
+}
+
 /* --------------------------- Guard 运行时扩展 --------------------------- */
 /* 复用 §3.0 契约类型，仅在 SolverState / StateSnapshot 上附加可选活动位 */
 
 export type { GuardKey } from '@ode/contracts';
 export type GuardDeclLike = GuardDecl;
 
-/** 激活重置的目标：状态分组内下标 + 初值 + 对应的固定源槽位（如有） */
+/** 激活重置的目标：状态分组内下标 + 初值（首元素/数组）+ 对应的固定源槽位（如有） */
 export interface GuardStateReset {
   group: StateGroup;
   index: number;
-  value: number;
+  /** 首元素；标量重置兼容既有读取，向量重置亦保留首元素以便诊断 */
+  value: number | number[];
+  /** 整段行主序初值；仅跨度 > 1 时附带 */
+  values?: number[];
+  /** 跨度长度；仅跨度 > 1 时附带 */
+  size?: number;
   slot?: number;
 }
 
@@ -41,6 +99,8 @@ export interface GuardedStateSnapshot extends StateSnapshot {
   guardPrevActive?: Readonly<Record<GuardKey, boolean>>;
   /** 上一步离散槽位向量；禁用步跳过受控节点时以此实现 v[] 自然 hold */
   guardPrevSlots?: Readonly<number[]>;
+  /** 各守卫 Outport 的独立输出保持值（与内部状态完全分离） */
+  guardHold?: Readonly<Record<GuardKey, readonly number[]>>;
 }
 
 /** 由纯函数 eval 通过非枚举属性附带在槽位向量上的单步元数据 */
@@ -48,6 +108,8 @@ export interface GuardSlotMeta {
   guardActive?: Readonly<Record<GuardKey, boolean>>;
   guardResets?: readonly GuardStateReset[];
   guardDiagnostics?: readonly string[];
+  /** 本步计算后的各守卫 Outport 保持值（由调用方提交到 SolverState） */
+  guardHold?: Readonly<Record<GuardKey, readonly number[]>>;
 }
 
 /** 读取 eval 返回的槽位向量上附带的 guard 元数据（无 guard 时返回 undefined） */
@@ -97,19 +159,27 @@ function startsWithSegment(text: string, prefix: string): boolean {
   return next === '/' || next === ':' || next === '.' || next === '\u0000';
 }
 
-/** 将激活重置写回求解器状态（不触及 prevActive） */
+/** 将激活重置写回求解器状态（按跨度整段写回，不触及 prevActive） */
 export function applyGuardResets(state: SolverState, resets: readonly GuardStateReset[]): void {
   for (const reset of resets) {
     const group = state[reset.group];
-    if (reset.index >= 0 && reset.index < group.length) group[reset.index] = reset.value;
+    const size = resetSpanSize(reset);
+    for (let k = 0; k < size; k += 1) {
+      const index = reset.index + k;
+      if (index >= 0 && index < group.length) group[index] = resetValueAt(reset, k);
+    }
   }
 }
 
-/** 布局条目 + 所属分组；`index` 为紧凑化后的组内下标 */
+/** 布局条目 + 所属分组；`index` 为紧凑化后的组内起始下标，`size` 为跨度长度 */
 export interface StateEntry extends StateLayoutEntry {
   group: StateGroup;
   /** 契约中声明的下标（紧凑化前，便于追溯） */
   declaredIndex: number;
+  /** 连续标量元素数（默认 1） */
+  size: number;
+  /** ShapeSpec 字符串（默认 'scalar'） */
+  shape: string;
 }
 
 export interface StateIndex {
@@ -134,11 +204,14 @@ export interface SolverState {
   guardPrevActive?: Record<GuardKey, boolean>;
   /** 上一步离散槽位向量（供 guard 禁用步 hold） */
   guardPrevSlots?: Float64Array;
+  /** 各守卫 Outport 的独立输出保持值（与 continuous/discrete/zoh 三组状态分离） */
+  guardHold?: Record<GuardKey, number[]>;
 }
 
 /**
- * 紧凑化布局：按声明 index 排序（同下标按 id 稳定裁决），再重新编号为 0..len-1。
- * 声明下标中的空洞被压掉，因此三段数组长度恰等于条目数；同 id 跨组重复视为契约错误。
+ * 紧凑化布局：按声明 index 排序（同下标按 id 稳定裁决），再按 span 依次紧凑编号。
+ * 声明下标中的空洞被压掉，因此三段数组长度恰等于各条目 size 之和；
+ * 同 id 跨组重复视为契约错误。标量布局（所有 size 缺省或 1）与旧版逐位一致。
  */
 export function buildStateIndex(layout: StateLayout): StateIndex {
   const byId = new Map<string, StateEntry>();
@@ -154,17 +227,22 @@ export function buildStateIndex(layout: StateLayout): StateIndex {
       if (ai !== bi) return ai - bi;
       return a.id.localeCompare(b.id);
     });
-    groups[group] = sorted.map((entry, index) => {
+    let cursor = 0;
+    groups[group] = sorted.map((entry) => {
       if (seen.has(entry.id)) {
         throw new Error(`stateLayout 出现重复状态 id: ${entry.id}`);
       }
       seen.add(entry.id);
+      const size = spanSize(entry);
       const compact: StateEntry = {
         ...entry,
         group,
-        index,
+        index: cursor,
         declaredIndex: entry.index,
+        size,
+        shape: entry.shape ?? (size === 1 ? 'scalar' : `vec[${size}]`),
       };
+      cursor += size;
       byId.set(entry.id, compact);
       if (entry.slot !== undefined && !bySlot.has(entry.slot)) bySlot.set(entry.slot, compact);
       return compact;
@@ -181,14 +259,71 @@ export function buildStateIndex(layout: StateLayout): StateIndex {
   };
 }
 
-/** 初值解析：优先按状态 id，其次按 blockId，最后为 0 */
-export function initialValueOf(entry: StateEntry, initialValues: InitialValues): number {
-  const byId = entry.id !== undefined ? initialValues[entry.id] : undefined;
-  if (byId !== undefined) return byId;
+function initialRawOf(
+  entry: Pick<StateLayoutEntry, 'id' | 'blockId'>,
+  initialValues: InitialValues,
+): number | number[] | undefined {
+  if (entry.id !== undefined && initialValues[entry.id] !== undefined) return initialValues[entry.id];
   if (entry.blockId !== undefined && initialValues[entry.blockId] !== undefined) {
     return initialValues[entry.blockId];
   }
+  return undefined;
+}
+
+/** 初值解析：优先按状态 id，其次按 blockId，最后为 0；数组取首元素 */
+export function initialValueOf(entry: StateEntry, initialValues: InitialValues): number {
+  const raw = initialRawOf(entry, initialValues);
+  if (typeof raw === 'number') return raw;
+  if (Array.isArray(raw)) return typeof raw[0] === 'number' ? raw[0] : 0;
   return 0;
+}
+
+/** 跨度初值：长度 entry.size 的行主序扁平数组（标量 broadcast，数组不足补 0） */
+export function initialSpanOf(
+  entry: Pick<StateLayoutEntry, 'id' | 'blockId' | 'size' | 'shape'>,
+  initialValues: InitialValues,
+): number[] {
+  const size = spanSize(entry);
+  const result = new Array<number>(size).fill(0);
+  const raw = initialRawOf(entry, initialValues);
+  if (typeof raw === 'number') {
+    result.fill(raw);
+  } else if (Array.isArray(raw)) {
+    const limit = Math.min(size, raw.length);
+    for (let i = 0; i < limit; i += 1) {
+      const value = raw[i];
+      result[i] = typeof value === 'number' ? value : 0;
+    }
+  }
+  return result;
+}
+
+/** 由守卫 Outport 配置构造独立的输出保持寄存器初值（默认 initialOutput=0） */
+export function initialGuardHoldOf(
+  plan: ExecutablePlan,
+): Record<GuardKey, number[]> | undefined {
+  const guards = (plan as ExecutablePlan & { guards?: readonly GuardDeclLike[] }).guards;
+  if (!guards || guards.length === 0) return undefined;
+  const bindings = (plan as ExecutablePlan & {
+    guardBindings?: ReadonlyArray<{
+      guard: GuardKey;
+      outportHolds?: ReadonlyArray<{ index: number; name: string; size: number; initialOutput: number }>;
+    }>;
+  }).guardBindings ?? [];
+  const holdsByGuard = new Map(bindings.map((b) => [b.guard, b.outportHolds ?? []]));
+  const result: Record<GuardKey, number[]> = {};
+  for (const decl of guards) {
+    const holds = holdsByGuard.get(decl.guard) ?? [];
+    const values: number[] = [];
+    decl.outportSources.forEach((out, index) => {
+      const match = holds.find((h) => h.index === index) ?? holds[index];
+      const size = match?.size ?? 1;
+      const initial = match?.initialOutput ?? out.initialOutput ?? 0;
+      for (let k = 0; k < size; k += 1) values.push(initial);
+    });
+    result[decl.guard] = values;
+  }
+  return result;
 }
 
 /** 按布局创建状态；`n` 与 `time` 取自 `tick.n` / `tick.h`，保证重复运行逐位一致 */
@@ -199,13 +334,19 @@ export function createSolverState(
 ): SolverState {
   const make = (group: StateGroup): Float64Array => {
     const entries = index.groups[group];
-    const values = new Float64Array(entries.length);
-    for (const entry of entries) values[entry.index] = initialValueOf(entry, initialValues);
+    let total = 0;
+    for (const entry of entries) total += entry.size;
+    const values = new Float64Array(total);
+    for (const entry of entries) {
+      const span = initialSpanOf(entry, initialValues);
+      for (let k = 0; k < span.length; k += 1) values[entry.index + k] = span[k];
+    }
     return values;
   };
   const n = plan.tick?.n ?? plan.tickTable?.n ?? 0;
   const h = plan.tick?.h ?? plan.tickTable?.h ?? plan.solverConfig.h;
   const guards = (plan as ExecutablePlan & { guards?: readonly GuardDeclLike[] }).guards;
+  const guardHold = initialGuardHoldOf(plan);
   return {
     continuous: make('continuous'),
     discrete: make('discrete'),
@@ -215,6 +356,7 @@ export function createSolverState(
     ...(guards !== undefined && guards.length > 0
       ? { guardPrevActive: Object.fromEntries(guards.map((g) => [g.guard, false])) }
       : {}),
+    ...(guardHold !== undefined ? { guardHold } : {}),
   };
 }
 
@@ -231,6 +373,9 @@ export function snapshotOf(state: SolverState, time: number = state.time): Guard
     ...(state.guardPrevSlots !== undefined
       ? { guardPrevSlots: Array.from(state.guardPrevSlots) }
       : {}),
+    ...(state.guardHold !== undefined
+      ? { guardHold: Object.fromEntries(Object.entries(state.guardHold).map(([g, v]) => [g, [...v]])) }
+      : {}),
   };
 }
 
@@ -246,6 +391,9 @@ export function cloneSolverState(state: SolverState): SolverState {
       : {}),
     ...(state.guardPrevSlots !== undefined
       ? { guardPrevSlots: new Float64Array(state.guardPrevSlots) }
+      : {}),
+    ...(state.guardHold !== undefined
+      ? { guardHold: Object.fromEntries(Object.entries(state.guardHold).map(([g, v]) => [g, [...v]])) }
       : {}),
   };
 }
@@ -266,6 +414,18 @@ export function stateEquals(a: SolverState, b: SolverState): boolean {
     const keys = new Set([...Object.keys(pa), ...Object.keys(pb)]);
     for (const key of keys) if (pa[key] !== pb[key]) return false;
   }
+  const ha = a.guardHold;
+  const hb = b.guardHold;
+  if (ha !== undefined || hb !== undefined) {
+    if (ha === undefined || hb === undefined) return false;
+    const keys = new Set([...Object.keys(ha), ...Object.keys(hb)]);
+    for (const key of keys) {
+      const va = ha[key] ?? [];
+      const vb = hb[key] ?? [];
+      if (va.length !== vb.length) return false;
+      for (let i = 0; i < va.length; i += 1) if (!Object.is(va[i], vb[i])) return false;
+    }
+  }
   return true;
 }
 
@@ -276,6 +436,7 @@ export interface SerializedState {
   time: number;
   n: number;
   guardPrevActive?: Record<GuardKey, boolean>;
+  guardHold?: Record<GuardKey, number[]>;
 }
 
 export function serializeState(state: SolverState): SerializedState {
@@ -288,6 +449,13 @@ export function serializeState(state: SolverState): SerializedState {
     ...(state.guardPrevActive !== undefined
       ? { guardPrevActive: { ...state.guardPrevActive } }
       : {}),
+    ...(state.guardHold !== undefined
+      ? {
+          guardHold: Object.fromEntries(
+            Object.entries(state.guardHold).map(([g, v]) => [g, [...v]]),
+          ),
+        }
+      : {}),
   };
 }
 
@@ -296,14 +464,36 @@ export function stateValueById(state: SolverState, index: StateIndex, id: string
   return entry ? state[entry.group][entry.index] : undefined;
 }
 
+/** 按跨度读取状态；返回行主序数组，未找到 id 返回 undefined */
+export function stateValuesById(state: SolverState, index: StateIndex, id: string): number[] | undefined {
+  const entry = index.byId.get(id);
+  if (!entry) return undefined;
+  const group = state[entry.group];
+  const result = new Array<number>(entry.size);
+  for (let k = 0; k < entry.size; k += 1) result[k] = group[entry.index + k] ?? 0;
+  return result;
+}
+
 export function setStateValueById(
   state: SolverState,
   index: StateIndex,
   id: string,
-  value: number,
+  value: number | readonly number[],
 ): boolean {
   const entry = index.byId.get(id);
   if (!entry) return false;
-  state[entry.group][entry.index] = value;
+  const group = state[entry.group];
+  if (typeof value === 'number') {
+    if (entry.size === 1) {
+      group[entry.index] = value;
+    } else {
+      for (let k = 0; k < entry.size; k += 1) group[entry.index + k] = value;
+    }
+  } else {
+    for (let k = 0; k < entry.size; k += 1) {
+      const item = value[k];
+      group[entry.index + k] = typeof item === 'number' ? item : 0;
+    }
+  }
   return true;
 }

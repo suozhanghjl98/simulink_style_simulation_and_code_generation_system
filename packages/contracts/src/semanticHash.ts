@@ -156,6 +156,38 @@ function extractSemantic(input: unknown): UnknownRecord {
 }
 
 /**
+ * 规范化参数值：有限数值或有限数值组成的一维/二维数组（二维行长度一致）原样保留；
+ * 非法值回退为 NaN（稳定序列化为 null），不抛错。
+ * 标量输入保持与既有 Number(entry.value) 一致，确保历史模型语义哈希逐字节不变。
+ */
+export function normalizeParameterValue(value: unknown): number | number[] | number[][] {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (!Array.isArray(value)) return Number(value);
+  if (value.length === 0) return Number.NaN;
+  const first: unknown = value[0];
+  if (typeof first === 'number') {
+    if (!value.every((item) => typeof item === 'number' && Number.isFinite(item))) {
+      return Number.NaN;
+    }
+    return (value as number[]).slice();
+  }
+  if (Array.isArray(first)) {
+    const cols = first.length;
+    if (cols === 0) return Number.NaN;
+    const rows: number[][] = [];
+    for (const row of value) {
+      if (!Array.isArray(row) || row.length !== cols) return Number.NaN;
+      if (!row.every((item) => typeof item === 'number' && Number.isFinite(item))) {
+        return Number.NaN;
+      }
+      rows.push((row as number[]).slice());
+    }
+    return rows;
+  }
+  return Number.NaN;
+}
+
+/**
  * 按"块 ID → 端口名"排序重建边表与节点顺序，去掉无关字段，输出 NormalizedSemantic。
  * 纯函数：不修改入参。
  */
@@ -212,8 +244,9 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
         const entry = raw.parameters[key];
         if (isRecord(entry)) {
           parameters[key] = {
-            value: Number(entry.value),
+            value: normalizeParameterValue(entry.value),
             type: String(entry.type) as import('./model').ParameterDecl['type'],
+            ...(typeof entry.shape === 'string' ? { shape: entry.shape } : {}),
             ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
           };
         }

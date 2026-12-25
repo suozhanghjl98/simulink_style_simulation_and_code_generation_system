@@ -20,12 +20,14 @@
  * 比较 == != < <= > >=（支持 a < b < c 链式）、and/or/not（not 低于比较）、
  * 一元 + -；运算符符号到 FunctionSpec.id 的映射见 operators.ts。
  */
-import type { FunctionRegistry, IRExpr, IRStatement, ValueType } from '@ode/contracts';
+import type { DiagnosticCode, FunctionRegistry, IRExpr, IRStatement, ValueType } from '@ode/contracts';
 import { assignOutputNames } from '../../../blockspecs/src/computePorts';
 import { tokenize, BodySyntaxError, type Token } from './lexer';
 
-/** 语义违规用冻结码；语法/签名用本模块私有码，severity 由 codeSeverity 兜底为 error */
-export type BodyViolationCode = 'E_COMPUTE_STATE' | 'E_BODY_SYNTAX' | 'E_BODY_OPERATOR';
+/** 语义违规用冻结码；语法/签名用本模块私有码，severity 由 codeSeverity 兜底为 error；
+ *  数组方言的 E_SHAPE / E_TYPE_RANGE / 跨方言定向诊断等沿用契约诊断码表 */
+export type BodyViolationCode =
+  | 'E_COMPUTE_STATE' | 'E_BODY_SYNTAX' | 'E_BODY_OPERATOR' | DiagnosticCode;
 
 export interface BodyViolation {
   code: BodyViolationCode;
@@ -33,6 +35,8 @@ export interface BodyViolation {
   start: number;
   end: number;
   port?: string;
+  /** 定向提示（如跨方言诊断指明正确写法或应切换的 language） */
+  hint?: string;
 }
 
 export interface StatementRange {
@@ -72,6 +76,12 @@ export interface ParsedBody {
   inputs: string[];
   /** 函数定义导出的输出端口（return 值顺序） */
   outputs: string[];
+  /** 数组方言推导的输入端口形状（ShapeSpec，键为端口名）；标量路径不出现 */
+  inputShapes?: Record<string, string>;
+  /** 数组方言推导的输出端口形状（ShapeSpec，键为端口名）；标量路径不出现 */
+  outputShapes?: Record<string, string>;
+  /** 数组方言提取的编译期常量数组 ROM（行主序扁平数值）；标量路径不出现 */
+  romConstants?: Record<string, number[]>;
 }
 
 /* --------------------------------- 名单 --------------------------------- */

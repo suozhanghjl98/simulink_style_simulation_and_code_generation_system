@@ -23,6 +23,8 @@ import type {
   Elaborated,
   FlattenedModel,
   FunctionBodyIR,
+  IRExpr,
+  OpNode,
   RateInfo,
   Semantic,
 } from '@ode/contracts';
@@ -30,8 +32,13 @@ import {
   COMPILER_VERSION,
   compilerCacheKey,
   hasErrors,
+  inferArrayShape,
+  makeDiagnostic,
+  ShapeError,
   warningCodes,
 } from '../../contracts/src/index';
+import { shapeSize } from '../../contracts/src/shape';
+import { computePortsForParams } from '../../blockspecs/src/computePorts';
 import { compilerRegistry } from '../../blockspecs/src/index';
 import { validate } from './validate';
 import { expandSubsystems, type GuardDecl } from './expandSubsystems';
@@ -97,6 +104,117 @@ function appendDiagnostics(target: Diagnostic[], incoming: readonly Diagnostic[]
 /** T3 在 plan.ts 消费 guards；本模块本地扩展 PlanGraphExtras，不改 plan.ts */
 type PlanGraphExtrasWithGuards = PlanGraphExtras & { guards?: GuardDecl[] };
 
+/** FunctionBodyIR 的 P2 additive 形状 / ROM 扩展（与 body 层口径一致） */
+type ShapedBodyIR = FunctionBodyIR & {
+  inputShapes?: Record<string, string>;
+  outputShapes?: Record<string, string>;
+  romConstants?: Record<string, number[]>;
+};
+
+/**
+ * 回放数组方言静态展开后的直线 IR，按发射顺序定位 return 各标量分量的算子节点。
+ * 仅在直线展开体（local_assign / expr / return）上工作；其它形态返回 undefined，
+ * 由 plan.ts 按既有标量路径回退，绝不破坏历史模型。
+ */
+function replayExpandedReturnRefs(
+  graph: Elaborated,
+  body: ShapedBodyIR | undefined,
+  blockId: string,
+): string[] | undefined {
+  if (body === undefined) return undefined;
+  if (body.statements.some((s) => s.kind === 'if_else' || s.kind === 'for_loop')) return undefined;
+  const opNodes = graph.F
+    .filter((f) => f.blockId === blockId && f.kind === 'operator')
+    .slice()
+    .sort((a, b) => {
+      const na = /:op(\d+)$/.exec(a.id);
+      const nb = /:op(\d+)$/.exec(b.id);
+      return na && nb ? Number(na[1]) - Number(nb[1]) : a.id.localeCompare(b.id);
+    });
+  let cursor = 0;
+  const env = new Map<string, string>();
+  const refOf = (e: IRExpr): string | undefined => {
+    switch (e.kind) {
+      case 'literal': return `@lit:${e.value}`;
+      case 'constant': return `@const:${e.name}`;
+      case 'input': return `${blockId}:${e.port}`;
+      case 'local': return env.get(e.name) ?? `${blockId}:local:${e.name}`;
+      case 'unary':
+      case 'binary':
+      case 'call': {
+        const args = e.kind === 'unary' ? [e.arg] : e.kind === 'binary' ? [e.left, e.right] : e.args;
+        const tokens: string[] = [];
+        for (const arg of args) {
+          const token = refOf(arg);
+          if (token === undefined) return undefined;
+          tokens.push(token);
+        }
+        const node = opNodes[cursor++];
+        if (node === undefined) return undefined;
+        // 常量节点会经 resolve / inlineConstants 规范化，按操作数多重集宽松匹配
+        const pool = [...node.in];
+        for (const token of tokens) {
+          const at = pool.indexOf(token);
+          if (at < 0) return undefined;
+          pool.splice(at, 1);
+        }
+        return node.id;
+      }
+    }
+  };
+  for (const st of body.statements) {
+    if (st.kind === 'local_assign') {
+      const ref = refOf(st.expr);
+      if (ref === undefined) return undefined;
+      env.set(st.name, ref);
+    } else if (st.kind === 'expr') {
+      if (refOf(st.expr) === undefined) return undefined;
+    } else if (st.kind === 'return') {
+      const values = st.values.map(refOf);
+      return values.every((v) => v !== undefined) ? (values as string[]) : undefined;
+    }
+  }
+  return undefined;
+}
+
+/** 为数组方言输出端口合成逐标量 identity 节点，防优化期 DCE 丢失行主序分量 */
+function syntheticOutputNodes(
+  graph: Elaborated,
+  flat: FlattenedModel,
+  bodies: Readonly<Record<string, ShapedBodyIR>>,
+): OpNode[] {
+  const out: OpNode[] = [];
+  for (const node of flat.nodes) {
+    if (node.type !== 'Compute') continue;
+    const body = bodies[node.id];
+    const ports = computePortsForParams(node.params ?? {}, body);
+    if (ports?.outputShapes === undefined) continue;
+    const refs = replayExpandedReturnRefs(graph, body, node.id);
+    if (refs === undefined) continue;
+    const period = graph.F.find((f) => f.blockId === node.id)?.period ?? 'T_min';
+    ports.outputs.forEach((port, index) => {
+      const spec = ports.outputShapes?.[index];
+      if (spec === undefined || spec === 'scalar') return;
+      let size: number;
+      try { size = shapeSize(spec); } catch { return; }
+      if (size <= 1 || refs.length < size) return;
+      for (let k = 0; k < size; k += 1) {
+        const id = `${node.id}:out:${port}__${k}`;
+        out.push({
+          id,
+          op: 'identity',
+          in: [refs[k]!],
+          out: id,
+          blockId: node.id,
+          period,
+          kind: 'statement',
+        });
+      }
+    });
+  }
+  return out;
+}
+
 /**
  * T08 的 `Elaborated` 未冻结常量表 / 输出 / 探针 / solver 配置等字段，
  * 用其导出的 `PlanGraphExtras` 可选扩展补齐；缺失时全部有确定性回退。
@@ -104,8 +222,10 @@ type PlanGraphExtrasWithGuards = PlanGraphExtras & { guards?: GuardDecl[] };
 function planGraphExtras(
   flat: FlattenedModel,
   graph: Elaborated,
-  bodies: Readonly<Record<string, FunctionBodyIR>>,
+  bodies: Readonly<Record<string, ShapedBodyIR>>,
   expandedGuards?: readonly GuardDecl[],
+  diagnostics: Diagnostic[] = [],
+  bodyRomConstants?: Readonly<Record<string, number[]>>,
 ): PlanGraphExtrasWithGuards {
   const boundaries = flat.boundaries;
   const constants: Record<string, number> = {
@@ -117,12 +237,50 @@ function planGraphExtras(
   const bodyList = Object.values(bodies).sort((a, b) => a.blockId.localeCompare(b.blockId));
   const warnings = warningCodes(bodyList.flatMap((body) => body.warnings));
 
-  // 状态初值：按 (S,F,E) 中已冻结的状态端点 ID 对齐 `params.x0`，缺省由 makePlan 回退 0
-  const initialValues: Record<string, number> = {};
+  // 状态初值：按 (S,F,E) 中已冻结的状态端点 ID 对齐 `params.x0`，缺省由 makePlan 回退 0。
+  // 二维数组保留嵌套层次供 plan.ts 推导 mat[R,C]，标量路径逐字节不变。
+  const initialValues: Record<string, number | number[] | number[][]> = {};
   const byBlock = new Map(flat.nodes.map((node) => [node.id, node]));
+  const blockIndex = new Map(flat.nodes.map((node, index) => [node.id, index]));
+  const shapeDiag = (err: unknown, path: string, blockId: string, nodeId?: string): void => {
+    diagnostics.push(makeDiagnostic(
+      err instanceof ShapeError ? err.code : 'E_SHAPE',
+      err instanceof Error ? err.message : String(err),
+      path,
+      { origin: { blockId, ...(nodeId !== undefined ? { nodeId } : {}) } },
+    ));
+  };
   for (const state of [...graph.S].sort((a, b) => a.id.localeCompare(b.id))) {
     const x0 = byBlock.get(state.blockId)?.params?.x0;
-    if (typeof x0 === 'number' && Number.isFinite(x0)) initialValues[state.id] = x0;
+    if (typeof x0 === 'number' && Number.isFinite(x0)) {
+      initialValues[state.id] = x0;
+    } else if (Array.isArray(x0)) {
+      const index = blockIndex.get(state.blockId) ?? 0;
+      const path = `/semantic/blocks/${index}/params/x0`;
+      try {
+        inferArrayShape(x0);
+        initialValues[state.id] = x0 as number[] | number[][];
+      } catch (err) {
+        shapeDiag(err, path, state.blockId, state.id);
+      }
+    }
+  }
+
+  // 数组常量与显式形状：仅当存在时写入 extras，标量历史模型字段集完全不变
+  const constantValues: Record<string, number[] | number[][]> = {};
+  const blockShapes: Record<string, string> = {};
+  for (const [index, node] of flat.nodes.entries()) {
+    const params = (node.params ?? {}) as Record<string, unknown>;
+    if (typeof params.shape === 'string') blockShapes[node.id] = params.shape;
+    if (node.type === 'Constant' && Array.isArray(params.value)) {
+      const path = `/semantic/blocks/${index}/params/value`;
+      try {
+        inferArrayShape(params.value);
+        constantValues[node.id] = params.value as number[] | number[][];
+      } catch (err) {
+        shapeDiag(err, path, node.id);
+      }
+    }
   }
 
   let maxLoopBodySlots: number | undefined;
@@ -148,6 +306,37 @@ function planGraphExtras(
       }
     }
   }
+
+  // 数组方言端口形状与只读常量 ROM：来自 body 层 additive 通道 + Compute.params 显式形状
+  const inputShapes: Record<string, string> = {};
+  const outputShapes: Record<string, string> = {};
+  const romConstants: Record<string, number[]> = {};
+  const mergeRom = (table: Readonly<Record<string, number[]>> | undefined): void => {
+    if (!table) return;
+    for (const [name, values] of Object.entries(table)) {
+      if (Array.isArray(values) && values.length > 0 && values.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        if (!Object.prototype.hasOwnProperty.call(romConstants, name)) romConstants[name] = [...values];
+      }
+    }
+  };
+  for (const node of flat.nodes) {
+    if (node.type !== 'Compute') continue;
+    const body = bodies[node.id];
+    const ports = computePortsForParams(node.params ?? {}, body);
+    if (ports) {
+      ports.inputShapes?.forEach((spec, i) => {
+        const name = ports.inputs[i];
+        if (name && typeof spec === 'string' && spec !== 'scalar') inputShapes[name] = spec;
+      });
+      ports.outputShapes?.forEach((spec, i) => {
+        const name = ports.outputs[i];
+        if (name && typeof spec === 'string' && spec !== 'scalar') outputShapes[name] = spec;
+      });
+    }
+    mergeRom(body?.romConstants);
+  }
+  mergeRom(bodyRomConstants);
+  const extraF = syntheticOutputNodes(graph, flat, bodies);
   return {
     constants,
     outputs,
@@ -162,6 +351,12 @@ function planGraphExtras(
     ...(flat.observers && flat.observers.length > 0 ? { observers: flat.observers } : {}),
     solverConfig: config?.solver,
     initialValues,
+    ...(Object.keys(constantValues).length > 0 ? { constantValues } : {}),
+    ...(Object.keys(blockShapes).length > 0 ? { blockShapes } : {}),
+    ...(Object.keys(inputShapes).length > 0 ? { inputShapes } : {}),
+    ...(Object.keys(outputShapes).length > 0 ? { outputShapes } : {}),
+    ...(Object.keys(romConstants).length > 0 ? { romConstants } : {}),
+    ...(extraF.length > 0 ? { F: [...graph.F, ...extraF] } : {}),
     flowWarnings: warnings,
     ...(maxLoopBodySlots !== undefined && maxLoopBodySlots > 0 ? { maxLoopBodySlots } : {}),
     ...(flat.parameters && Object.keys(flat.parameters).length > 0
@@ -267,7 +462,10 @@ export const compile = (semantic: Semantic, options: CompileInvocationOptions = 
   if (!g.ok || hasErrors(g.diagnostics) || g.graph === undefined) return failed();
 
   // 3b. 常量折叠 / CSE / 死节点消除（在已构造的图上执行，不改变警告与诊断）
-  const withExtras: Elaborated = { ...g.graph, ...planGraphExtras(flat, g.graph, b.bodies, x.expanded.guards) };
+  const withExtras: Elaborated = {
+    ...g.graph,
+    ...planGraphExtras(flat, g.graph, b.bodies, x.expanded.guards, diagnostics, b.romConstants),
+  };
   const o = optimize(withExtras, typed ? { skipConstantFold: true, skipCse: true } : {});
   appendDiagnostics(diagnostics, o.diagnostics);
 

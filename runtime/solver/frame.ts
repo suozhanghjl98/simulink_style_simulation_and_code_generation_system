@@ -35,10 +35,14 @@ export interface FrameSignalDef {
   name?: string;
   unit?: string;
   group?: string;
+  /** ShapeSpec；非 scalar 时按行主序展开为 name[0]…name[N-1]（R18） */
+  shape?: string;
+  /** 连续标量元素数；优先于 shape，缺省 1 */
+  size?: number;
 }
 
 export interface FrameBufferOptions {
-  /** 探针信号定义，顺序即向量式 `push` 的列顺序 */
+  /** 探针信号定义，顺序即向量式 `push` 的列顺序（跨度探针展开后按行主序排列） */
   signals: readonly FrameSignalDef[];
   /** 屏幕像素宽度：每帧最大列数，默认 800 */
   pixelWidth?: number;
@@ -85,8 +89,11 @@ export interface FrameBufferDebugBuffers {
   signals: ReadonlyArray<{ min: Float64Array; max: Float64Array; v: Float64Array }>;
 }
 
-/** 向量式（数组/Float64Array，按 signals 顺序）或按探针 id 的 record */
-export type SampleValues = readonly number[] | Float64Array | Readonly<Record<string, number>>;
+/** 向量式（数组/Float64Array，按展开后 signals 顺序）或按探针 id 的 record（值可为标量或行主序数组） */
+export type SampleValues =
+  | readonly number[]
+  | Float64Array
+  | Readonly<Record<string, number | readonly number[]>>;
 
 export const DEFAULT_PIXEL_WIDTH = 800;
 export const DEFAULT_MAX_POINTS = 4000;
@@ -104,8 +111,64 @@ interface SignalBuffers {
   v: Float64Array;
 }
 
+interface SignalSource {
+  /** 原始探针 id（record 取值键） */
+  baseId: string;
+  /** 行主序分量下标；标量恒为 0 */
+  offset: number;
+}
+
 function isVectorValues(values: SampleValues): values is readonly number[] | Float64Array {
   return Array.isArray(values) || values instanceof Float64Array;
+}
+
+/** 探针定义的连续标量元素数：size 优先，其次由 ShapeSpec 推导，缺省 1 */
+function signalSpan(def: FrameSignalDef): number {
+  if (typeof def.size === 'number' && Number.isInteger(def.size) && def.size >= 1) return def.size;
+  if (typeof def.shape === 'string' && def.shape !== 'scalar') {
+    const match = /^(?:vec\[([1-9]\d*)\]|mat\[([1-9]\d*),([1-9]\d*)\])$/.exec(def.shape);
+    if (match) {
+      const rows = match[1] !== undefined ? Number(match[1]) : Number(match[2]);
+      const cols = match[3] !== undefined ? Number(match[3]) : 1;
+      if (Number.isSafeInteger(rows) && Number.isSafeInteger(cols) && rows * cols >= 1) {
+        return rows * cols;
+      }
+    }
+  }
+  return 1;
+}
+
+/** R18：把跨度探针按行主序展开为 name[0]…name[N-1]；标量探针保持原 id/name 不变 */
+function expandSignalDefs(defs: readonly FrameSignalDef[], maxSignals: number): {
+  emitted: FrameSignalDef[];
+  sources: SignalSource[];
+} {
+  const emitted: FrameSignalDef[] = [];
+  const sources: SignalSource[] = [];
+  for (const def of defs) {
+    const span = signalSpan(def);
+    for (let k = 0; k < span && emitted.length < maxSignals; k += 1) {
+      if (span === 1) {
+        emitted.push({
+          id: def.id,
+          ...(def.name !== undefined ? { name: def.name } : {}),
+          ...(def.unit !== undefined ? { unit: def.unit } : {}),
+          ...(def.group !== undefined ? { group: def.group } : {}),
+        });
+      } else {
+        const display = def.name ?? def.id;
+        emitted.push({
+          id: `${def.id}[${k}]`,
+          name: `${display}[${k}]`,
+          ...(def.unit !== undefined ? { unit: def.unit } : {}),
+          ...(def.group !== undefined ? { group: def.group } : {}),
+        });
+      }
+      sources.push({ baseId: def.id, offset: k });
+    }
+    if (emitted.length >= maxSignals) break;
+  }
+  return { emitted, sources };
 }
 
 function positiveInt(value: number | undefined, fallback: number, label: string): number {
@@ -129,6 +192,7 @@ export class FrameBuffer {
 
   private readonly validator = FRAME_VALIDATOR;
   private readonly signalDefs: FrameSignalDef[];
+  private readonly signalSources: SignalSource[];
   private readonly signals: SignalBuffers[];
   private readonly bucketT0: Float64Array;
   private readonly bucketT1: Float64Array;
@@ -167,12 +231,9 @@ export class FrameBuffer {
     this.nextSeq = startSeq;
     this.window = { maxSignals: this.maxSignals, maxPoints: this.maxPoints };
 
-    this.signalDefs = options.signals.slice(0, this.maxSignals).map((def) => ({
-      id: def.id,
-      ...(def.name !== undefined ? { name: def.name } : {}),
-      ...(def.unit !== undefined ? { unit: def.unit } : {}),
-      ...(def.group !== undefined ? { group: def.group } : {}),
-    }));
+    const { emitted, sources } = expandSignalDefs(options.signals, this.maxSignals);
+    this.signalDefs = emitted;
+    this.signalSources = sources;
     this.signals = this.signalDefs.map((def) => ({
       def,
       min: new Float64Array(this.pixelWidth),
@@ -313,9 +374,15 @@ export class FrameBuffer {
   }
 
   private read(values: SampleValues, vector: boolean, s: number): number {
-    const raw = vector
-      ? (values as readonly number[])[s]
-      : (values as Readonly<Record<string, number>>)[this.signals[s].def.id];
+    let raw: unknown;
+    if (vector) {
+      raw = (values as readonly number[])[s];
+    } else {
+      const source = this.signalSources[s];
+      const record = values as Readonly<Record<string, number | readonly number[]>>;
+      const entry = record[source.baseId];
+      raw = Array.isArray(entry) ? entry[source.offset] : source.offset === 0 ? entry : undefined;
+    }
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
     // 非有限值会破坏 JSON 数值列契约：记为诊断并归零，保证帧始终通过 Schema。
     this.nonFiniteValues++;

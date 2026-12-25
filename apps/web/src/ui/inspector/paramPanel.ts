@@ -6,15 +6,15 @@
  * - 参数合法性、函数体语法与类型诊断全部由后端权威结果提供，前端不推导。
  * - liveValidate 仅做字段级 Schema 回显；非法输入不提交 Command，也不回写 props 覆盖用户输入。
  */
-import type { BlockSpec, Command } from '@ode/contracts';
+import { inferArrayShape, type BlockSpec, type Command } from '@ode/contracts';
 import Form from '@rjsf/core';
 import type { IChangeEvent } from '@rjsf/core';
 import type { RJSFSchema, UiSchema, WidgetProps } from '@rjsf/utils';
 import validator from '@rjsf/validator-ajv8';
-import { createElement, useEffect, useRef, useState, type ReactElement } from 'react';
+import { Fragment, createElement, useEffect, useRef, useState, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { appearanceUiSchema, assertAppearanceOnlyUiSchema } from './appearance';
-import type { CommandSink } from './types';
+import type { ArrayLiteralParseResult, CommandSink } from './types';
 
 export interface ParamPanelOptions {
   spec: BlockSpec;
@@ -83,6 +83,138 @@ function CommitOnBlurWidget(props: WidgetProps): ReactElement {
 }
 
 const COMMIT_ON_BLUR_WIDGETS = { [COMMIT_ON_BLUR_WIDGET]: CommitOnBlurWidget };
+
+const ARRAY_LITERAL_WIDGET = 'inspector-array-literal';
+const ARRAY_LITERAL_FIELDS = ['x0', 'value'] as const;
+
+/** 定长 JSON 数组字面值解析：仅一维/二维行主序有限数值，非法时给出表单提示 */
+export function parseArrayLiteral(text: string): ArrayLiteralParseResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { ok: false, error: `JSON 数组字面量非法：${detail}` };
+  }
+  if (!Array.isArray(parsed)) {
+    return { ok: false, error: '请输入定长 JSON 数组字面量，如 [1,2,3] 或 [[1,0],[0,1]]' };
+  }
+  try {
+    inferArrayShape(parsed);
+  } catch (error) {
+    return {
+      ok: false,
+      error: `数组字面量非法：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  return { ok: true, value: parsed as number[] | number[][] };
+}
+
+function formatArrayLiteral(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (Array.isArray(value) || typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+/** 悬停显示由数组初值推导的 ShapeSpec（R19；只写 title，不改变视觉布局） */
+function shapeTooltip(value: unknown): string {
+  try {
+    return `ShapeSpec: ${inferArrayShape(value)}（行主序 JSON 数组字面量）`;
+  } catch {
+    return '定长 JSON 数组字面量（行主序，一维/二维）';
+  }
+}
+
+/**
+ * 数组字面量文本框：输入过程只维护草稿与本地错误提示；
+ * 仅当 JSON 合法且形状合规时向 rjsf 提交数组值，非法输入不派发 Command、不抛异常。
+ */
+function ArrayLiteralWidget(props: WidgetProps): ReactElement {
+  const { id, value, disabled, readonly, placeholder, autofocus, options, onChange, onFocus } = props;
+  const authoritative = formatArrayLiteral(value);
+  const [draft, setDraft] = useState(authoritative);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const lastEmitted = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (authoritative !== lastEmitted.current) {
+      setDraft(authoritative);
+      setError(undefined);
+    }
+    lastEmitted.current = undefined;
+  }, [authoritative]);
+  const handleChange = (text: string): void => {
+    setDraft(text);
+    const parsed = parseArrayLiteral(text);
+    if (!parsed.ok) {
+      setError(parsed.error);
+      return;
+    }
+    setError(undefined);
+    lastEmitted.current = JSON.stringify(parsed.value);
+    onChange(parsed.value);
+  };
+  return createElement(
+    Fragment,
+    null,
+    createElement('input', {
+      id,
+      type: 'text',
+      name: props.htmlName || id,
+      className: 'form-control',
+      ...(typeof options.testId === 'string' ? { 'data-testid': options.testId } : {}),
+      readOnly: readonly,
+      disabled,
+      autoFocus: autofocus,
+      placeholder,
+      title: shapeTooltip(value),
+      value: draft,
+      onChange: (event: { target: { value: string } }) => handleChange(event.target.value),
+      onFocus: (event: { target: { value: string } }) => onFocus(id, event.target.value),
+    }),
+    error === undefined
+      ? null
+      : createElement(
+          'div',
+          { id: `${id}__error`, className: 'error-detail', role: 'alert', 'data-array-literal-error': 'true' },
+          error,
+        ),
+  );
+}
+
+const ARRAY_LITERAL_WIDGETS = { [ARRAY_LITERAL_WIDGET]: ArrayLiteralWidget };
+
+/** 仅给 x0 / value 的 oneOf 数组分支挂数组字面量控件，不改 Schema 与标量分支外观 */
+function attachArrayLiteralWidgets(schema: RJSFSchema, uiSchema: UiSchema): void {
+  const properties = schema.properties ?? {};
+  for (const field of ARRAY_LITERAL_FIELDS) {
+    const property = properties[field];
+    if (!property || typeof property !== 'object' || Array.isArray(property)) continue;
+    const fieldUi: Record<string, unknown> = {
+      ...((uiSchema[field] as Record<string, unknown> | undefined) ?? {}),
+    };
+    const branches = property.oneOf ?? property.anyOf;
+    if (Array.isArray(branches)) {
+      const branchKey = property.oneOf ? 'oneOf' : 'anyOf';
+      const existing = Array.isArray(fieldUi[branchKey])
+        ? [...(fieldUi[branchKey] as Record<string, unknown>[])]
+        : branches.map(() => ({}));
+      branches.forEach((branch, index) => {
+        if (branch && typeof branch === 'object' && !Array.isArray(branch) && branch.type === 'array') {
+          existing[index] = {
+            ...(existing[index] ?? {}),
+            'ui:widget': ARRAY_LITERAL_WIDGET,
+          };
+        }
+      });
+      fieldUi[branchKey] = existing;
+    } else if (property.type === 'array') {
+      fieldUi['ui:widget'] = ARRAY_LITERAL_WIDGET;
+    } else {
+      continue;
+    }
+    uiSchema[field] = fieldUi;
+  }
+}
 
 export interface ParamPanel {
   readonly element: HTMLElement;
@@ -162,6 +294,7 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
   assertAppearanceOnlyUiSchema(options.uiSchema);
   const schema = options.spec.params as unknown as RJSFSchema;
   const uiSchema: UiSchema = { ...(options.uiSchema ?? appearanceUiSchema(options.spec)) };
+  attachArrayLiteralWidgets(schema, uiSchema);
   const properties = options.spec.params.properties ?? {};
   for (const [field, testId] of Object.entries(options.commitOnBlurFields ?? {})) {
     if (!Object.prototype.hasOwnProperty.call(properties, field)) continue;
@@ -226,7 +359,7 @@ export function createParamPanel(options: ParamPanelOptions): ParamPanel {
         schema,
         uiSchema,
         validator,
-        widgets: COMMIT_ON_BLUR_WIDGETS,
+        widgets: { ...COMMIT_ON_BLUR_WIDGETS, ...ARRAY_LITERAL_WIDGETS },
         formData: current,
         onChange,
         liveValidate: true,

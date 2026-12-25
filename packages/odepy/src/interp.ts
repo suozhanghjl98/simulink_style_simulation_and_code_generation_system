@@ -4,9 +4,9 @@
  * 先走 parse → lower 得到与编译器完全一致的降级 IR，再按非短路语义解释执行，
  * 因此与降级 IR 语义一致；所有解析/类型诊断以 Diagnostic[] 返回（带 offset）。
  */
-import type { FunctionRegistry, IRExpr, IRStatement } from '@ode/contracts';
+import type { DataType, FunctionRegistry, IRExpr, IRStatement } from '@ode/contracts';
 import { makeDiagnostic, type Diagnostic } from '../../contracts/src/diagnostics';
-import { lowerOdePy } from './lower';
+import { lowerOdePy, parseAndLowerOdePyArray, usesOdePyArraySyntax, type ArrayParseContext } from './lower';
 import { parseOdePyProgram } from './parser';
 import { SCALAR_TYPE_INFO, type ScalarType } from './types';
 
@@ -163,16 +163,69 @@ export function inScalarRange(value: number, type: ScalarType): boolean {
     : value >= info.min && value <= info.max;
 }
 
+/** odepy 数组方言解释器可选项（additive，不影响既存标量调用） */
+export interface OdePyEvalOptions {
+  /** 全局参数表（R24/R25，支持标量与行主序数组 ROM） */
+  readonly parameters?: Readonly<Record<string, number | number[] | number[][]>>;
+  readonly defaultFloat?: DataType;
+}
+
+function flattenNumeric(value: number | number[] | number[][]): number[] {
+  if (typeof value === 'number') return [value];
+  const out: number[] = [];
+  const visit = (v: unknown): void => {
+    if (Array.isArray(v)) for (const item of v) visit(item);
+    else out.push(v as number);
+  };
+  visit(value);
+  return out;
+}
+
 /**
  * 解释执行 ODEPy 源文本，返回输出列表与诊断。
  * 与 parseBodyForLanguage 共享 parse/lower 管线，故语义与降级 IR 一致。
+ * 含数组语法时自动走 odepy 数组前端并展开为标量 IR 解释执行；标量正文逐字节不变。
  */
 export function evaluateOdePy(
   source: string,
-  inputs: Record<string, number>,
+  inputs: Record<string, number | number[] | number[][]>,
   constants: Record<string, number>,
   registry: FunctionRegistry,
+  options: OdePyEvalOptions = {},
 ): { outputs: number[]; diagnostics: Diagnostic[] } {
+  if (usesOdePyArraySyntax(source)) {
+    const ctx: ArrayParseContext = {
+      blockId: 'odepy',
+      constants,
+      inputs: Object.keys(inputs),
+      tunableNames: [],
+      registry,
+      parameters: { ...(options.parameters ?? {}), ...constants },
+      ...(options.defaultFloat ? { defaultFloat: options.defaultFloat } : {}),
+    };
+    const parsed = parseAndLowerOdePyArray(source, ctx);
+    const diagnostics: Diagnostic[] = parsed.violations.map((v) =>
+      makeDiagnostic(v.code, v.message, '/params/body', {
+        origin: { blockId: 'odepy', ...(v.port ? { port: v.port } : {}) },
+        offset: { start: v.start, end: v.end },
+      }),
+    );
+    if (diagnostics.some((d) => d.severity === 'error')) {
+      return { outputs: [], diagnostics };
+    }
+    const flatInputs: Record<string, number> = {};
+    for (const [name, value] of Object.entries(inputs)) {
+      const flat = flattenNumeric(value);
+      if (flat.length === 1) flatInputs[name] = flat[0]!;
+      else flat.forEach((v, i) => { flatInputs[`${name}__${i}`] = v; });
+    }
+    return {
+      outputs: new Interpreter(flatInputs, constants, registry).run(parsed.statements),
+      diagnostics,
+    };
+  }
+  const scalarInputs: Record<string, number> = {};
+  for (const [name, value] of Object.entries(inputs)) scalarInputs[name] = value as number;
   const { ast, diagnostics: parseDiagnostics } = parseOdePyProgram(source);
   const parsed = lowerOdePy(ast, parseDiagnostics, {
     blockId: 'odepy',
@@ -190,6 +243,6 @@ export function evaluateOdePy(
   if (diagnostics.some((d) => d.severity === 'error')) {
     return { outputs: [], diagnostics };
   }
-  const outputs = new Interpreter(inputs, constants, registry).run(parsed.statements);
+  const outputs = new Interpreter(scalarInputs, constants, registry).run(parsed.statements);
   return { outputs, diagnostics };
 }

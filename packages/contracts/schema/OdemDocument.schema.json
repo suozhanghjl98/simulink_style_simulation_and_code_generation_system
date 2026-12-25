@@ -184,6 +184,11 @@
           "type": "integer",
           "minimum": 1
         },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar（历史 dimension/type 语义不变）"
+        },
         "signal": {
           "type": "string"
         }
@@ -244,8 +249,16 @@
           "type": "integer",
           "minimum": 1
         },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
+        },
         "default": {
-          "type": "number"
+          "anyOf": [
+            { "type": "number" },
+            { "type": "array", "items": { "type": "number" } }
+          ]
         },
         "tunable": {
           "type": "boolean"
@@ -276,6 +289,11 @@
         "dimension": {
           "type": "integer",
           "minimum": 1
+        },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
         },
         "slot": {
           "type": "integer",
@@ -315,17 +333,26 @@
     },
     "ParameterDecl": {
       "type": "object",
-      "description": "全局参数声明：数值 + 数据类型（支持 defaultInt/defaultFloat 别名）+ 可调性（当前恒为编译期常量）",
+      "description": "全局参数声明：数值/行主序一维或二维数组 + 数据类型（支持 defaultInt/defaultFloat 别名）+ 可调性（当前恒为编译期常量）",
       "required": [
         "value",
         "type"
       ],
       "properties": {
         "value": {
-          "type": "number"
+          "anyOf": [
+            { "type": "number" },
+            { "type": "array", "items": { "type": "number" } },
+            { "type": "array", "items": { "type": "array", "items": { "type": "number" } } }
+          ]
         },
         "type": {
           "$ref": "#/definitions/DtypeChoice"
+        },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；可选，缺省由数组嵌套层次推导，标量缺省 = scalar"
         },
         "tunable": {
           "type": "boolean",
@@ -850,6 +877,11 @@
         "d": {
           "type": "integer",
           "minimum": 1
+        },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar（历史 ty/d 语义不变）"
         }
       },
       "additionalProperties": false,
@@ -894,6 +926,11 @@
         "d": {
           "type": "integer",
           "minimum": 1
+        },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar（历史 ty/d 语义不变）"
         }
       },
       "additionalProperties": false,

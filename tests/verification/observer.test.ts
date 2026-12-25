@@ -117,7 +117,7 @@ describe('Observer 观测器块', () => {
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
     expect(result.plans!.continuous.nodes.map((n) => n.op)).toEqual(expect.arrayContaining(['sin', 'max']));
     const probe = result.executable!.probes.find((p) => p.id === 'obs')!;
-    expect(probe.partition).toBe('continuous');
+    expect(probe.kind).toBe('continuous');
     expect(probe.slot).toBeDefined();
 
     const solver = createEulerSolver(result.executable!, {
@@ -151,7 +151,7 @@ describe('Observer 观测器块', () => {
     expect(result.ok, JSON.stringify(result.diagnostics)).toBe(true);
     expect(result.plans!.discrete.nodes.map((n) => n.op)).toContain('mul');
     const probe = result.executable!.probes.find((p) => p.id === 'obs')!;
-    expect(probe.partition).toBe('discrete');
+    expect(probe.kind).toBe('discrete');
     expect(probe.slot).toBeDefined();
 
     const solver = createEulerSolver(result.executable!, {

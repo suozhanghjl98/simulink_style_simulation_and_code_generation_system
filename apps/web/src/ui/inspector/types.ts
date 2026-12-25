@@ -11,6 +11,20 @@ import type { UiSchema } from '@rjsf/utils';
 /** 交互事件一律折成纯语义 Command，由外部（store.dispatch）落地 */
 export type CommandSink = (cmd: Command) => void;
 
+/** 定长 JSON 数组字面值：行主序一维 / 二维数组（rank ≤ 2，元素为有限数值） */
+export type ArrayLiteralParamValue = number[] | number[][];
+
+/** 数组字面值解析结果：失败时返回可直接回显到表单的中文提示 */
+export type ArrayLiteralParseResult =
+  | { readonly ok: true; readonly value: ArrayLiteralParamValue }
+  | { readonly ok: false; readonly error: string };
+
+/** 参数字段悬停 ShapeSpec 提示（R19；仅 title 属性，零视觉布局改动） */
+export interface ParamShapeTooltip {
+  readonly field: string;
+  readonly shape: string;
+}
+
 export interface CompileDiagnosticsRequest {
   blockId: string;
   /** 编排层裁决：Compute 函数体字段名统一 params.body */

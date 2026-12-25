@@ -14,7 +14,11 @@ import {
   DTYPE_CHOICES,
   FLOAT_DATA_TYPES,
   INT_DATA_TYPES,
+  SHAPE_PATTERN,
+  SHAPE_SPEC_DESCRIPTION,
   VALUE_TYPES,
+  inferArrayShape,
+  parseShape,
   type Annotation,
   type BlockType,
   type Boundaries,
@@ -228,6 +232,7 @@ function encodeLineDetails(line: Line): Record<string, unknown> {
   if (line.signal !== undefined) rec.sig = line.signal;
   if (line.type !== undefined) rec.ty = line.type;
   if (line.dimension !== undefined) rec.d = line.dimension;
+  if (line.shape !== undefined) rec.shape = line.shape;
   return rec;
 }
 
@@ -337,11 +342,11 @@ const SEMANTIC_KEYS = [
 ] as const;
 const BLOCK_KEYS = ['id', 't', 'p', 'ports', 'out', 'in'] as const;
 const PORT_REF_KEYS = ['block', 'port'] as const;
-const OUT_EDGE_KEYS = ['i', 'fp', 'tb', 'tp', 'sig', 'ty', 'd'] as const;
-const IN_EDGE_KEYS = ['i', 'sb', 'fp', 'tp', 'sig', 'ty', 'd'] as const;
+const OUT_EDGE_KEYS = ['i', 'fp', 'tb', 'tp', 'sig', 'ty', 'd', 'shape'] as const;
+const IN_EDGE_KEYS = ['i', 'sb', 'fp', 'tp', 'sig', 'ty', 'd', 'shape'] as const;
 const BOUNDARIES_KEYS = ['inputs', 'constants', 'outputs'] as const;
-const INPUT_DECL_KEYS = ['name', 'type', 'dimension', 'default', 'tunable', 'dtype'] as const;
-const OUTPUT_DECL_KEYS = ['name', 'type', 'dimension', 'slot', 'dtype'] as const;
+const INPUT_DECL_KEYS = ['name', 'type', 'dimension', 'default', 'tunable', 'dtype', 'shape'] as const;
+const OUTPUT_DECL_KEYS = ['name', 'type', 'dimension', 'slot', 'dtype', 'shape'] as const;
 const CONFIG_KEYS = ['solver', 'probes', 'codegen'] as const;
 const SOLVER_KEYS = [
   'type',
@@ -359,7 +364,7 @@ const SOLVER_KEYS = [
 ] as const;
 const PROBE_KEYS = ['id', 'signal', 'name', 'enabled', 'group'] as const;
 const CODEGEN_KEYS = ['targets', 'defaultInt', 'defaultFloat'] as const;
-const PARAMETER_DECL_KEYS = ['value', 'type', 'tunable'] as const;
+const PARAMETER_DECL_KEYS = ['value', 'type', 'tunable', 'shape'] as const;
 const LOCAL_PARAMETER_DECL_KEYS = ['type', 'default', 'external'] as const;
 const SUBSYSTEM_DEF_KEYS = ['name', 'parameters', 'enable', 'blocks'] as const;
 const ENABLE_SPEC_KEYS = [
@@ -398,6 +403,65 @@ function parseOptionalString(obj: Record<string, unknown>, key: string, path: st
   return obj[key] === undefined ? undefined : requireString(obj[key], `${path}.${key}`);
 }
 
+/** ShapeSpec 字段校验：语法用 SHAPE_PATTERN，容量/范围用 parseShape */
+function parseOptionalShape(
+  obj: Record<string, unknown>,
+  key: string,
+  path: string,
+): string | undefined {
+  const fieldPath = `${path}.${key}`;
+  const value = obj[key];
+  if (value === undefined) return undefined;
+  const spec = requireString(value, fieldPath);
+  if (!SHAPE_PATTERN.test(spec)) {
+    fail(`${fieldPath} 取值 "${spec}" 非法，须符合 ${SHAPE_SPEC_DESCRIPTION}`);
+  }
+  try {
+    parseShape(spec);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    fail(`${fieldPath} 取值 "${spec}" 非法：${detail}`);
+  }
+  return spec;
+}
+
+function parseFiniteNumberArray(value: unknown, path: string): number[] {
+  const arr = requireArray(value, path);
+  return arr.map((item, index) => requireNumber(item, `${path}[${index}]`));
+}
+
+/** 行主序 JSON 数值字面量：number | number[] | number[][]；有限数值、等长行 */
+function parseNumericInitialValue(value: unknown, path: string): number | number[] | number[][] {
+  if (!Array.isArray(value)) return requireNumber(value, path);
+  if (value.length === 0) fail(`${path} 不能为空数组`);
+  let out: number[] | number[][];
+  if (Array.isArray(value[0])) {
+    const cols = value[0].length;
+    if (cols === 0) fail(`${path} 二维数组首行不能为空`);
+    out = value.map((row, index) => {
+      const rowPath = `${path}[${index}]`;
+      if (!Array.isArray(row)) fail(`${rowPath} 必须是数组（禁止锯齿/混合层次）`);
+      if (row.length !== cols) fail(`${rowPath} 长度 ${row.length} 与首行长度 ${cols} 不一致`);
+      return parseFiniteNumberArray(row, rowPath);
+    });
+  } else {
+    out = parseFiniteNumberArray(value, path);
+  }
+  try {
+    inferArrayShape(out);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    fail(`${path} 非法：${detail}`);
+  }
+  return out;
+}
+
+/** InputDecl.default：number | number[]（与契约类型一致） */
+function parseInputDefault(value: unknown, path: string): number | number[] {
+  if (!Array.isArray(value)) return requireNumber(value, path);
+  return parseFiniteNumberArray(value, path);
+}
+
 function parsePortRef(value: unknown, path: string): PortRef {
   const obj = requireRecord(value, path);
   checkKeys(obj, PORT_REF_KEYS, path);
@@ -411,11 +475,13 @@ function parseLineDetails(obj: Record<string, unknown>, path: string): {
   signal?: string;
   type?: ValueType;
   dimension?: number;
+  shape?: string;
 } {
   return {
     ...(obj.sig === undefined ? {} : { signal: requireString(obj.sig, `${path}.sig`) }),
     ...(obj.ty === undefined ? {} : { type: checkEnum(obj.ty, VALUE_TYPES, `${path}.ty`) }),
     ...(obj.d === undefined ? {} : { dimension: requireNumber(obj.d, `${path}.d`) }),
+    ...(obj.shape === undefined ? {} : { shape: parseOptionalShape(obj, 'shape', path) }),
   };
 }
 
@@ -469,6 +535,7 @@ function lineDifferences(outLine: Line, inLine: Line): string[] {
     ['signal', outLine.signal, inLine.signal],
     ['type', outLine.type, inLine.type],
     ['dimension', outLine.dimension, inLine.dimension],
+    ['shape', outLine.shape, inLine.shape],
   ];
   return pairs
     .filter(([, a, b]) => a !== b)
@@ -578,9 +645,10 @@ function parseInputDecl(value: unknown, path: string): InputDecl {
     name: requireString(obj.name, `${path}.name`),
     type: checkEnum(obj.type, VALUE_TYPES, `${path}.type`),
     ...(obj.dimension === undefined ? {} : { dimension: requireNumber(obj.dimension, `${path}.dimension`) }),
-    ...(obj.default === undefined ? {} : { default: requireNumber(obj.default, `${path}.default`) }),
+    ...(obj.default === undefined ? {} : { default: parseInputDefault(obj.default, `${path}.default`) }),
     ...(obj.tunable === undefined ? {} : { tunable: requireBoolean(obj.tunable, `${path}.tunable`) }),
     ...(obj.dtype === undefined ? {} : { dtype: checkEnum(obj.dtype, DTYPE_CHOICES, `${path}.dtype`) }),
+    ...(obj.shape === undefined ? {} : { shape: parseOptionalShape(obj, 'shape', path) }),
   };
 }
 
@@ -593,6 +661,7 @@ function parseOutputDecl(value: unknown, path: string): OutputDecl {
     ...(obj.dimension === undefined ? {} : { dimension: requireNumber(obj.dimension, `${path}.dimension`) }),
     ...(obj.slot === undefined ? {} : { slot: requireNumber(obj.slot, `${path}.slot`) }),
     ...(obj.dtype === undefined ? {} : { dtype: checkEnum(obj.dtype, DTYPE_CHOICES, `${path}.dtype`) }),
+    ...(obj.shape === undefined ? {} : { shape: parseOptionalShape(obj, 'shape', path) }),
   };
 }
 
@@ -695,8 +764,11 @@ function parseParameters(value: unknown, path: string): Record<string, Parameter
     const decl = requireRecord(entry, entryPath);
     checkKeys(decl, PARAMETER_DECL_KEYS, entryPath);
     out[name] = {
-      value: requireNumber(decl.value, `${entryPath}.value`),
+      value: parseNumericInitialValue(decl.value, `${entryPath}.value`),
       type: checkEnum(decl.type, DTYPE_CHOICES, `${entryPath}.type`),
+      ...(decl.shape === undefined
+        ? {}
+        : { shape: parseOptionalShape(decl, 'shape', entryPath) }),
       ...(decl.tunable === undefined
         ? {}
         : { tunable: requireBoolean(decl.tunable, `${entryPath}.tunable`) }),
@@ -974,6 +1046,7 @@ function canonicalizeLine(line: Line): Line {
   };
   if (line.type !== undefined) out.type = line.type;
   if (line.dimension !== undefined) out.dimension = line.dimension;
+  if (line.shape !== undefined) out.shape = line.shape;
   if (line.signal !== undefined) out.signal = line.signal;
   return out;
 }

@@ -199,7 +199,7 @@ describe('validateBlockParams：正例、反例与边界值', () => {
       title: '函数体语言',
       description: '选择 Compute 函数体脚本语言；缺省 python-subset 保持既有行为',
       type: 'string',
-      enum: ['python-subset', 'odepy'],
+      enum: ['python-subset', 'odepy', 'matlab-subset'],
       default: 'python-subset',
     });
 
@@ -207,6 +207,7 @@ describe('validateBlockParams：正例、反例与边界值', () => {
     expect(validateBlockParams(COMPUTE_SPEC, { body }).valid).toBe(true);
     expect(validateBlockParams(COMPUTE_SPEC, { body, language: 'python-subset' }).valid).toBe(true);
     expect(validateBlockParams(COMPUTE_SPEC, { body, language: 'odepy' }).valid).toBe(true);
+    expect(validateBlockParams(COMPUTE_SPEC, { body, language: 'matlab-subset' }).valid).toBe(true);
 
     for (const language of ['python', 'ODEPy', '', 1, null, {}]) {
       const result = validateBlockParams(COMPUTE_SPEC, { body, language });

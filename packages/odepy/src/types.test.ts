@@ -125,9 +125,9 @@ describe('类型检查、字面量适配、pragma 与禁用结构', () => {
 
   it('整数字面量仍判为 int32，范围检查保持不变', () => {
     const range = parse('def f(u: int8) -> (o: int8):\n    o = u + 200\n    return o');
-    expect(range.violations.some((v) => v.code === 'E_TYPE_RANGE')).toBe(true);
+    expect(range.violations.some((v) => String(v.code) === 'E_TYPE_RANGE')).toBe(true);
     const div = parse('def f(u: int8) -> (o: int8):\n    o = u / 2\n    return o');
-    expect(div.violations.some((v) => v.code === 'E_TYPE_CONFLICT')).toBe(true);
+    expect(div.violations.some((v) => String(v.code) === 'E_TYPE_CONFLICT')).toBe(true);
     const adapt = parse('def f(u: float32) -> (o: float32):\n    o = u + 1\n    return o');
     expect(adapt.violations).toEqual([]);
   });

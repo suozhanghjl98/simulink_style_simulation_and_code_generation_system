@@ -4,6 +4,7 @@
  */
 export { elaborateBody } from './elaborateBody';
 export { default } from './elaborateBody';
+export type { ShapedFunctionBodyIR, ShapedElaborateBodyResult } from './elaborateBody';
 export { parseBody, normalizeStatements, inferExprType } from './parser';
 export type {
   BodyViolation,

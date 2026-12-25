@@ -14,10 +14,22 @@
  *  - `nodes[].op` 只发射 FunctionSpec 注册表算子，literal/constant 走常量内联（GAP-03）；
  *  - 探针登记 `edge.id` → 生产者槽位并标出所属分区（GAP-04）。
  */
-import { makeDiagnostic } from '@ode/contracts';
+import {
+  checkShapeLimits,
+  equivalentShape,
+  formatShape,
+  inferArrayShape,
+  makeDiagnostic,
+  normalizeLegacyShape,
+  parseShape,
+  shapeSize,
+  ShapeError,
+} from '@ode/contracts';
 import type {
   ComputePlan,
   Diagnostic,
+  DiagnosticOrigin,
+  InitialValues,
   Edge,
   Elaborated,
   ExecutablePlan,
@@ -65,7 +77,10 @@ export type PlanGuardDecl = GuardDecl;
 
 /** 带 guard 标注的计划节点（可选字段；缺省即无条件） */
 export type GuardedPlanNode = PlanNode & { guard?: GuardKey };
-export type GuardedComputePlan = ComputePlan & { guards?: readonly GuardDecl[] };
+export type GuardedComputePlan = ComputePlan & {
+  guards?: readonly GuardDecl[];
+  stateLayout?: StateLayout;
+};
 export type GuardedExecutablePlan = ExecutablePlan & { guards?: readonly GuardDecl[] };
 
 /** 守卫端点 → ComputePlan 槽位的解析结果（仿真侧运行时消费，避免跨包重复解析边表） */
@@ -75,6 +90,21 @@ export interface PlanGuardBinding {
   enable?: Operand;
   /** disabledOutput='reset' 时禁用步要写入的槽位 → initialOutput */
   disabledResets?: Array<{ slot: number; value: number }>;
+  /** 本分区是否为该守卫 Outport 保持寄存器的权威写入方（否则只读） */
+  holdSource?: boolean;
+  /** 各 Outport 的独立保持寄存器绑定（按所在分区的槽位解析） */
+  outportHolds?: Array<{
+    /** 对应 GuardDecl.outportSources 中的下标（与保持寄存器布局一致） */
+    index: number;
+    name: string;
+    /** 上游生产者槽位（active 步采样） */
+    slot: number;
+    /** 独立保持寄存器源槽位（外部消费者读取） */
+    holdSlot: number;
+    size: number;
+    initialOutput: number;
+    disabledOutput: 'hold' | 'reset';
+  }>;
 }
 
 export interface PlanGraphExtras {
@@ -83,7 +113,20 @@ export interface PlanGraphExtras {
   inputs?: ReadonlyArray<InputDecl | string>;
   probes?: readonly Probe[];
   observers?: readonly FlattenedObserver[];
-  initialValues?: Record<string, number>;
+  /** 内部通道：状态端点 ID → x0 初值（二维数组保留层次以推导 mat[R,C]） */
+  initialValues?: Record<string, number | number[] | number[][]>;
+  /** 数组常量块 ID → 常量数组值（保留二维层次以推导 ShapeSpec） */
+  constantValues?: Record<string, number[] | number[][]>;
+  /** 块 ID / 状态端点 ID → 显式 ShapeSpec（优先于连线 shape，须与 x0 相容） */
+  blockShapes?: Record<string, string>;
+  /** 数组方言 Compute 输入/输出端口形状（端口名 → ShapeSpec） */
+  inputShapes?: Record<string, string>;
+  outputShapes?: Record<string, string>;
+  /** 编译期常量数组 ROM（行主序扁平数值，键为常量名） */
+  romConstants?: Record<string, number[]>;
+  /** 优化前注入合成标量端口节点（仅数组方言输出行主序保活） */
+  F?: OpNode[];
+  E?: Edge[];
   solverConfig?: SolverConfig;
   config?: { solver?: SolverConfig; probes?: readonly Probe[] };
   boundaries?: { inputs?: readonly InputDecl[]; outputs?: readonly OutputDecl[]; constants?: Record<string, number> };
@@ -168,6 +211,12 @@ function endpointKeys(id: string, port?: string): string[] {
   if (port !== undefined && port !== '') keys.push(`${id}:${port}`, `${id}.${port}`);
   keys.push(id);
   return keys;
+}
+
+/** 端点 ID 剥离端口后缀取块基名（与 graph.ts resolve 的 `id:port` 形式对齐） */
+function endpointBaseOf(id: string): string {
+  const idx = id.search(/[:./#]/);
+  return idx > 0 ? id.slice(0, idx) : id;
 }
 
 /** 端点规范化键（别名不动点传播用，只用带端口形式） */
@@ -354,13 +403,304 @@ interface GraphContext {
   guards: readonly PlanGuardDecl[];
   /** 展平节点 guard 归属表 */
   guardByBlock: ReadonlyMap<string, string>;
+  /** 起始槽位 → 非 scalar ShapeSpec（仅非 scalar 登记） */
+  slotShapes: Record<number, string>;
+  /** 数组常量源槽位 → 行主序字面量 */
+  constantSourceArrays: Map<number, number[]>;
+  /** 状态块 ID → ShapeSpec（含 scalar） */
+  stateShapes: Map<string, string>;
+  /** 编译期常量数组 ROM（行主序扁平数值，键为常量名） */
+  romConstants: Record<string, number[]>;
+  /** 数组方言非标量输入端口 → 已绑定固定源起始槽位与形状 */
+  expandedInputs: Map<string, { slot: number; size: number; shape: string }>;
+  /** 数组方言非标量输出端口 → 合成标量节点与形状 */
+  expandedOutputs: Map<string, { ids: string[]; size: number; shape: string }>;
 }
 
 function readExtras(graph: Elaborated): PlanGraphExtras {
   return graph as PlanGraph;
 }
 
-function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
+/* --------------------------- 形状推导辅助 --------------------------- */
+
+type RawShapeValue = number | number[] | number[][];
+
+/** 行主序扁平化：number[][] → number[]；number[] / number 保持元素顺序 */
+function flattenRowMajor(value: RawShapeValue): number[] {
+  if (typeof value === 'number') return [value];
+  if (value.length > 0 && Array.isArray(value[0])) {
+    return (value as number[][]).flatMap((row) => row);
+  }
+  return value as number[];
+}
+
+/** 由数组初值推导规范化 ShapeSpec（二维 → mat[R,C]，一维 → vec[N]） */
+function shapeOfArrayValue(value: RawShapeValue): string {
+  return formatShape(parseShape(inferArrayShape(value)));
+}
+
+/** 把 ShapeError / 其他异常转换为正式诊断，不中断编译 */
+function diagnoseShapeError(
+  err: unknown,
+  diagnostics: Diagnostic[],
+  path: string,
+  origin?: DiagnosticOrigin,
+): void {
+  const code = err instanceof ShapeError ? err.code : 'E_SHAPE';
+  const message = err instanceof Error ? err.message : String(err);
+  diagnostics.push(makeDiagnostic(
+    code,
+    message,
+    path,
+    origin !== undefined ? { origin } : {},
+  ));
+}
+
+function parseShapeSpec(
+  spec: string,
+  diagnostics: Diagnostic[],
+  path: string,
+  origin?: DiagnosticOrigin,
+): string | undefined {
+  try {
+    return formatShape(parseShape(spec));
+  } catch (err) {
+    diagnoseShapeError(err, diagnostics, path, origin);
+    return undefined;
+  }
+}
+
+/** 从字符串化的 JSON 数组字面量解析数组值；非数组返回 undefined */
+function parseArrayLiteral(raw: unknown): RawShapeValue | undefined {
+  if (Array.isArray(raw)) return raw as RawShapeValue;
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim();
+  if (!text.startsWith('[')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return Array.isArray(parsed) ? (parsed as RawShapeValue) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 连线上的 shape / 历史 dimension+type 推导；字段缺省时返回 undefined */
+function edgeShapeOf(
+  e: Edge,
+  diagnostics: Diagnostic[],
+): string | undefined {
+  const extras = e as Edge & { shape?: string; dimension?: number; type?: string };
+  if (extras.shape !== undefined) {
+    return parseShapeSpec(extras.shape, diagnostics, `/edges/${e.id}/shape`, { lineId: e.id });
+  }
+  if (extras.dimension !== undefined || extras.type === 'vector') {
+    try {
+      return normalizeLegacyShape(extras.type, extras.dimension);
+    } catch (err) {
+      diagnoseShapeError(err, diagnostics, `/edges/${e.id}`, { lineId: e.id });
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function shapeOfInputDecl(
+  decl: InputDecl,
+  diagnostics: Diagnostic[],
+): string | undefined {
+  const origin: DiagnosticOrigin = { blockId: decl.name };
+  if (decl.shape !== undefined) {
+    return parseShapeSpec(decl.shape, diagnostics, `/inputs/${decl.name}/shape`, origin);
+  }
+  if (Array.isArray(decl.default)) {
+    try {
+      return shapeOfArrayValue(decl.default as RawShapeValue);
+    } catch (err) {
+      diagnoseShapeError(err, diagnostics, `/inputs/${decl.name}/default`, origin);
+      return undefined;
+    }
+  }
+  if (decl.dimension !== undefined || decl.type === 'vector') {
+    try {
+      return normalizeLegacyShape(decl.type, decl.dimension);
+    } catch (err) {
+      diagnoseShapeError(err, diagnostics, `/inputs/${decl.name}`, origin);
+      return undefined;
+    }
+  }
+  return 'scalar';
+}
+
+/** 状态块形状推导：x0 数组优先 → blockShapes 相容校验/覆盖 → 连线 shape → scalar */
+function resolveStateShape(
+  s: StateNode,
+  edges: readonly Edge[],
+  g: PlanGraphExtras,
+  rawInitial: Record<string, RawShapeValue>,
+  diagnostics: Diagnostic[],
+): string {
+  const origin: DiagnosticOrigin = { blockId: s.blockId, nodeId: s.id };
+  let derived: string | undefined;
+  for (const key of [s.id, s.blockId]) {
+    const raw = rawInitial[key];
+    if (raw === undefined) continue;
+    try {
+      const spec = shapeOfArrayValue(raw);
+      if (spec !== 'scalar') { derived = spec; break; }
+    } catch (err) {
+      diagnoseShapeError(err, diagnostics, `/initialValues/${key}`, origin);
+      break;
+    }
+  }
+  const declared = [s.id, s.blockId]
+    .map((key) => g.blockShapes?.[key])
+    .find((v) => v !== undefined);
+  let shape = derived;
+  if (declared !== undefined) {
+    const spec = parseShapeSpec(declared, diagnostics, `/blockShapes/${s.id}`, origin);
+    if (spec !== undefined) {
+      if (derived !== undefined && !equivalentShape(derived, spec)) {
+        diagnostics.push(makeDiagnostic(
+          'E_SHAPE',
+          `状态块 ${s.blockId} 声明形状 ${spec} 与初值推导形状 ${derived} 冲突`,
+          `/blockShapes/${s.id}`,
+          { origin },
+        ));
+        shape = derived;
+      } else {
+        shape = spec === 'scalar' ? undefined : spec;
+        if (derived !== undefined && spec === 'scalar') {
+          diagnostics.push(makeDiagnostic(
+            'E_SHAPE',
+            `状态块 ${s.blockId} 声明标量形状但初值为数组 ${derived}`,
+            `/blockShapes/${s.id}`,
+            { origin },
+          ));
+          shape = derived;
+        }
+      }
+    }
+  }
+  const stateBases = new Set([endpointBaseOf(s.id), endpointBaseOf(s.blockId)]);
+  for (const e of edges) {
+    if (!stateBases.has(endpointBaseOf(e.from.id)) &&
+        !stateBases.has(endpointBaseOf(e.to.id))) continue;
+    const edgeSpec = edgeShapeOf(e, diagnostics);
+    if (edgeSpec === undefined || edgeSpec === 'scalar') continue;
+    if (shape !== undefined && !equivalentShape(shape, edgeSpec)) {
+      diagnostics.push(makeDiagnostic(
+        'E_SHAPE',
+        `状态块 ${s.blockId} 形状 ${shape} 与连线 ${e.id} 形状 ${edgeSpec} 冲突`,
+        `/edges/${e.id}/shape`,
+        { origin: { ...origin, lineId: e.id } },
+      ));
+    } else if (shape === undefined) {
+      shape = edgeSpec;
+    }
+  }
+  return shape ?? 'scalar';
+}
+
+const EXPANDED_SUFFIX = /^(.+)__(\d+)$/;
+
+interface ExpandedInputPort {
+  port: string;
+  shape: string;
+  size: number;
+  blockIds: Set<string>;
+}
+
+/** 从展开标量 IR 的 u__0..u__{N-1} 反推端口向量跨度（仅 g.inputShapes 声明的非标量端口） */
+function detectExpandedInputs(
+  all: readonly WorkNode[],
+  edges: readonly Edge[],
+  inputShapes: Record<string, string>,
+): ExpandedInputPort[] {
+  const found = new Map<string, ExpandedInputPort>();
+  const visit = (token: Operand, blockId?: string): void => {
+    if (typeof token !== 'string') return;
+    const hit = EXPANDED_SUFFIX.exec(token);
+    if (!hit) return;
+    const port = hit[1]!;
+    const index = Number(hit[2]);
+    const shape = inputShapes[port];
+    if (shape === undefined || shape === 'scalar') return;
+    let size: number;
+    try { size = shapeSize(shape); } catch { return; }
+    if (!Number.isSafeInteger(index) || index < 0 || index >= size) return;
+    let entry = found.get(port);
+    if (entry === undefined) {
+      entry = { port, shape, size, blockIds: new Set<string>() };
+      found.set(port, entry);
+    }
+    if (blockId) entry.blockIds.add(blockId);
+  };
+  for (const n of all) for (const token of n.in) visit(token, n.blockId);
+  for (const e of edges) {
+    visit(e.from.id, e.from.id);
+    visit(e.to.id, e.to.id);
+    if (e.from.port !== undefined) visit(e.from.port, e.from.id);
+    if (e.to.port !== undefined) visit(e.to.port, e.to.id);
+  }
+  return [...found.values()].sort((a, b) => a.port.localeCompare(b.port));
+}
+
+/** 解析展开输入端口的上游固定源起始槽位；无上游时按向量端口新建输入源 */
+function resolveExpandedInputBase(
+  entry: ExpandedInputPort,
+  edges: readonly Edge[],
+  lookup: ReadonlyMap<string, Ref>,
+  edgeRefs: ReadonlyMap<string, Ref>,
+  sourceById: ReadonlyMap<string, Source>,
+  pushSource: (
+    id: string, kind: SourceKind, blockId?: string, period?: Period,
+    name?: string, size?: number, shape?: string,
+  ) => Source,
+): number {
+  const refOf = (key: string): Ref | undefined => lookup.get(key) ?? edgeRefs.get(key);
+  for (const e of edges) {
+    const belongs = entry.blockIds.has(e.to.id) ||
+      [...entry.blockIds].some((b) => e.to.id === b || e.to.id === `${b}:${entry.port}`);
+    if (!belongs || (e.to.port !== undefined && e.to.port !== entry.port &&
+        e.to.id !== `${entry.port}`)) continue;
+    for (const key of [...endpointKeys(e.from.id, e.from.port), ...(e.signal !== undefined ? [e.signal] : [])]) {
+      const ref = refOf(key);
+      if (ref?.kind === 'source') return ref.slot;
+    }
+  }
+  const existing = sourceById.get(entry.port);
+  if (existing !== undefined && (existing.size ?? 1) >= entry.size) return existing.slot;
+  return pushSource(entry.port, 'input', undefined, undefined, entry.port, entry.size, entry.shape).slot;
+}
+
+/** 收集非标量输出端口的合成逐标量 identity 节点（行主序） */
+function detectExpandedOutputs(
+  all: readonly WorkNode[],
+  outputShapes: Record<string, string>,
+): Map<string, { ids: string[]; size: number; shape: string }> {
+  const result = new Map<string, { ids: string[]; size: number; shape: string }>();
+  for (const [port, shape] of Object.entries(outputShapes)) {
+    if (shape === 'scalar') continue;
+    let size: number;
+    try { size = shapeSize(shape); } catch { continue; }
+    const prefix = `:out:${port}__`;
+    const matches = all.filter((n) => n.id.includes(prefix) && EXPANDED_SUFFIX.test(n.id));
+    if (matches.length !== size) continue;
+    const ids = matches
+      .sort((a, b) => {
+        const ia = Number(EXPANDED_SUFFIX.exec(a.id)![2]);
+        const ib = Number(EXPANDED_SUFFIX.exec(b.id)![2]);
+        return ia - ib;
+      })
+      .map((n) => n.id);
+    if (ids.every((id, k) => EXPANDED_SUFFIX.exec(id)![2] === String(k))) {
+      result.set(port, { ids, size, shape });
+    }
+  }
+  return result;
+}
+
+function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Diagnostic[] = []): GraphContext {
   const g = readExtras(graph);
   const states = graph.S ?? [];
   const edges = graph.E ?? [];
@@ -396,27 +736,55 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
   const sources: Source[] = [];
   const sourceById = new Map<string, Source>();
   const constantSourceValues = new Map<number, number>();
+  const constantSourceArrays = new Map<number, number[]>();
+  const slotShapes: Record<number, string> = {};
+  const stateShapes = new Map<string, string>();
+  let fixedSourceSlots = 0;
 
-  const pushSource = (id: string, kind: SourceKind, blockId?: string, period?: Period, name?: string): Source => {
+  /** 分配连续固定槽位；size>1 时占用 [slot, slot+size) 并登记起始槽位形状 */
+  const pushSource = (
+    id: string,
+    kind: SourceKind,
+    blockId?: string,
+    period?: Period,
+    name?: string,
+    size?: number,
+    shape?: string,
+  ): Source => {
     const existing = sourceById.get(id);
     if (existing) return existing;
-    const src: Source = {
-      slot: sources.length,
+    const span = size !== undefined && Number.isSafeInteger(size) && size > 1 ? size : 1;
+    const spec = span > 1 ? (shape ?? `vec[${span}]`) : undefined;
+    const src = {
+      slot: fixedSourceSlots,
       kind,
       id,
       ...(name !== undefined ? { name } : {}),
       ...(period !== undefined ? { period } : {}),
-    };
+      ...(span > 1 && spec !== undefined ? { size: span, shape: spec } : {}),
+    } as Source;
+    fixedSourceSlots += span;
     sources.push(src);
     sourceById.set(id, src);
+    if (spec !== undefined) slotShapes[src.slot] = spec;
     return src;
   };
 
-  // 1) 状态元件：ZOH 锁存值占固定采样边界槽位、1/z 状态占独立状态槽位、
-  //    Integrator 输出为连续/边界分区合法源。按 id 排序保证槽位可复现。
+  const rawInitial: Record<string, RawShapeValue> = {
+    ...(g.initialValues ?? {}),
+    ...(g.stateInitialValues ?? {}),
+  };
+
+  // 1) 状态元件：形状由 x0 数组推导（优先），缺省按连线 shape / blockShapes，
+  //    均缺省则 scalar。多元素状态占连续固定槽位跨度。
   const sortedStates = [...states].sort((a, b) => a.id.localeCompare(b.id));
   for (const s of sortedStates) {
-    const src = pushSource(s.id, SOURCE_KIND_BY_STATE[s.kind], s.blockId, s.period, s.port);
+    stateShapes.set(s.id, resolveStateShape(s, edges, g, rawInitial, diagnostics));
+  }
+  for (const s of sortedStates) {
+    const shape = stateShapes.get(s.id) ?? 'scalar';
+    const size = shape === 'scalar' ? 1 : shapeSize(shape);
+    const src = pushSource(s.id, SOURCE_KIND_BY_STATE[s.kind], s.blockId, s.period, s.port, size, shape);
     const ref: Ref = { kind: 'source', slot: src.slot };
     for (const key of endpointKeys(s.id, s.port)) addKey(lookup, key, ref);
     addKey(lookup, s.blockId, ref);
@@ -425,12 +793,20 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
 
   // 2) 外部输入 / 编译器常量 / 分区合法源，均为固定槽位，不参与复用。
   const inputNames = new Set<string>();
+  const inputShapes = new Map<string, string>();
   for (const decl of g.boundaries?.inputs ?? g.inputs ?? []) {
-    inputNames.add(typeof decl === 'string' ? decl : decl.name);
+    const name = typeof decl === 'string' ? decl : decl.name;
+    inputNames.add(name);
+    if (typeof decl !== 'string') {
+      const spec = shapeOfInputDecl(decl, diagnostics);
+      if (spec !== undefined) inputShapes.set(name, spec);
+    }
   }
   const sortedInputs = [...inputNames].sort();
   for (const name of sortedInputs) {
-    const src = pushSource(name, 'input', undefined, undefined, name);
+    const shape = inputShapes.get(name) ?? 'scalar';
+    const size = shape === 'scalar' ? 1 : shapeSize(shape);
+    const src = pushSource(name, 'input', undefined, undefined, name, size, shape);
     addKey(lookup, name, { kind: 'source', slot: src.slot });
   }
   for (const f of all) {
@@ -442,20 +818,91 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
       addKey(lookup, String(f.out), ref);
       addKey(lookup, name, ref);
     } else if (f.kind === 'constant' && f.blockId !== undefined) {
-      // Constant 块：固定值源，占一个 kind:'constant' 固定槽位（不占状态、无节点开销）；
-      // 下游操作数、模型输出与探针都按槽位/字面量内联，值来自 F 节点 out 的数值字面量。
-      const value = numericValue(String(f.out), constants) ?? numericValue(f.id, constants) ?? 0;
-      const paramRef = g.constantParamRefs?.[f.blockId];
-      const src = pushSource(
-        String(value),
-        'constant',
-        f.blockId,
-        'continuous',
-        paramRef,
-      );
-      const ref: Ref = { kind: 'source', slot: src.slot };
-      addKey(lookup, f.id, ref);
-      constantSourceValues.set(src.slot, value);
+      // Constant 数组值：行主序连续常量源槽位（不占状态、无节点开销），登记 slotShapes。
+      const candidateName = stripPseudoPrefix(String(f.out)) || stripPseudoPrefix(f.id);
+      const paramArray = g.parameters !== undefined && candidateName !== '' &&
+        Object.prototype.hasOwnProperty.call(g.parameters, candidateName)
+        ? (g.parameters[candidateName] as unknown as { value?: unknown }).value
+        : undefined;
+      const arrayValue = g.constantValues?.[f.blockId] ??
+        parseArrayLiteral(f.out) ??
+        parseArrayLiteral(String(f.out)) ??
+        parseArrayLiteral(f.id) ??
+        (f.in.length === 1 ? parseArrayLiteral(String(f.in[0])) : undefined) ??
+        parseArrayLiteral(paramArray);
+      if (arrayValue !== undefined) {
+        const origin: DiagnosticOrigin = { blockId: f.blockId, nodeId: f.id };
+        let spec: string | undefined;
+        try {
+          spec = shapeOfArrayValue(arrayValue);
+        } catch (err) {
+          diagnoseShapeError(err, diagnostics, `/constantValues/${f.blockId}`, origin);
+        }
+        const declared = g.blockShapes?.[f.blockId];
+        if (declared !== undefined) {
+          const declaredSpec = parseShapeSpec(declared, diagnostics, `/blockShapes/${f.blockId}`, origin);
+          if (declaredSpec !== undefined && spec !== undefined && !equivalentShape(spec, declaredSpec)) {
+            diagnostics.push(makeDiagnostic(
+              'E_SHAPE',
+              `Constant 块 ${f.blockId} 声明形状 ${declaredSpec} 与数组值推导形状 ${spec} 冲突`,
+              `/blockShapes/${f.blockId}`,
+              { origin },
+            ));
+          } else if (declaredSpec !== undefined && declaredSpec !== 'scalar') {
+            spec = declaredSpec;
+          }
+        }
+        if (spec !== undefined && spec !== 'scalar') {
+          const flat = flattenRowMajor(arrayValue);
+          const size = shapeSize(spec);
+          if (flat.length !== size) {
+            diagnostics.push(makeDiagnostic(
+              'E_SHAPE',
+              `Constant 块 ${f.blockId} 数组长度 ${flat.length} 与形状 ${spec} 元素数 ${size} 不一致`,
+              `/constantValues/${f.blockId}`,
+              { origin },
+            ));
+          }
+          const paramRef = g.constantParamRefs?.[f.blockId];
+          const src = pushSource(
+            JSON.stringify(flat),
+            'constant',
+            f.blockId,
+            'continuous',
+            paramRef,
+            size,
+            spec,
+          );
+          constantSourceArrays.set(src.slot, flat);
+          const ref: Ref = { kind: 'source', slot: src.slot };
+          addKey(lookup, f.id, ref);
+          addKey(lookup, f.blockId, ref);
+          addKey(lookup, `${f.blockId}.y`, ref);
+          if (candidateName !== '') {
+            addKey(lookup, `const.${candidateName}`, ref);
+            addKey(lookup, `@const:${candidateName}`, ref);
+          }
+        } else {
+          // 非法数组已报 E_SHAPE：退化为标量 0，避免崩溃
+          const src = pushSource('0', 'constant', f.blockId, 'continuous', g.constantParamRefs?.[f.blockId]);
+          addKey(lookup, f.id, { kind: 'source', slot: src.slot });
+          constantSourceValues.set(src.slot, 0);
+        }
+      } else {
+        // Constant 标量块：固定值源，占一个 kind:'constant' 固定槽位（逐字节不变）
+        const value = numericValue(String(f.out), constants) ?? numericValue(f.id, constants) ?? 0;
+        const paramRef = g.constantParamRefs?.[f.blockId];
+        const src = pushSource(
+          String(value),
+          'constant',
+          f.blockId,
+          'continuous',
+          paramRef,
+        );
+        const ref: Ref = { kind: 'source', slot: src.slot };
+        addKey(lookup, f.id, ref);
+        constantSourceValues.set(src.slot, value);
+      }
     } else if (isPseudoNode(f)) {
       // literal / constant 伪节点不占槽位、不发射 op 节点，只登记常量 / 字面量引用。
       const text = String(f.out);
@@ -480,6 +927,35 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
         addKey(lookup, ref.name, ref);
       }
     }
+  }
+  // 2.5) 数组方言 ROM：与 Constant 数组源同口径纳入固定源槽位并登记 slotShapes。
+  //      标量历史模型无 romConstants，本节完全不执行。
+  for (const name of Object.keys(g.romConstants ?? {}).sort()) {
+    const values = (g.romConstants as Record<string, number[]>)[name];
+    if (!Array.isArray(values) || values.length === 0) continue;
+    let spec: string | undefined;
+    try {
+      spec = shapeOfArrayValue(values);
+    } catch (err) {
+      diagnoseShapeError(err, diagnostics, `/romConstants/${name}`);
+    }
+    if (spec === undefined || spec === 'scalar') continue;
+    const size = shapeSize(spec);
+    if (values.length !== size) {
+      diagnostics.push(makeDiagnostic(
+        'E_SHAPE',
+        `ROM 常量 ${name} 数组长度 ${values.length} 与形状 ${spec} 元素数 ${size} 不一致`,
+        `/romConstants/${name}`,
+      ));
+    }
+    const flat = flattenRowMajor(values);
+    const src = pushSource(JSON.stringify(flat), 'constant', name, 'continuous', name, size, spec);
+    constantSourceArrays.set(src.slot, flat);
+    const ref: Ref = { kind: 'source', slot: src.slot };
+    addKey(lookup, name, ref);
+    addKey(lookup, `const.${name}`, ref);
+    addKey(lookup, `@const:${name}`, ref);
+    flat.forEach((_, k) => addKey(lookup, `${name}__${k}`, { kind: 'source', slot: src.slot + k }));
   }
   for (const name of Object.keys(constants)) {
     addKey(lookup, `const.${name}`, { kind: 'constant', name });
@@ -544,6 +1020,28 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
     if (e.from.port !== undefined) addKey(edgeRefs, `${e.from.id}.${e.from.port}`, prod);
     if (e.to.port !== undefined) addKey(edgeRefs, `${e.to.id}.${e.to.port}`, prod);
     if (e.signal !== undefined) addKey(edgeRefs, e.signal, prod);
+  }
+
+  // 4.2) 数组方言展开输入 u__0..u__{N-1} → 单个 vec[N]/mat[R,C] 端口的连续标量槽位跨度
+  const expandedInputs = new Map<string, { slot: number; size: number; shape: string }>();
+  for (const entry of detectExpandedInputs(all, edges, g.inputShapes ?? {})) {
+    const baseSlot = resolveExpandedInputBase(
+      entry, edges, lookup, edgeRefs, sourceById, pushSource,
+    );
+    expandedInputs.set(entry.port, { slot: baseSlot, size: entry.size, shape: entry.shape });
+    for (let k = 0; k < entry.size; k += 1) {
+      const ref: Ref = { kind: 'source', slot: baseSlot + k };
+      const keys = [
+        `${entry.port}__${k}`,
+        `in.${entry.port}__${k}`,
+        ...[...entry.blockIds].flatMap((b) => [
+          `${b}:${entry.port}__${k}`,
+          `${b}.${entry.port}__${k}`,
+          `${b}:in.${entry.port}__${k}`,
+        ]),
+      ];
+      for (const key of keys) addKey(lookup, key, ref);
+    }
   }
 
   // 4.5) 字面量绑定槽位：仅当字面量直接作为状态输入 / 模型输出 / 输出端口的
@@ -648,15 +1146,71 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo): GraphContext {
   const constantStoreBlockIds = new Set<string>(
     (g.signalStores ?? []).filter((store) => store.constantInit).map((store) => store.blockId),
   );
+  // 守卫 Outport 的独立保持寄存器源：外部消费者只经此源读取子系统输出，
+  // 与内部状态/上游信号完全隔离，禁用步保持或回到 initialOutput。
+  const guardByBlock = collectGuardByBlock(graph, g);
+  const refOf = (token: Operand): Ref | undefined => lookup.get(String(token)) ?? edgeRefs.get(String(token));
+  /** 守卫 Outport 内部生产者节点 → 独立保持寄存器源键 */
+  const outportProducerToHold = new Map<string, { guard: string; holdKey: string }>();
+  for (const decl of g.guards ?? []) {
+    (decl.outportSources ?? []).forEach((out, index) => {
+      const holdId = `${decl.guard}\u0000${out.name}`;
+      const src = pushSource(holdId, 'guard-hold', decl.instanceId, undefined, out.name);
+      src.guardHold = {
+        guard: decl.guard,
+        index,
+        initialOutput: out.initialOutput,
+        disabledOutput: out.disabledOutput ?? decl.disabledOutput,
+      };
+      const holdRef: Ref = { kind: 'source', slot: src.slot };
+      lookup.set(holdId, holdRef);
+      for (const key of endpointKeys(decl.instanceId, out.name)) {
+        if (key.includes(':')) {
+          lookup.set(key, holdRef);
+          edgeRefs.set(key, holdRef);
+        }
+      }
+      lookup.set(`${decl.instanceId}.${out.name}`, holdRef);
+      edgeRefs.set(`${decl.instanceId}.${out.name}`, holdRef);
+      const producerRef = refOf(`${out.source.block}:${out.source.port}`) ??
+        refOf(`${out.source.block}.${out.source.port}`);
+      if (producerRef?.kind === 'node') {
+        outportProducerToHold.set(producerRef.id, { guard: decl.guard, holdKey: holdId });
+      }
+    });
+  }
+  // 跨守卫边界的输入操作数必须经独立保持寄存器读取；
+  // 展开阶段可能已将子系统 Outport 直接内联为内部生产者节点 ID，这里统一改绑。
+  if (outportProducerToHold.size > 0) {
+    for (const n of all) {
+      const consumerGuard = guardOfWorkNode(n, g.guards ?? [], guardByBlock);
+      for (let k = 0; k < n.in.length; k += 1) {
+        const ref = refOf(n.in[k]);
+        if (ref?.kind !== 'node') continue;
+        const mapping = outportProducerToHold.get(ref.id);
+        if (mapping === undefined) continue;
+        if (consumerGuard === mapping.guard || consumerGuard?.startsWith(mapping.guard)) continue;
+        n.in[k] = mapping.holdKey;
+      }
+    }
+  }
   return {
     lookup, all, sources, sourceById, constants,
-    fixedSlots: sources.length + loopBodySlots,
+    fixedSlots: fixedSourceSlots + loopBodySlots,
     loopBodySlots, consumers, edgeRefs, edgeProducers, constantSourceValues, literalSlots, blockHasOps, edges, states, partitions,
     constantStoreBlockIds,
     constantParamRefs: { ...(g.constantParamRefs ?? {}) },
     hasSignalStores: (g.signalStores ?? []).length > 0,
     guards: g.guards ?? [],
-    guardByBlock: collectGuardByBlock(graph, g),
+    guardByBlock,
+    slotShapes,
+    constantSourceArrays,
+    stateShapes,
+    romConstants: Object.fromEntries(
+      Object.entries(g.romConstants ?? {}).map(([name, values]) => [name, [...values]]),
+    ),
+    expandedInputs,
+    expandedOutputs: detectExpandedOutputs(all, g.outputShapes ?? {}),
   };
 }
 
@@ -827,6 +1381,7 @@ export function linearScanSlots(
   lastUse: ReadonlyMap<string, number>,
   firstSlot: number,
   pinned?: (id: string, index: number) => number | undefined,
+  guardOf?: (id: string) => string | undefined,
 ): SlotAssignment {
   const slotById = new Map<string, number>();
   const free: number[] = [];
@@ -841,9 +1396,15 @@ export function linearScanSlots(
     }
     const id = ordered[i].id;
     const pin = pinned?.(id, i);
-    const slot = pin ?? (free.length > 0 ? (free.pop() as number) : next++);
+    const guard = guardOf?.(id);
+    // 守卫域内节点独占槽位：既不放回 free 供无条件节点复用，
+    // 也不复用无条件节点释放的槽位，保证禁用步的 hold / reset 语义不被无关信号覆盖。
+    const isGuarded = guard !== undefined && guard !== '';
+    const slot = pin ?? (isGuarded
+      ? next++
+      : (free.length > 0 ? (free.pop() as number) : next++));
     slotById.set(id, slot);
-    live.push({ id, slot, end: lastUse.get(id) ?? i, pinned: pin !== undefined });
+    live.push({ id, slot, end: lastUse.get(id) ?? i, pinned: pin !== undefined || isGuarded });
   }
   const maxLive = live.length;
   return { slotById, slots: Math.max(next, firstSlot), maxLive };
@@ -867,6 +1428,16 @@ function partitionContexts(graph: Elaborated, ctx: GraphContext): PartitionConte
   if (parts && parts.length > 0) {
     return parts.map((p) => {
       const wanted = new Set(p.nodes.map((n) => n.id));
+      // 数组方言在 optimize 前注入的合成输出标量节点及其上游算子须随所属块纳入分区
+      const synthetic = ctx.all.filter((n) => n.id.includes(':out:') && n.blockId !== undefined &&
+        p.nodes.some((orig) => orig.blockId === n.blockId));
+      const byId = new Map(ctx.all.map((n) => [n.id, n]));
+      for (const node of synthetic) {
+        wanted.add(node.id);
+        for (const token of node.in) {
+          if (typeof token === 'string' && byId.has(token)) wanted.add(token);
+        }
+      }
       return {
         kind: p.kind,
         nodes: ctx.all.filter((n) => wanted.has(n.id)).sort((a, b) => a.order - b.order),
@@ -902,13 +1473,28 @@ function partitionContexts(graph: Elaborated, ctx: GraphContext): PartitionConte
 function partitionSources(ctx: GraphContext, pc: PartitionContext): Source[] {
   const legal = new Set(pc.legalSources);
   const hasLegal = legal.size > 0;
+  // 连续分区若因跨分区依赖包含了受控离散节点，必须保留其读取的 1/z 状态源槽位，
+  // 否则解释器把该槽位当 0，导致连续侧控制器输出与离散侧不一致。
+  const referenced = new Set<number>();
+  if (pc.kind === 'continuous') {
+    for (const n of pc.nodes) {
+      for (const token of n.in) {
+        if (typeof token === 'number') referenced.add(token);
+        else if (typeof token === 'string') {
+          const ref = refOfToken(ctx, token);
+          if (ref?.kind === 'source') referenced.add(ref.slot);
+        }
+      }
+    }
+  }
   return ctx.sources.filter((s) => {
-    if (pc.kind === 'continuous' && s.kind === 'unitdelay-state') return false;
+    if (pc.kind === 'continuous' && s.kind === 'unitdelay-state' && !referenced.has(s.slot)) return false;
     if (pc.kind === 'discrete' && s.kind === 'integrator-state') return false;
     // 离散分区始终保留全部 1/z 状态源槽位：即使某状态只被探针/观测器读取（未进入闭包），
     // 其固定槽位也不能缺失，否则解释器按槽位序对齐 stateLayout 离散数组会整体错位。
     if (pc.kind === 'discrete' && s.kind === 'unitdelay-state' && ctx.hasSignalStores) return true;
-    if (s.kind === 'input' || s.kind === 'constant' || s.kind === 'zoh-latch') return true;
+    if (pc.kind === 'continuous' && s.kind === 'unitdelay-state' && referenced.has(s.slot)) return true;
+    if (s.kind === 'input' || s.kind === 'constant' || s.kind === 'zoh-latch' || s.kind === 'guard-hold') return true;
     return !hasLegal || legal.has(s.id);
   }).map((s) => ({ ...s }));
 }
@@ -1154,10 +1740,13 @@ function buildPartitionPlan(
   ];
   const lastUse = computeLastUse(ordered, (t) => resolveRef(ctx, t), tailUses);
 
-  // 与 T10 一致：循环体固定槽位窗口 = [plan.sources.length, +maxLoopBodySlots)。
-  // 用本分区已隔离的 sources 长度，避免过滤后的槽位窗口与解释器推导错位。
+  // 与 T10 一致：循环体固定槽位窗口 = [固定源标量槽位数, +maxLoopBodySlots)。
+  // 用本分区已隔离的 sources 跨度总标量数，避免过滤后的槽位窗口与解释器推导错位。
   const partitionSourceList = partitionSources(ctx, pc);
-  const loopStart = partitionSourceList.length;
+  const loopStart = partitionSourceList.reduce(
+    (sum, s) => sum + ((s as Source & { size?: number }).size ?? 1),
+    0,
+  );
   const pinned = (id: string, index: number): number | undefined => {
     if (ctx.loopBodySlots === 0) return undefined;
     const node = ordered[index];
@@ -1165,7 +1754,26 @@ function buildPartitionPlan(
     if (k !== 'general-for' && k !== 'bounded-for') return undefined;
     return loopStart + (index % ctx.loopBodySlots);
   };
-  const assign = linearScanSlots(ordered, lastUse, ctx.fixedSlots, pinned);
+  const guardById = new Map<string, string | undefined>();
+  for (const n of ordered) {
+    const guard = guardOfWorkNode(n, ctx.guards, ctx.guardByBlock);
+    if (guard !== undefined && guard !== '') guardById.set(n.id, guard);
+  }
+  const assign = linearScanSlots(ordered, lastUse, ctx.fixedSlots, pinned, (id) => guardById.get(id));
+
+  // 数组方言向量输出：合成标量 identity 节点安排在复用区尾部连续槽位，
+  // 保证端口 y 的 vec[N]/mat[R,C] 分量按行主序连续存放；标量模型不触发。
+  const vectorOutputSlots = new Map<string, number>();
+  const vectorOutputShapes = new Map<string, { size: number; shape: string }>();
+  let vectorCursor = assign.slots;
+  for (const [port, info] of ctx.expandedOutputs) {
+    if (!info.ids.every((id) => ids.has(id))) continue;
+    const base = vectorCursor;
+    info.ids.forEach((id, k) => assign.slotById.set(id, base + k));
+    vectorCursor += info.size;
+    vectorOutputSlots.set(port, base);
+    vectorOutputShapes.set(port, { size: info.size, shape: info.shape });
+  }
 
   const toOperand = (token: Operand): Operand => {
     const ref = resolveRef(ctx, token);
@@ -1207,18 +1815,38 @@ function buildPartitionPlan(
     };
   });
 
-  const sinks: Sink[] = sinkTokens.map((s) => ({
-    name: s.name,
-    slot: toSlot(s.token),
-    kind: 'unitdelay' as const,
-    blockId: s.blockId,
-    period: s.period,
-  }));
+  const sizeAtSlot = (slot: number): number => {
+    const shape = ctx.slotShapes[slot];
+    return shape !== undefined ? shapeSize(shape) : 1;
+  };
+
+  const sinks: Sink[] = sinkTokens.map((s) => {
+    const slot = toSlot(s.token);
+    const size = sizeAtSlot(slot);
+    return {
+      name: s.name,
+      slot,
+      kind: 'unitdelay' as const,
+      blockId: s.blockId,
+      period: s.period,
+      ...(size > 1 ? { size } : {}),
+    } as Sink;
+  });
 
   const planOutputs: PlanOutput[] = outputs.map((o) => {
-    if (o.slot !== undefined) return { name: o.name, slot: o.slot };
-    if (o.token !== undefined) return { name: o.name, slot: toSlot(o.token) };
-    return { name: o.name, slot: ordered.length > 0 ? (assign.slotById.get(ordered[ordered.length - 1].id) ?? 0) : 0 };
+    const vectorSlot = vectorOutputSlots.get(o.name);
+    const vectorShape = vectorOutputShapes.get(o.name);
+    const base: PlanOutput = vectorSlot !== undefined
+      ? { name: o.name, slot: vectorSlot }
+      : o.slot !== undefined
+        ? { name: o.name, slot: o.slot }
+        : o.token !== undefined
+          ? { name: o.name, slot: toSlot(o.token) }
+          : { name: o.name, slot: ordered.length > 0 ? (assign.slotById.get(ordered[ordered.length - 1].id) ?? 0) : 0 };
+    const size = vectorShape?.size ?? sizeAtSlot(base.slot);
+    return size > 1
+      ? ({ ...base, size, ...(vectorShape !== undefined ? { shape: vectorShape.shape } : {}) } as PlanOutput)
+      : base;
   });
 
   const warnings = collectWarnings(graph);
@@ -1232,6 +1860,20 @@ function buildPartitionPlan(
     ...(ctx.loopBodySlots > 0 ? { maxLoopBodySlots: ctx.loopBodySlots } : {}),
   };
 
+  const slots = Math.max(assign.slots, ctx.fixedSlots);
+  const allocatedSlots = Math.max(slots, vectorCursor);
+  const planSlotShapes: Record<number, string> = {};
+  for (const src of partitionSourceList) {
+    const shape = ctx.slotShapes[src.slot];
+    if (shape !== undefined) planSlotShapes[src.slot] = shape;
+  }
+  for (const [port, shape] of vectorOutputShapes) {
+    const base = vectorOutputSlots.get(port);
+    if (base !== undefined) planSlotShapes[base] = shape.shape;
+  }
+  for (const info of ctx.expandedInputs.values()) {
+    if (planSlotShapes[info.slot] === undefined) planSlotShapes[info.slot] = info.shape;
+  }
   return {
     partition: pc.kind,
     period: pc.period,
@@ -1239,10 +1881,16 @@ function buildPartitionPlan(
     flow,
     sources: partitionSourceList,
     nodes,
-    slots: Math.max(assign.slots, ctx.fixedSlots),
+    slots: allocatedSlots,
     outputs: planOutputs,
     sinks,
     constants: { ...ctx.constants },
+    ...(Object.keys(ctx.romConstants).length > 0
+      ? { romConstants: Object.fromEntries(Object.entries(ctx.romConstants).map(([name, values]) => [name, [...values]])) }
+      : {}),
+    ...(Object.keys(planSlotShapes).length > 0
+      ? { slotShapes: planSlotShapes, totalSlots: allocatedSlots }
+      : {}),
   };
 }
 
@@ -1255,16 +1903,22 @@ function buildStateLayout(ctx: GraphContext): StateLayout {
   const kindToGroup: Record<StateNode['kind'], 'continuous' | 'discrete' | 'zoh'> = {
     integrator: 'continuous', unitdelay: 'discrete', zoh: 'zoh',
   };
+  const cursor: Record<'continuous' | 'discrete' | 'zoh', number> = { continuous: 0, discrete: 0, zoh: 0 };
   for (const s of [...ctx.states].sort((a, b) => a.id.localeCompare(b.id))) {
-    const group = groups[kindToGroup[s.kind]];
+    const groupKind = kindToGroup[s.kind];
+    const group = groups[groupKind];
     const src = ctx.sourceById.get(s.id);
+    const shape = ctx.stateShapes.get(s.id) ?? 'scalar';
+    const size = shape === 'scalar' ? 1 : shapeSize(shape);
     group.push({
       id: s.id,
-      index: group.length,
+      index: cursor[groupKind],
       blockId: s.blockId,
       kind: s.kind,
       ...(src !== undefined ? { slot: src.slot } : {}),
+      ...(size > 1 ? { size, shape } : {}),
     });
+    cursor[groupKind] += size;
   }
   return groups;
 }
@@ -1279,7 +1933,8 @@ function buildInputSources(graph: Elaborated, ctx: GraphContext): Record<string,
     result[decl.name] = {
       name: decl.name,
       ...(decl.tunable !== undefined ? { tunable: decl.tunable } : {}),
-      ...(decl.default !== undefined ? { defaultValue: decl.default } : {}),
+      // 数组默认值待初值展开阶段（P1/P3）支持，P0 仅接受标量
+      ...(typeof decl.default === 'number' ? { defaultValue: decl.default } : {}),
       type: decl.type,
       ...(src !== undefined ? { slot: src.slot } : {}),
     };
@@ -1610,7 +2265,9 @@ function buildGuardBindings(
   guards: readonly PlanGuardDecl[],
   discretePlan: ComputePlan,
   continuousPlan: ComputePlan,
+  partition: 'discrete' | 'continuous',
 ): PlanGuardBinding[] {
+  const partitionPlan = partition === 'discrete' ? discretePlan : continuousPlan;
   const planNodes = [...discretePlan.nodes, ...continuousPlan.nodes];
   const slotOf = (token: Operand): number | undefined => {
     const ref = resolveRef(ctx, token);
@@ -1621,6 +2278,18 @@ function buildGuardBindings(
     }
     const value = guardRefToOperand(ref);
     return typeof value === 'number' ? value : undefined;
+  };
+  /** 按当前分区解析 Outport 上游生产者的槽位（用于 active 步采样保持寄存器） */
+  const outportSlotOf = (item: PlanGuardDecl['outportSources'][number]): number | undefined => {
+    const ref = resolveRef(ctx, `${item.source.block}:${item.source.port}`);
+    if (ref.kind === 'node') {
+      const node = partitionPlan.nodes.find((n) => n.id === ref.id);
+      if (node) return node.out;
+      return undefined;
+    }
+    if (ref.kind === 'source') return ref.slot;
+    if (ref.kind === 'literal') return ctx.literalSlots.get(ref.value);
+    return undefined;
   };
   return guards.map((decl) => {
     const binding: PlanGuardBinding = { guard: decl.guard };
@@ -1653,6 +2322,24 @@ function buildGuardBindings(
       }
       if (disabledResets.length > 0) binding.disabledResets = disabledResets;
     }
+    const outportHolds: NonNullable<PlanGuardBinding['outportHolds']> = [];
+    (decl.outportSources ?? []).forEach((item, index) => {
+      const slot = outportSlotOf(item);
+      const holdSlot = ctx.sourceById.get(`${decl.guard}\u0000${item.name}`)?.slot;
+      if (slot === undefined || slot < 0 || holdSlot === undefined) return;
+      const shape = partitionPlan.slotShapes?.[slot];
+      const size = shape !== undefined && shape !== 'scalar' ? shapeSize(shape) : 1;
+      outportHolds.push({
+        index,
+        name: item.name,
+        slot,
+        holdSlot,
+        size,
+        initialOutput: item.initialOutput,
+        disabledOutput: item.disabledOutput ?? decl.disabledOutput,
+      });
+    });
+    if (outportHolds.length > 0) binding.outportHolds = outportHolds;
     return binding;
   });
 }
@@ -1662,11 +2349,11 @@ function buildGuardBindings(
 /** T08 冻结签名：makePlan(graph, rateInfo?) -> { plans, executable, diagnostics } */
 export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo): ReturnType<MakePlanStage> => {
   const g = readExtras(graph);
-  const ctx = collectContext(graph, rateInfo);
   const diagnostics: Diagnostic[] = [
     ...(graph.diagnostics ?? []),
     ...(graph.partitions ?? []).flatMap((p) => p.diagnostics ?? []),
   ];
+  const ctx = collectContext(graph, rateInfo, diagnostics);
   const solverConfig: SolverConfig = g.solverConfig ?? g.config?.solver ?? { type: 'fixed-step-euler' };
   const tick = buildTick(graph, rateInfo, solverConfig);
   const parts = partitionContexts(graph, ctx);
@@ -1682,12 +2369,74 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
   const discrete = byKind('discrete');
 
   const stateLayout = buildStateLayout(ctx);
-  const initialValues: Record<string, number> = {
+  const rawInitial: Record<string, RawShapeValue> = {
     ...(g.initialValues ?? {}),
     ...(g.stateInitialValues ?? {}),
   };
+  const initialValues: InitialValues = {};
+  for (const [key, value] of Object.entries(rawInitial)) {
+    initialValues[key] = typeof value === 'number' ? value : flattenRowMajor(value);
+  }
   for (const entry of [...stateLayout.continuous, ...stateLayout.discrete, ...stateLayout.zoh]) {
-    if (initialValues[entry.id] === undefined) initialValues[entry.id] = 0;
+    const shape = ctx.stateShapes.get(entry.id) ?? 'scalar';
+    const size = shape === 'scalar' ? 1 : shapeSize(shape);
+    const origin: DiagnosticOrigin = { blockId: entry.blockId, nodeId: entry.id };
+    const current = initialValues[entry.id];
+    if (size === 1) {
+      if (current === undefined) {
+        initialValues[entry.id] = 0;
+      } else if (Array.isArray(current)) {
+        if (current.length === 1) initialValues[entry.id] = current[0];
+        else {
+          diagnostics.push(makeDiagnostic(
+            'E_SHAPE',
+            `标量状态 ${entry.id} 的初值数组长度 ${current.length} 必须为 1`,
+            `/initialValues/${entry.id}`,
+            { origin },
+          ));
+          initialValues[entry.id] = 0;
+        }
+      }
+    } else if (!Array.isArray(current)) {
+      if (current !== undefined) {
+        diagnostics.push(makeDiagnostic(
+          'E_SHAPE',
+          `状态 ${entry.id} 形状 ${shape} 需要 ${size} 元素数组初值，实际为标量`,
+          `/initialValues/${entry.id}`,
+          { origin },
+        ));
+      }
+      initialValues[entry.id] = new Array<number>(size).fill(0);
+    } else if (current.length !== size) {
+      diagnostics.push(makeDiagnostic(
+        'E_SHAPE',
+        `状态 ${entry.id} 初值长度 ${current.length} 与形状 ${shape} 元素数 ${size} 不一致`,
+        `/initialValues/${entry.id}`,
+        { origin },
+      ));
+      initialValues[entry.id] = Array.from({ length: size }, (_, i) => current[i] ?? 0);
+    }
+  }
+
+  // 绝对资源上限检查（R27 / V11）：超限报 E_SHAPE_RANGE，不崩溃、不生成超大计划
+  const dynamicSignalElements = Math.max(
+    1,
+    ...[...ctx.stateShapes.values()].map((spec) => shapeSize(spec)),
+    ...Object.entries(ctx.slotShapes)
+      .filter(([slot]) => !ctx.constantSourceArrays.has(Number(slot)))
+      .map(([, spec]) => shapeSize(spec)),
+  );
+  const romElements = Math.max(
+    0,
+    ...[...ctx.constantSourceArrays.values()].map((values) => values.length),
+    ...Object.values(g.constantValues ?? {}).map((values) => flattenRowMajor(values).length),
+    ...Object.values(ctx.romConstants).map((values) => values.length),
+  );
+  const totalSlots = Math.max(discrete.slots, continuous.slots, ctx.fixedSlots);
+  try {
+    checkShapeLimits({ dynamicSignalElements, romElements, totalSlots, loopBound: ctx.loopBodySlots });
+  } catch (err) {
+    diagnoseShapeError(err, diagnostics, '/graph');
   }
   const slotOfProbe = (token: Operand): number => {
     const ref = resolveRef(ctx, token);
@@ -1712,13 +2461,33 @@ export const makePlan: MakePlanStage = (graph: Elaborated, rateInfo?: RateInfo):
         enableSource: resolveGuardPort(ctx, decl.enableSource),
       }))
     : undefined;
+  // 仅非标量模型（数组 x0/value、shape、数组方言 Compute、romConstants）在 ComputePlan
+  // 上附带 stateLayout 供解释器按真实下标读写多元素状态；标量历史模型逐字段保持 V14 golden。
+  const hasNonScalarShape =
+    Object.keys(ctx.slotShapes).length > 0 ||
+    Object.keys(discrete.slotShapes ?? {}).length > 0 ||
+    Object.keys(continuous.slotShapes ?? {}).length > 0 ||
+    Object.keys(ctx.romConstants).length > 0 ||
+    Object.values(g.inputShapes ?? {}).some((spec) => spec !== 'scalar') ||
+    Object.values(g.outputShapes ?? {}).some((spec) => spec !== 'scalar');
+  if (hasNonScalarShape) {
+    (discrete as GuardedComputePlan).stateLayout = stateLayout;
+    (continuous as GuardedComputePlan).stateLayout = stateLayout;
+  }
   if (guards) {
     (discrete as GuardedComputePlan).guards = guards;
     (continuous as GuardedComputePlan).guards = guards;
-    const bindings = buildGuardBindings(ctx, guards, discrete, continuous);
-    (discrete as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = bindings;
-    (continuous as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = bindings;
-    guardBindingsForExecutable = bindings;
+    const discreteBindings = buildGuardBindings(ctx, guards, discrete, continuous, 'discrete');
+    const continuousBindings = buildGuardBindings(ctx, guards, discrete, continuous, 'continuous');
+    discreteBindings.forEach((binding, i) => {
+      if ((binding.outportHolds ?? []).length > 0) binding.holdSource = true;
+      else if ((continuousBindings[i]?.outportHolds ?? []).length > 0) {
+        continuousBindings[i].holdSource = true;
+      }
+    });
+    (discrete as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = discreteBindings;
+    (continuous as ComputePlan & { guardBindings?: PlanGuardBinding[] }).guardBindings = continuousBindings;
+    guardBindingsForExecutable = discreteBindings;
   }
 
   const executable: ExecutablePlan = {

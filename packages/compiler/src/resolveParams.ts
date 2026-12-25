@@ -130,7 +130,8 @@ export function resolveBlockParameterRefs(
       if (
         lookup?.kind === 'non-identifier' &&
         !(type === 'UnitDelay' || type === 'ZOH') &&
-        key !== 'ts'
+        key !== 'ts' &&
+        !Array.isArray(raw)
       ) {
         diagnostics.push(
           makeDiagnostic(

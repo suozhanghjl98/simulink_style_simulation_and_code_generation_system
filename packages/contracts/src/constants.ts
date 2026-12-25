@@ -103,6 +103,10 @@ export const EXTENDED_DIAGNOSTIC_CODES = {
   E_ENABLE_IDENTIFIER: 'E_ENABLE_IDENTIFIER',
   /** 使能子系统：使能信号为常量（warning，不阻断） */
   W_ENABLE_CONSTANT: 'W_ENABLE_CONSTANT',
+  /** 形状：形状不兼容/端口与连线冲突/禁止单行↔单列自动转换/数组条件用于 if/信号存储使用数组 */
+  E_SHAPE: 'E_SHAPE',
+  /** 形状：绝对资源规模超限（动态信号/ROM/总槽位/循环上界） */
+  E_SHAPE_RANGE: 'E_SHAPE_RANGE',
 } as const;
 
 export type KnownDiagnosticCode =
@@ -155,6 +159,8 @@ export const DIAGNOSTIC_SEVERITY: Record<KnownDiagnosticCode, 'error' | 'warning
   E_ENABLE_DEPENDENCY: 'error',
   E_ENABLE_IDENTIFIER: 'error',
   W_ENABLE_CONSTANT: 'warning',
+  E_SHAPE: 'error',
+  E_SHAPE_RANGE: 'error',
 };
 
 export const ERROR_CODES: readonly KnownDiagnosticCode[] = Object.keys(
@@ -223,6 +229,7 @@ export const SOURCE_KINDS = [
   'input',
   'constant',
   'boundary',
+  'guard-hold',
 ] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 

@@ -33,6 +33,12 @@ import type {
 } from '@ode/contracts';
 import { DIAGNOSTIC_CODES, EXTENDED_DIAGNOSTIC_CODES, VALUE_TYPES } from '../../contracts/src/constants';
 import { makeDiagnostic } from '../../contracts/src/diagnostics';
+import {
+  equivalentShape,
+  normalizeLegacyShape,
+  parseShape,
+  type ShapeSpec,
+} from '../../contracts/src/shape';
 import type { GuardDecl, GuardKey, GuardedLine } from './expandSubsystems';
 
 const SEP = '\u0000';
@@ -40,6 +46,7 @@ const SEP = '\u0000';
 interface Shape {
   type?: ValueType;
   dimension?: number;
+  spec?: ShapeSpec;
 }
 
 interface TaggedLine {
@@ -102,6 +109,7 @@ function flatLineKey(line: Line): string {
     String(line?.type ?? ''),
     String(line?.dimension ?? ''),
     String(line?.signal ?? ''),
+    ...(line?.shape !== undefined ? [String(line.shape)] : []),
   ].join(SEP);
 }
 
@@ -128,26 +136,82 @@ function readDimension(raw: unknown): number | undefined {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
 }
 
-/** 信号形状优先取别名块 params 声明，其次取连线属性；缺省视为通配 */
+function readShape(raw: unknown): ShapeSpec | undefined {
+  return typeof raw === 'string' && raw !== '' ? raw : undefined;
+}
+
+/** 信号形状优先取别名块 params 声明，其次取连线属性；无 shape 时保持既有通配口径 */
 function shapeOf(params: Record<string, unknown> | undefined, line?: Line): Shape {
   const shape: Shape = {};
   const type = readType(params?.type) ?? readType(line?.type);
   const dimension = readDimension(params?.dimension) ?? readDimension(line?.dimension);
+  const spec = readShape(params?.shape) ?? readShape(line?.shape);
   if (type) shape.type = type;
   if (dimension !== undefined) shape.dimension = dimension;
+  if (spec !== undefined) shape.spec = spec;
   return shape;
+}
+
+/** 仅当端点/连线显式给出历史 type/dimension 时才能规范化为 ShapeSpec；完全缺省保持通配 */
+function explicitLegacyShapeSpec(shape: Shape): ShapeSpec | undefined {
+  if (shape.dimension !== undefined || shape.type !== undefined) {
+    try {
+      return normalizeLegacyShape(shape.type, shape.dimension);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function compatible(a: Shape, b: Shape): boolean {
   if (a.type && b.type && a.type !== b.type) return false;
-  if (a.dimension !== undefined && b.dimension !== undefined && a.dimension !== b.dimension) {
+  if (a.spec === undefined && b.spec === undefined) {
+    if (a.dimension !== undefined && b.dimension !== undefined && a.dimension !== b.dimension) {
+      return false;
+    }
+    return true;
+  }
+  try {
+    if (a.spec !== undefined) parseShape(a.spec);
+    if (b.spec !== undefined) parseShape(b.spec);
+    if (a.spec !== undefined && b.spec !== undefined) {
+      return equivalentShape(a.spec, b.spec);
+    }
+    // 单侧声明 shape：另一侧仅有历史 type/dimension 时按归一化等价类比对；完全缺省保持通配
+    const declared = a.spec !== undefined ? a.spec : b.spec;
+    if (declared === undefined) return true;
+    const legacy = a.spec === undefined ? explicitLegacyShapeSpec(a) : explicitLegacyShapeSpec(b);
+    return legacy === undefined || equivalentShape(declared, legacy);
+  } catch {
     return false;
   }
-  return true;
 }
 
 function shapeText(shape: Shape): string {
-  return `type=${shape.type ?? 'any'}, dimension=${shape.dimension ?? 'any'}`;
+  const base = `type=${shape.type ?? 'any'}, dimension=${shape.dimension ?? 'any'}`;
+  return shape.spec !== undefined ? `${base}, shape=${shape.spec}` : base;
+}
+
+function shapeInvolved(a: Shape, b: Shape): boolean {
+  return a.spec !== undefined || b.spec !== undefined;
+}
+
+/** 涉及 ShapeSpec 的不兼容报 E_SHAPE；纯历史 type/dimension 冲突保持 E_GOTO_TAG */
+function mismatchError(
+  diagnostics: Diagnostic[],
+  message: string,
+  path: string,
+  diagnosticOrigin: DiagnosticOrigin,
+  shaped: boolean,
+): void {
+  if (shaped) {
+    diagnostics.push(makeDiagnostic(EXTENDED_DIAGNOSTIC_CODES.E_SHAPE, message, path, {
+      origin: diagnosticOrigin,
+    }));
+  } else {
+    tagError(diagnostics, message, path, diagnosticOrigin);
+  }
 }
 
 function declaredPeriod(block: SemanticBlock | undefined): string | undefined {
@@ -335,21 +399,23 @@ function analyze(normalized: NormalizedSemantic): Analysis {
     if (!entry) continue;
     const declShape = shapeOf(decl.block.params);
     if (!compatible(entry.shape, declShape)) {
-      tagError(
+      mismatchError(
         diagnostics,
         `tag "${decl.tag}" 类型/维度不符：Goto ${entry.decl.block.id} 为 ${shapeText(entry.shape)}，From ${decl.block.id} 声明为 ${shapeText(declShape)}`,
         `/blocks/${decl.index}/params/type`,
         origin(decl.block.id, 'y'),
+        shapeInvolved(entry.shape, declShape),
       );
     }
     for (const { line, index } of decl.outputLines) {
       const fromShape = shapeOf(decl.block.params, line);
       if (!compatible(entry.shape, fromShape)) {
-        tagError(
+        mismatchError(
           diagnostics,
           `tag "${decl.tag}" 类型/维度不符：Goto ${entry.decl.block.id} 为 ${shapeText(entry.shape)}，From ${decl.block.id} 输出线 ${line.id} 为 ${shapeText(fromShape)}`,
           `/lines/${index}/type`,
           origin(decl.block.id, String(line.from?.port ?? 'y'), String(line.id ?? ''), line.signal),
+          shapeInvolved(entry.shape, fromShape),
         );
       }
     }
@@ -537,6 +603,9 @@ export function flatten(normalized: NormalizedSemantic): FlattenResult {
       period: signalPeriod(line.from.block, blockById),
       ...(line.signal !== undefined ? { signal: line.signal } : {}),
       kind: 'signal',
+      ...(line.shape !== undefined ? { shape: line.shape } : {}),
+      ...(line.dimension !== undefined && line.dimension > 1 ? { dimension: line.dimension } : {}),
+      ...(line.type === 'vector' ? { type: line.type } : {}),
     };
   });
 

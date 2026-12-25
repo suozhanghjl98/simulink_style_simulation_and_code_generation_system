@@ -114,7 +114,7 @@ describe('createInspector / 诊断定位', () => {
       'body', 'bodySource', 'scriptFile', 'language',
     ]);
     expect(inspector.paramPanel.schema.properties?.language).toMatchObject({
-      enum: ['python-subset', 'odepy'],
+      enum: ['python-subset', 'odepy', 'matlab-subset'],
       default: 'python-subset',
     });
     expect(inspector.paramPanel.uiSchema.body).toMatchObject({ 'ui:widget': 'hidden' });

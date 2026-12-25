@@ -36,6 +36,7 @@ import {
   guardMetaOf,
   guardOfBlockId,
   snapshotOf,
+  spanSize,
   type GuardDeclLike,
   type GuardKey,
   type SolverState,
@@ -154,8 +155,10 @@ export interface StepResult {
   dueGroups: RateGroup[];
   /** 本步到期速率组的输出赋值（最后一次到期组覆盖同名输出） */
   outputs: Record<string, number>;
-  /** 探针 id → 本步记录值（积分之后） */
+  /** 探针 id → 本步记录值（积分之后；向量探针取首元素，完整分量见 probeSpans） */
   probes: Record<string, number>;
+  /** 向量探针按行主序展平的 name[0]…name[N-1] 值；仅存在跨度探针时附带 */
+  probeSpans?: Record<string, number[]>;
   trace: StepEvent[];
   continuousSlots: readonly number[];
   /** 最后一个到期速率组的求值槽位；无到期组时为空 */
@@ -177,13 +180,13 @@ export interface EulerSolverOptions {
   zohSlots?: Record<string, number>;
   /** ZOH 状态 id → 所属速率组 period */
   zohPeriods?: Record<string, string>;
-  /** ZOH 输入链采样函数；优先级高于 zohSlots / 输出名推断 */
+  /** ZOH 输入链采样函数；优先级高于 zohSlots / 输出名推断；向量可返回行主序数组 */
   zohSampler?: (
     entry: StateEntry,
     slots: SlotVector,
     time: number,
     inputs: EvalInputs,
-  ) => number;
+  ) => number | readonly number[];
   /** 可调输入初值；未给出时取 inputSources 的 defaultValue */
   inputs?: EvalInputs;
   /** 运行时私有历史缓冲容量（不写入 ComputePlan） */
@@ -245,6 +248,39 @@ function probeSlotOf(probes: readonly ProbeBinding[], names: readonly string[]):
 function readSlot(slots: SlotVector, index: number): number {
   const value = slots[index];
   return value === undefined ? 0 : value;
+}
+
+/** Sink 的整段写回长度：size 优先，其次 shape / slotShapes */
+function sinkSpanSize(sink: ComputePlan['sinks'][number], plan: ComputePlan): number {
+  const typed = sink as ComputePlan['sinks'][number] & { size?: number; shape?: string };
+  return spanSize({ size: typed.size, shape: typed.shape ?? plan.slotShapes?.[sink.slot] });
+}
+
+/** 探针跨度长度：显式 size/shape 优先，其次 slotShapes，最后按状态条目 size */
+function probeSpanOf(
+  probe: ProbeBinding,
+  plan: ExecutablePlan,
+  index: StateIndex,
+): { size: number; entry?: StateEntry } {
+  const typed = probe as ProbeBinding & { size?: number; shape?: string; partition?: string };
+  const entry = [probe.signal, probe.name, probe.id]
+    .filter((x): x is string => x !== undefined)
+    .map((token) => index.byId.get(token))
+    .find((e) => e !== undefined);
+  if (typeof typed.size === 'number' && Number.isInteger(typed.size) && typed.size >= 1) {
+    return { size: typed.size, entry };
+  }
+  const partitionShape = probe.slot !== undefined
+    ? (typed.partition === 'discrete' ? plan.discretePlan.slotShapes?.[probe.slot]
+      : typed.partition === 'continuous' ? plan.continuousPlan.slotShapes?.[probe.slot]
+        : undefined)
+    : undefined;
+  const shape = typed.shape ?? partitionShape
+    ?? (probe.slot !== undefined
+      ? plan.continuousPlan.slotShapes?.[probe.slot] ?? plan.discretePlan.slotShapes?.[probe.slot]
+      : undefined);
+  if (shape !== undefined) return { size: spanSize({ shape }), entry };
+  return { size: entry ? spanSize(entry) : 1, entry };
 }
 
 /** 与 T10 一致的固定槽位源 → 状态条目映射（同类按 slot 序计数） */
@@ -460,6 +496,32 @@ export class EulerSolver {
     return [...(this.probeLog.get(id) ?? [])];
   }
 
+  /** 向量探针的展平分量日志：readProbe('p[0]')、readProbe('p[1]')... */
+  readProbeSpan(id: string): number[] {
+    const direct = this.probeLog.get(id);
+    if (direct !== undefined) return [...direct];
+    const probe = this.plan.probes.find((p) => p.id === id);
+    if (!probe) return [];
+    const { size } = probeSpanOf(probe, this.plan, this.index);
+    const result: number[] = [];
+    for (let k = 0; k < size; k += 1) {
+      const series = this.probeLog.get(`${id}[${k}]`) ?? [];
+      for (let i = 0; i < series.length; i += 1) result[i] = series[i];
+    }
+    return result;
+  }
+
+  /** 按状态条目跨度展开导数槽位，保证 dx.length === continuous.length */
+  private derivativesOf(slots: SlotVector): number[] {
+    const dx: number[] = [];
+    for (const entry of this.index.continuous) {
+      const base = this.derivativeSlot(entry);
+      const span = spanSize(entry);
+      for (let k = 0; k < span; k += 1) dx.push(readSlot(slots, base + k));
+    }
+    return dx;
+  }
+
   /** 单步：按 SolverConfig.type 与是否存在离散节拍分派积分器 */
   step(): StepResult {
     if (!this.hasMacroStep) return this.stepContinuousAdaptive();
@@ -485,7 +547,7 @@ export class EulerSolver {
       time,
       inputs,
     );
-    const dx = this.index.continuous.map((entry) => readSlot(startSlots, this.derivativeSlot(entry)));
+    const dx = this.derivativesOf(startSlots);
 
     let y = Array.from(this.stateValue.continuous);
     let accepted = 0;
@@ -550,7 +612,7 @@ export class EulerSolver {
       inputs,
     );
     this.lastContinuousSlots = Array.from(finalSlots);
-    const probes = this.recordProbes(finalSlots, []);
+    const { probes, probeSpans } = this.recordProbes(finalSlots, []);
     trace.push(event('probe'));
     this.history.push(snapshotOf(this.stateValue, endTime));
     this.commitGuardActive();
@@ -562,6 +624,7 @@ export class EulerSolver {
       dueGroups: [],
       outputs: {},
       probes,
+      ...(probeSpans !== undefined ? { probeSpans } : {}),
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots: [],
@@ -584,8 +647,9 @@ export class EulerSolver {
     // 1) 连续 ComputePlan 求值：使用当前连续状态（ZOH 尚未锁存）
     trace.push(event('continuous-eval'));
     const continuousSlots = this.evaluate(this.plan.continuousPlan, snapshotOf(this.stateValue, time), time, inputs);
+    this.commitGuardHold(continuousSlots, this.plan.continuousPlan);
     this.lastContinuousSlots = Array.from(continuousSlots);
-    const dx = this.index.continuous.map((entry) => readSlot(continuousSlots, this.derivativeSlot(entry)));
+    const dx = this.derivativesOf(continuousSlots);
 
     // 2) 到期速率组按周期从小到大执行
     const dueGroups = this.rateGroups.filter((group) => isDue(n, group.k));
@@ -594,13 +658,17 @@ export class EulerSolver {
     for (const group of dueGroups) {
       const extra = { k: group.k, period: group.period };
 
-      // 2a) ZOH 节拍开头锁存 u(kT_i) 为 z[k]：当拍可见、区间内恒定
+      // 2a) ZOH 节拍开头锁存 u(kT_i) 为 z[k]：按跨度整段拷贝，当拍可见、区间内恒定
       for (const entry of this.zohByGroup.get(this.groupKey(group)) ?? []) {
         if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
-        const value = this.sampleZoh(entry, continuousSlots, time, inputs);
-        if (value === undefined) continue;
-        this.stateValue.zoh[entry.index] = value;
-        trace.push(event('zoh-latch', { ...extra, name: entry.id, value }));
+        const values = this.sampleZoh(entry, continuousSlots, time, inputs);
+        if (values === undefined) continue;
+        const span = spanSize(entry);
+        for (let k = 0; k < span; k += 1) {
+          const index = entry.index + k;
+          if (index < this.stateValue.zoh.length) this.stateValue.zoh[index] = values[k] ?? 0;
+        }
+        trace.push(event('zoh-latch', { ...extra, name: entry.id, value: values[0] ?? 0 }));
       }
 
       // 2b) nodes 求值（求值器内部按拓扑序；固定顺序由 T10 解释执行器保证）
@@ -608,14 +676,23 @@ export class EulerSolver {
       const slots: SlotVector = this.discreteHasWork
         ? this.evaluate(this.plan.discretePlan, snapshotOf(this.stateValue, time), time, inputs)
         : EMPTY_SLOTS;
+      this.commitGuardHold(slots, this.plan.discretePlan);
       discreteSlots = Array.from(slots);
       this.lastDiscreteSlots = discreteSlots;
 
-      // 2c) sinks 写回：整张 DAG 求值之后统一写回 x_d[k+1]
+      // 2c) sinks 写回：整张 DAG 求值之后按跨度整段写回 x_d[k+1]
       for (const sink of this.sinksOf(group)) {
         if (!this.isGuardActive(this.guardOfEntry(sink))) continue;
         const entry = this.resolveSinkEntry(sink.name, sink.blockId, sink.slot);
-        if (entry) this.stateValue.discrete[entry.index] = readSlot(slots, sink.slot);
+        const span = entry ? spanSize(entry) : sinkSpanSize(sink, this.plan.discretePlan);
+        if (entry) {
+          for (let k = 0; k < span; k += 1) {
+            const index = entry.index + k;
+            if (index < this.stateValue.discrete.length) {
+              this.stateValue.discrete[index] = readSlot(slots, sink.slot + k);
+            }
+          }
+        }
         trace.push(event('sinks', { ...extra, name: sink.name, value: readSlot(slots, sink.slot) }));
       }
 
@@ -637,7 +714,7 @@ export class EulerSolver {
     trace.push(event('integrate'));
 
     // 4) 记录探针（积分之后）
-    const probes = this.recordProbes(continuousSlots, discreteSlots);
+    const { probes, probeSpans } = this.recordProbes(continuousSlots, discreteSlots);
     trace.push(event('probe'));
 
     this.history.push(snapshotOf(this.stateValue, time));
@@ -652,6 +729,7 @@ export class EulerSolver {
       dueGroups: dueGroups.map((g) => ({ ...g })),
       outputs,
       probes,
+      ...(probeSpans !== undefined ? { probeSpans } : {}),
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots,
@@ -673,7 +751,7 @@ export class EulerSolver {
         : {}),
     };
     const slots = this.evaluate(this.plan.continuousPlan, snapshot, time, inputs);
-    return this.index.continuous.map((entry) => readSlot(slots, this.derivativeSlot(entry)));
+    return this.derivativesOf(slots);
   }
 
   private errorNorm(err: readonly number[], yNew: readonly number[], yOld: readonly number[]): number {
@@ -999,8 +1077,9 @@ export class EulerSolver {
       time,
       inputs,
     );
+    this.commitGuardHold(continuousSlots0, this.plan.continuousPlan);
     this.lastContinuousSlots = Array.from(continuousSlots0);
-    const dx = this.index.continuous.map((entry) => readSlot(continuousSlots0, this.derivativeSlot(entry)));
+    const dx = this.derivativesOf(continuousSlots0);
 
     // 2) 到期速率组按周期从小到大执行
     const dueGroups = this.rateGroups.filter((group) => isDue(n, group.k));
@@ -1010,21 +1089,34 @@ export class EulerSolver {
       const extra = { k: group.k, period: group.period };
       for (const entry of this.zohByGroup.get(this.groupKey(group)) ?? []) {
         if (!this.isGuardActive(this.guardOfEntry(entry))) continue;
-        const value = this.sampleZoh(entry, continuousSlots0, time, inputs);
-        if (value === undefined) continue;
-        this.stateValue.zoh[entry.index] = value;
-        trace.push(event('zoh-latch', { ...extra, name: entry.id, value }));
+        const values = this.sampleZoh(entry, continuousSlots0, time, inputs);
+        if (values === undefined) continue;
+        const span = spanSize(entry);
+        for (let k = 0; k < span; k += 1) {
+          const index = entry.index + k;
+          if (index < this.stateValue.zoh.length) this.stateValue.zoh[index] = values[k] ?? 0;
+        }
+        trace.push(event('zoh-latch', { ...extra, name: entry.id, value: values[0] ?? 0 }));
       }
       trace.push(event('group-eval', extra));
       const slots: SlotVector = this.discreteHasWork
         ? this.evaluate(this.plan.discretePlan, snapshotOf(this.stateValue, time), time, inputs)
         : EMPTY_SLOTS;
+      this.commitGuardHold(slots, this.plan.discretePlan);
       discreteSlots = Array.from(slots);
       this.lastDiscreteSlots = discreteSlots;
       for (const sink of this.sinksOf(group)) {
         if (!this.isGuardActive(this.guardOfEntry(sink))) continue;
         const entry = this.resolveSinkEntry(sink.name, sink.blockId, sink.slot);
-        if (entry) this.stateValue.discrete[entry.index] = readSlot(slots, sink.slot);
+        const span = entry ? spanSize(entry) : sinkSpanSize(sink, this.plan.discretePlan);
+        if (entry) {
+          for (let k = 0; k < span; k += 1) {
+            const index = entry.index + k;
+            if (index < this.stateValue.discrete.length) {
+              this.stateValue.discrete[index] = readSlot(slots, sink.slot + k);
+            }
+          }
+        }
         trace.push(event('sinks', { ...extra, name: sink.name, value: readSlot(slots, sink.slot) }));
       }
       for (const output of this.plan.discretePlan.outputs) {
@@ -1052,8 +1144,9 @@ export class EulerSolver {
       endTime,
       inputs,
     );
+    this.commitGuardHold(finalSlots, this.plan.continuousPlan);
     this.lastContinuousSlots = Array.from(finalSlots);
-    const probes = this.recordProbes(finalSlots, discreteSlots);
+    const { probes, probeSpans } = this.recordProbes(finalSlots, discreteSlots);
     trace.push(event('probe'));
 
     this.history.push(snapshotOf(this.stateValue, time));
@@ -1068,6 +1161,7 @@ export class EulerSolver {
       dueGroups: dueGroups.map((g) => ({ ...g })),
       outputs,
       probes,
+      ...(probeSpans !== undefined ? { probeSpans } : {}),
       trace,
       continuousSlots: this.lastContinuousSlots,
       discreteSlots,
@@ -1135,6 +1229,23 @@ export class EulerSolver {
     this.sinkOrdinalEntries.push(...this.index.discrete);
     for (const [slot, entry] of sourceEntryMap(this.plan.discretePlan, this.index, 'unitdelay-state')) {
       this.sinkSourceMap.set(slot, entry);
+    }
+  }
+
+  /** 提交权威分区求值得到的独立输出保持寄存器（与 internal 状态分离） */
+  private commitGuardHold(slots: SlotVector, plan: ComputePlan): void {
+    if (this.guards.length === 0 || this.stateValue.guardHold === undefined) return;
+    const hold = guardMetaOf(slots)?.guardHold;
+    if (!hold) return;
+    const bindings = (plan as ComputePlan & {
+      guardBindings?: ReadonlyArray<{ guard: GuardKey; holdSource?: boolean }>;
+    }).guardBindings ?? [];
+    for (const binding of bindings) {
+      if (binding.holdSource !== true) continue;
+      const values = hold[binding.guard];
+      if (!values) continue;
+      const target = this.stateValue.guardHold[binding.guard] ?? (this.stateValue.guardHold[binding.guard] = []);
+      for (let k = 0; k < values.length; k += 1) target[k] = values[k];
     }
   }
 
@@ -1260,10 +1371,37 @@ export class EulerSolver {
     slots: SlotVector,
     time: number,
     inputs: EvalInputs,
-  ): number | undefined {
-    if (this.zohSampler) return this.zohSampler(entry, slots, time, inputs);
+  ): readonly number[] | undefined {
+    if (this.zohSampler) {
+      const sampled = this.zohSampler(entry, slots, time, inputs);
+      return typeof sampled === 'number' ? [sampled] : sampled;
+    }
     const slot = this.zohSlot(entry);
-    return slot === undefined ? undefined : readSlot(slots, slot);
+    if (slot === undefined) return undefined;
+    const span = spanSize(entry);
+    const state = this.index.bySlot.get(slot);
+    // ZOH 输入链可能指向离散分区槽位（如 u.zoh_v2:y 实为 ud_v2_a:y），
+    // 此时 continuousSlots 中没有该槽位；改从同拍已就绪的权威离散状态读取。
+    if (state?.group === 'discrete') {
+      const values = new Array<number>(span);
+      for (let k = 0; k < span; k += 1) values[k] = this.stateValue.discrete[state.index + k] ?? 0;
+      return values;
+    }
+    if (
+      explicitOption(this.zohSlots, entry) === undefined &&
+      this.discreteSlotDecls.has(slot) && !this.continuousSlotDecls.has(slot)
+    ) {
+      // 离散分区非状态槽位：按当前快照求值一次，仅读本拍已就绪离散槽位
+      const discreteSlots = this.discreteHasWork
+        ? this.evaluate(this.plan.discretePlan, snapshotOf(this.stateValue, time), time, inputs)
+        : EMPTY_SLOTS;
+      const values = new Array<number>(span);
+      for (let k = 0; k < span; k += 1) values[k] = readSlot(discreteSlots, slot + k);
+      return values;
+    }
+    const values = new Array<number>(span);
+    for (let k = 0; k < span; k += 1) values[k] = readSlot(slots, slot + k);
+    return values;
   }
 
   private zohSlot(entry: StateEntry): number | undefined {
@@ -1330,16 +1468,34 @@ export class EulerSolver {
     return ordinal >= 0 ? this.sinkOrdinalEntries[ordinal] : undefined;
   }
 
-  private recordProbes(continuousSlots: SlotVector, discreteSlots: readonly number[]): Record<string, number> {
+  private recordProbes(
+    continuousSlots: SlotVector,
+    discreteSlots: readonly number[],
+  ): { probes: Record<string, number>; probeSpans?: Record<string, number[]> } {
     const values: Record<string, number> = {};
+    let spans: Record<string, number[]> | undefined;
     for (const probe of this.plan.probes) {
-      const value = this.probeValue(probe, continuousSlots, discreteSlots);
+      const { size } = probeSpanOf(probe, this.plan, this.index);
+      const spanValues = size > 1
+        ? this.probeSpanValues(probe, size, continuousSlots, discreteSlots)
+        : [this.probeValue(probe, continuousSlots, discreteSlots)];
+      const value = spanValues[0] ?? 0;
       values[probe.id] = value;
       const log = this.probeLog.get(probe.id) ?? [];
       log.push(value);
       this.probeLog.set(probe.id, log);
+      if (size > 1) {
+        spans ??= {};
+        spans[probe.id] = spanValues;
+        for (let k = 0; k < size; k += 1) {
+          const key = `${probe.id}[${k}]`;
+          const compLog = this.probeLog.get(key) ?? [];
+          compLog.push(spanValues[k] ?? 0);
+          this.probeLog.set(key, compLog);
+        }
+      }
     }
-    return values;
+    return { probes: values, ...(spans ? { probeSpans: spans } : {}) };
   }
 
   /**
@@ -1387,6 +1543,70 @@ export class EulerSolver {
     return undefined;
   }
 
+  /** 无到期组时的离散槽保持值；禁用且 disabledOutput='reset' 时取复位值 */
+  private heldDiscreteSlotValue(slot: number): number {
+    const state = this.index.bySlot.get(slot);
+    const base = state
+      ? this.stateValue[state.group][state.index]
+      : (this.lastDiscreteSlots.length > 0 ? readSlot(this.lastDiscreteSlots, slot) : 0);
+    const bindings = (this.plan as typeof this.plan & {
+      guardBindings?: ReadonlyArray<{ guard: string; disabledResets?: ReadonlyArray<{ slot: number; value: number }> }>;
+    }).guardBindings ?? [];
+    for (const binding of bindings) {
+      if (this.pendingGuardActive?.[binding.guard] !== false) continue;
+      for (const reset of binding.disabledResets ?? []) {
+        if (reset.slot === slot) return reset.value;
+      }
+    }
+    return base;
+  }
+
+  /**
+   * 向量/矩阵离散状态探针的权威状态条目。
+   * 多速率下 `discreteSlots` 是「最后一个到期速率组」的求值快照，奇/偶拍求值时机不同
+   * （快组 sinks 写回前后），会让绑定离散状态的向量探针隔步重复/相位抖动；
+   * 这类探针应直接按槽位绑定读同拍权威离散状态。标量历史路径不进入此分支，逐位不变。
+   */
+  private vectorDiscreteStateEntry(probe: ProbeBinding): StateEntry | undefined {
+    if (probe.slot === undefined) return undefined;
+    const entry = this.index.bySlot.get(probe.slot);
+    return entry && entry.group === 'discrete' && entry.size > 1 ? entry : undefined;
+  }
+
+  /** 若槽位对应守卫 Outport 的独立保持寄存器，返回其保持值（优先于槽位向量） */
+  private guardHoldValue(
+    domain: 'continuous' | 'discrete' | undefined,
+    slot: number,
+    k = 0,
+  ): number | undefined {
+    if (domain === undefined || this.stateValue.guardHold === undefined) return undefined;
+    const bindings = (domain === 'continuous'
+      ? this.plan.continuousPlan
+      : this.plan.discretePlan) as ComputePlan & {
+        guardBindings?: ReadonlyArray<{
+          guard: GuardKey;
+          outportHolds?: ReadonlyArray<{
+            index?: number;
+            slot: number;
+            size?: number;
+            initialOutput: number;
+          }>;
+        }>;
+      };
+    for (const binding of bindings.guardBindings ?? []) {
+      let found: number | undefined;
+      (binding.outportHolds ?? []).forEach((h, ordinal) => {
+        const size = h.size ?? 1;
+        if (slot >= h.slot && slot < h.slot + size) {
+          const values = this.stateValue.guardHold?.[binding.guard];
+          found = values?.[(h.index ?? ordinal) + (slot - h.slot) + k];
+        }
+      });
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+
   private probeValue(
     probe: ProbeBinding,
     continuousSlots: SlotVector,
@@ -1408,12 +1628,18 @@ export class EulerSolver {
     if (probe.slot !== undefined) {
       const domain = this.probeDomain(probe, tokens);
       if (domain === 'discrete') {
-        // 离散域探针只读离散槽；无到期组时退到本分区状态值，不跨到 continuousSlots
+        const hold = this.guardHoldValue(domain, probe.slot);
+        if (hold !== undefined) return hold;
+        const stateEntry = this.vectorDiscreteStateEntry(probe);
+        if (stateEntry) return this.stateValue.discrete[stateEntry.index] ?? 0;
+        // 离散域探针只读离散槽；无到期组时先读权威状态，再保持最近一拍的计算结果，
+        // 不跨到 continuousSlots，也不把非状态离散信号显示成 0。
         if (discreteSlots.length > 0) return readSlot(discreteSlots, probe.slot);
-        const state = this.index.bySlot.get(probe.slot);
-        return state ? this.stateValue[state.group][state.index] : 0;
+        return this.heldDiscreteSlotValue(probe.slot);
       }
-      if (domain === 'continuous') return readSlot(continuousSlots, probe.slot);
+      if (domain === 'continuous') {
+        return this.guardHoldValue(domain, probe.slot) ?? readSlot(continuousSlots, probe.slot);
+      }
       // 元数据缺失且两分区都声明了该槽位：明确报错，杜绝静默读错分区
       if (this.continuousSlotDecls.has(probe.slot) && this.discreteSlotDecls.has(probe.slot)) {
         throw new Error(
@@ -1437,6 +1663,77 @@ export class EulerSolver {
       if (entry) return this.stateValue[entry.group][entry.index];
     }
     return 0;
+  }
+
+  /** 跨度探针按行主序读取 N 个连续标量槽位/状态元素 */
+  private probeSpanValues(
+    probe: ProbeBinding,
+    size: number,
+    continuousSlots: SlotVector,
+    discreteSlots: readonly number[],
+  ): number[] {
+    const result = new Array<number>(size).fill(0);
+    const tokens = [probe.signal, probe.name, probe.id].filter((x): x is string => x !== undefined);
+    if (probe.slot === undefined) {
+      for (const token of tokens) {
+        const entry = this.index.byId.get(token);
+        if (entry) {
+          for (let k = 0; k < size; k += 1) {
+            result[k] = this.stateValue[entry.group][entry.index + k] ?? 0;
+          }
+          return result;
+        }
+      }
+      for (const token of tokens) {
+        const out = this.plan.discretePlan.outputs.find((o) => o.name === token);
+        if (out && discreteSlots.length > 0) {
+          for (let k = 0; k < size; k += 1) result[k] = readSlot(discreteSlots, out.slot + k);
+          return result;
+        }
+        const cout = this.plan.continuousPlan.outputs.find((o) => o.name === token);
+        if (cout) {
+          for (let k = 0; k < size; k += 1) result[k] = readSlot(continuousSlots, cout.slot + k);
+          return result;
+        }
+      }
+      return result;
+    }
+    const domain = this.probeDomain(probe, tokens);
+    const readFromSlots = (slots: SlotVector): void => {
+      for (let k = 0; k < size; k += 1) result[k] = readSlot(slots, probe.slot! + k);
+    };
+    const readFromState = (state: StateEntry | undefined): void => {
+      if (!state) return;
+      for (let k = 0; k < size; k += 1) {
+        result[k] = this.stateValue[state.group][state.index + k] ?? 0;
+      }
+    };
+    if (domain === 'discrete' || domain === 'continuous') {
+      if (domain === 'discrete') {
+        const stateEntry = this.vectorDiscreteStateEntry(probe);
+        if (stateEntry) {
+          for (let k = 0; k < size; k += 1) {
+            result[k] = this.stateValue.discrete[stateEntry.index + k] ?? 0;
+          }
+        } else if (discreteSlots.length > 0) readFromSlots(discreteSlots);
+        else for (let k = 0; k < size; k += 1) result[k] = this.heldDiscreteSlotValue(probe.slot + k);
+      } else {
+        readFromSlots(continuousSlots);
+      }
+      for (let k = 0; k < size; k += 1) {
+        const hold = this.guardHoldValue(domain, probe.slot + k);
+        if (hold !== undefined) result[k] = hold;
+      }
+      return result;
+    }
+    if (this.continuousSlotDecls.has(probe.slot) && this.discreteSlotDecls.has(probe.slot)) {
+      throw new Error(
+        `探针 ${probe.id} 的槽位 ${probe.slot} 缺少分区元数据，且连续/离散两分区均声明该槽位；` +
+        '拒绝静默跨分区读取（请由编排层登记 partition / kind，或用 u.<id> 等输出名绑定）',
+      );
+    }
+    readFromState(this.index.bySlot.get(probe.slot));
+    return result;
   }
 }
 

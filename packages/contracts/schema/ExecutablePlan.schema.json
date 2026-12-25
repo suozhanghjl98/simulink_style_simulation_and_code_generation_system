@@ -44,7 +44,13 @@
         "type": "object",
         "required": ["value", "type", "tunable"],
         "properties": {
-          "value": { "type": "number" },
+          "value": {
+            "anyOf": [
+              { "type": "number" },
+              { "type": "array", "items": { "type": "number" } },
+              { "type": "array", "items": { "type": "array", "items": { "type": "number" } } }
+            ]
+          },
           "type": { "$ref": "https://ode-contracts.local/schema/ModelDocument.schema.json#/definitions/DataType" },
           "tunable": { "type": "boolean" },
           "declaredType": { "type": "string" }
@@ -99,13 +105,24 @@
         "index": { "type": "integer", "minimum": 0, "description": "紧凑状态数组中的下标" },
         "blockId": { "type": "string" },
         "kind": { "type": "string" },
-        "slot": { "type": "integer", "minimum": 0, "description": "对应 ComputePlan.sources 的固定槽位" }
+        "slot": { "type": "integer", "minimum": 0, "description": "对应 ComputePlan.sources 的固定槽位" },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
+        },
+        "size": { "type": "integer", "minimum": 1, "description": "占用的标量状态元素数；缺省 1" }
       }
     },
     "InitialValues": {
       "type": "object",
       "description": "stateLayout 中每个 id 的初值",
-      "additionalProperties": { "type": "number" }
+      "additionalProperties": {
+        "anyOf": [
+          { "type": "number" },
+          { "type": "array", "items": { "type": "number" } }
+        ]
+      }
     },
     "TickTable": {
       "type": "object",
@@ -146,7 +163,13 @@
         "source": { "type": "string" },
         "kind": { "type": "string" },
         "blockId": { "type": "string" },
-        "group": { "type": "string" }
+        "group": { "type": "string" },
+        "size": { "type": "integer", "minimum": 1, "description": "探针占用的标量槽位数；缺省 1" },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
+        }
       }
     }
   }

@@ -443,8 +443,40 @@ function ruleSources(): RuleResult {
     if (state.indexOf('bySlot') < 0) failures.push('state.ts 缺固定槽位 → 紧凑状态下标映射');
   }
   if (planTs !== null) {
-    if (planTs.indexOf('fixedSlots: sources.length') < 0) failures.push('plan.ts 未把 sources 固定槽位排除在复用之外');
-    if (planTs.indexOf('slot: sources.length') < 0) failures.push('plan.ts 未以 sources.length 分配固定槽位');
+    const code = stripCommentsAndStrings(planTs);
+    // 固定源槽位必须独立于复用区间：pushSource 以固定游标发号，复用扫描从
+    // fixedSlots（固定源跨度总和 + 循环体窗口）之后起算，pinned 槽位不回收入 free。
+    const exclusion: Array<[RegExp, string]> = [
+      [/\bslot:\s*fixedSourceSlots\b/, 'pushSource 未以固定游标 fixedSourceSlots 分配源槽位'],
+      [/\bfixedSlots:\s*fixedSourceSlots\s*\+\s*loopBodySlots\b/, 'GraphContext.fixedSlots 未涵盖固定源槽位跨度'],
+      [/linearScanSlots\([^)]*ctx\.fixedSlots/, 'linearScanSlots 未以 ctx.fixedSlots 作为复用起始槽位'],
+      [/\blet\s+next\s*=\s*firstSlot\b/, 'linearScanSlots 未从 firstSlot 起算复用槽位'],
+      [/\bif\s*\(\s*!live\[j\]\.pinned\s*\)/, 'linearScanSlots 未把固定/pinned 槽位排除出 free 复用池'],
+      [/\btoken\s*>=\s*0\s*&&\s*token\s*<\s*ctx\.fixedSlots\b/, 'resolveRef 未以 fixedSlots 界定固定源槽位窗口'],
+    ];
+    for (const [re, msg] of exclusion) {
+      if (!re.test(code)) failures.push('plan.ts ' + msg);
+    }
+    // 固定槽位必须按 size/shape 跨度顺序连续分配：游标从 0 起，先按当前游标发号，
+    // 再按 span（缺省 1）推进，并登记多元素源起始槽位形状；总槽位数不小于固定区。
+    const spanOrder: Array<[RegExp, string]> = [
+      [/\blet\s+fixedSourceSlots\s*=\s*0\b/, '未初始化固定源槽位游标'],
+      [/\bconst\s+span\s*=\s*size\s*!==\s*undefined[\s\S]*?\?\s*size\s*:\s*1\b/, 'pushSource 未按 size 推导槽位跨度（缺省 1）'],
+      [/\bfixedSourceSlots\s*\+=\s*span\b/, 'pushSource 未按跨度 span 推进固定槽位游标'],
+      [/\bslotShapes\[src\.slot\]\s*=\s*spec\b/, 'pushSource 未登记多元素源起始槽位形状'],
+      [/\bconst\s+slots\s*=\s*Math\.max\(assign\.slots,\s*ctx\.fixedSlots\)/, 'ComputePlan.slots 未保证覆盖固定槽位'],
+    ];
+    for (const [re, msg] of spanOrder) {
+      if (!re.test(code)) failures.push('plan.ts ' + msg);
+    }
+    const allocAt = code.search(/\bslot:\s*fixedSourceSlots\b/);
+    const advanceAt = code.search(/\bfixedSourceSlots\s*\+=\s*span\b/);
+    if (allocAt >= 0 && advanceAt >= 0 && allocAt > advanceAt) {
+      failures.push('plan.ts 固定槽位游标推进早于槽位分配（破坏按跨度顺序分配）');
+    }
+    if (/\b(?:fixedSourceSlots|fixedSlots)\s*(?::|\+=|=)\s*sources\.length\b/.test(code)) {
+      failures.push('plan.ts 固定槽位退化为按 sources.length 计数（未按跨度累计）');
+    }
   }
   if (c99 !== null) {
     if (c99.indexOf('real_t v[${slots}]') < 0) failures.push('c99.ts 未产出静态槽位数组 real_t v[slots]');
@@ -645,7 +677,8 @@ function ruleInvariantSupport(): RuleResult {
     if (found.length !== 9) failures.push('I6 SolverRuntime 九方法不齐: ' + found.join(','));
   } else failures.push('缺少 runtime.ts');
   for (const file of sources()) {
-    if (!file.rel.startsWith('apps/web/')) continue;
+    // I7 约束前端生产代码；*.test.ts 的真实实现交叉验证不进入前端 bundle
+    if (!file.rel.startsWith('apps/web/') || file.rel.endsWith('.test.ts')) continue;
     for (const spec of specifiers(file.text)) {
       if (/(^|\/)(packages\/compiler|runtime\/solver|runtime\/codegen)($|\/)/.test(spec) ||
           /@ode\/(compiler|solver|codegen)/.test(spec)) {

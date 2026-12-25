@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assignOutputNames, computePortsFromBody, portsForBlock } from './computePorts';
+import { assignOutputNames, computePortsForParams, computePortsFromBody, portsForBlock } from './computePorts';
 import { COMPUTE_SPEC } from './blocks';
 
 describe('computePortsFromBody：Python 函数定义 → 输入/输出端口', () => {
@@ -86,5 +86,45 @@ describe('computePortsFromBody：odePy 端口派生', () => {
     expect(specs.map((p) => `${p.direction}:${p.name}`)).toEqual(['in:u', 'out:v', 'out:ok']);
     const legacy = portsForBlock(COMPUTE_SPEC, { body: 'def f(u, v):\n    return u + v' });
     expect(legacy.map((p) => `${p.direction}:${p.name}`)).toEqual(['in:u', 'in:v', 'out:y']);
+  });
+});
+
+describe('computePortsForParams / portsForBlock：数组端口形状透传', () => {
+  const vecBody = 'def scale(u: vec[3,float64]) -> (y: vec[3,float64]):\n    y = 2.0 * u\n    return y';
+
+  it('odepy 函数头派生非标量形状，标量端口不带 shape 字段', () => {
+    const ports = computePortsForParams({ body: vecBody, language: 'odepy' });
+    expect(ports?.inputShapes).toEqual(['vec[3]']);
+    expect(ports?.outputShapes).toEqual(['vec[3]']);
+    expect(portsForBlock(COMPUTE_SPEC, { body: vecBody, language: 'odepy' })).toEqual([
+      { name: 'u', direction: 'in', type: 'real', shape: 'vec[3]' },
+      { name: 'y', direction: 'out', type: 'real', shape: 'vec[3]' },
+    ]);
+    const scalar = portsForBlock(COMPUTE_SPEC, {
+      body: 'def ctrl(u: float32, k: const float32) -> (v: float32, ok: bool):\n    v = u * k\n    ok = v > 0\n    return v, ok',
+      language: 'odepy',
+    });
+    expect(scalar.every((p) => p.shape === undefined)).toBe(true);
+  });
+
+  it('params.inputShapes/outputShapes 与 FunctionBodyIR 形状可覆盖派生结果', () => {
+    const ports = computePortsForParams(
+      {
+        body: vecBody,
+        language: 'odepy',
+        outputShapes: { y: 'mat[3,1]' },
+      },
+      { inputShapes: { u: 'mat[3,1]' } },
+    );
+    expect(ports?.inputShapes).toEqual(['mat[3,1]']);
+    expect(ports?.outputShapes).toEqual(['mat[3,1]']);
+  });
+
+  it('matlab-subset 头解析只读派生 vec/mat 形状', () => {
+    const matlabBody = 'function [y] = scale(u: vec[3,float64])\n  y = 2 * u;\nend';
+    const ports = computePortsForParams({ body: matlabBody, language: 'matlab-subset' });
+    expect(ports?.inputs).toEqual(['u']);
+    expect(ports?.outputs).toEqual(['y']);
+    expect(ports?.inputShapes).toEqual(['vec[3]']);
   });
 });

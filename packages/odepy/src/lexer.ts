@@ -55,6 +55,9 @@ const PUNCTUATION = new Set([
   '+', '-', '*', '/', '%', '^', '!', '=', '<', '>', '&', '|', '~',
 ]);
 
+/** odepy 数组方言扩展标点：新增矩阵乘 '@'（docs/15 §4.2） */
+const ARRAY_PUNCTUATION = new Set([...PUNCTUATION, '@']);
+
 function isIdentStart(ch: string): boolean {
   return /[A-Za-z_]/.test(ch);
 }
@@ -67,6 +70,18 @@ function isDigit(ch: string): boolean {
 
 /** 词法分析；缩进栈不一致或非法字符抛 OdePySyntaxError（带字符区间） */
 export function tokenizeOdePy(source: string): OdePyToken[] {
+  return tokenizeOdePyWithPunctuation(source, PUNCTUATION);
+}
+
+/** odepy 数组方言词法（在 v1 基础上开放 '@' 矩阵乘，其余词法口径一致） */
+export function tokenizeOdePyArray(source: string): OdePyToken[] {
+  return tokenizeOdePyWithPunctuation(source, ARRAY_PUNCTUATION);
+}
+
+function tokenizeOdePyWithPunctuation(
+  source: string,
+  punctuation: ReadonlySet<string>,
+): OdePyToken[] {
   const tokens: OdePyToken[] = [];
   const indents: number[] = [0];
   const n = source.length;
@@ -194,7 +209,7 @@ export function tokenizeOdePy(source: string): OdePyToken[] {
       tokens.push({ kind: 'symbol', text: two, start, end: i });
       continue;
     }
-    if (PUNCTUATION.has(ch)) {
+    if (punctuation.has(ch)) {
       i += 1;
       if (ch === '(' || ch === '[') parenDepth += 1;
       if (ch === ')' || ch === ']') parenDepth = Math.max(0, parenDepth - 1);

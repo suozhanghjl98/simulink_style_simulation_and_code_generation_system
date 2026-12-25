@@ -35,6 +35,17 @@ export interface Source {
   id: string;
   name?: string;
   period?: Period;
+  /** 占用的标量槽位数；缺省 1 */
+  size?: number;
+  /** ShapeSpec 字符串；仅跨度 > 1 时登记 */
+  shape?: string;
+  /** kind='guard-hold' 时：该寄存器对应的守卫 Outport 与输出策略 */
+  guardHold?: {
+    guard: GuardKey;
+    index: number;
+    initialOutput: number;
+    disabledOutput: 'hold' | 'reset';
+  };
 }
 
 export type PlanNodeKind = 'op' | 'assign' | 'if' | 'bounded-for' | 'general-for' | 'return';
@@ -57,6 +68,10 @@ export interface PlanNode {
 export interface PlanOutput {
   name: string;
   slot: number;
+  /** 占用的标量槽位数；缺省 1 */
+  size?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
 }
 
 /** sinks 仅 unitdelay；1/z 写回统一在整张 DAG 求值之后 */
@@ -66,6 +81,10 @@ export interface Sink {
   kind: SinkKind;
   blockId?: string;
   period?: Period;
+  /** 占用的标量槽位数；缺省 1 */
+  size?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
 }
 
 /** 阶段状态快照：由求解器传入，eval 不得读取全局状态 */
@@ -126,8 +145,14 @@ export interface ComputePlan {
   sinks: Sink[];
   /** 编译器常量表，编译期内联；可调量只在 inputSources / ModelIn */
   constants: Record<string, number>;
+  /** 编译期常量数组 ROM（行主序扁平数值，键为常量名）；仅数组 ROM 出现时写入 */
+  romConstants?: Record<string, number[]>;
   /** 类型化仿真：计划级类型标注；未标注 dtype 的模型缺省 */
   types?: PlanTypes;
+  /** 起始槽位 → ShapeSpec 字符串；缺省 = 每槽 1 标量 */
+  slotShapes?: Record<number, string>;
+  /** 标量槽位总数；缺省时等于 slots */
+  totalSlots?: number;
   /** 运行时注入，不参与 JSON 序列化（JSON Schema 不含此字段） */
   eval?: ComputePlanEval;
   /** 守卫声明表（仅存在使能子系统时出现；缺省即无条件） */
@@ -142,6 +167,10 @@ export interface StateLayoutEntry {
   kind?: string;
   /** 对应 ComputePlan.sources 的固定槽位 */
   slot?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
+  /** 占用的标量状态元素数；缺省 1 */
+  size?: number;
 }
 
 export interface StateLayout {
@@ -150,7 +179,7 @@ export interface StateLayout {
   zoh: StateLayoutEntry[];
 }
 
-export type InitialValues = Record<string, number>;
+export type InitialValues = Record<string, number | number[]>;
 
 /** 节拍表（02 号 1.2.5）；改 h 触发 k_min 与 rateGroups 重算并要求整除 */
 export interface TickTable {

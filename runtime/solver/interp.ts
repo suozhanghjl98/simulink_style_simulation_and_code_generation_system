@@ -34,16 +34,23 @@ import type {
   InitialValues,
   StateSnapshot,
 } from '@ode/contracts';
+import { shapeSize } from '@ode/contracts';
 import { functionRegistry as defaultFunctionRegistry } from '../../packages/blockspecs/src/index';
 import { intRange, isFloatType, isIntType, isSignedInt } from '../../packages/compiler/src/typeRules';
 import {
   attachGuardMeta,
+  buildStateIndex,
   guardMetaOf,
   guardOfBlockId,
+  initialSpanOf,
+  resetSpanSize,
+  resetValueAt,
+  spanSize,
   type GuardDeclLike,
   type GuardKey,
   type GuardStateReset,
   type GuardedStateSnapshot,
+  type StateEntry,
 } from './state';
 
 /* ------------------------------- 常量与口径 ------------------------------- */
@@ -85,6 +92,16 @@ export interface GuardBindingLike {
   guard: GuardKey;
   enable?: Operand;
   disabledResets?: Array<{ slot: number; value: number }>;
+  /** 各 Outport 的独立保持寄存器绑定（按本分区槽位解析） */
+  outportHolds?: ReadonlyArray<{
+    index?: number;
+    name: string;
+    slot: number;
+    holdSlot?: number;
+    size?: number;
+    initialOutput: number;
+    disabledOutput?: 'hold' | 'reset';
+  }>;
 }
 
 /** 带 guard 可选扩展的 ComputePlan（与 §3.0 契约同构，不改变冻结契约） */
@@ -115,13 +132,23 @@ export type InterpPlanNode = PlanNode & LoopNodeExtension;
 type Ref =
   | { kind: 'slot'; slot: number }
   | { kind: 'literal'; value: number }
-  | { kind: 'input'; names: string[] }
+  | { kind: 'input'; names: string[]; offset?: number }
   | { kind: 'time' };
+
+/** Sink 的可选跨度扩展（与契约兼容，缺省 1） */
+type SinkWithSpan = Sink & { size?: number; shape?: string };
 
 type SourceRef =
   | { kind: 'state'; group: 'continuous' | 'discrete' | 'zoh'; index: number }
   | { kind: 'literal'; value: number }
-  | { kind: 'input'; names: string[] }
+  | { kind: 'input'; names: string[]; offset?: number }
+  | {
+      kind: 'guard-hold';
+      guard: GuardKey;
+      index: number;
+      initialOutput: number;
+      disabledOutput: 'hold' | 'reset';
+    }
   | { kind: 'time' };
 
 interface LoopMeta {
@@ -160,6 +187,8 @@ interface SinkWriteMeta {
   /** 对应 stateSnapshot.discrete 的下标；-1 表示无对应状态 */
   stateIndex: number;
   guard?: GuardKey;
+  /** 跨度长度；仅非标量（>1）时附带 */
+  size?: number;
 }
 
 export interface SinkWrite {
@@ -167,8 +196,13 @@ export interface SinkWrite {
   slot: number;
   kind: Sink['kind'];
   blockId?: string;
+  /** 首元素；标量路径与既有契约完全一致 */
   value: number;
   stateIndex: number;
+  /** 跨度长度；仅非标量（>1）时附带 */
+  size?: number;
+  /** 行主序整段写回值；仅非标量（>1）时附带 */
+  values?: number[];
 }
 
 export interface InterpStep {
@@ -220,6 +254,16 @@ interface CompileGuard {
   resets: GuardStateReset[];
   /** disabledOutput='reset' 时禁用步要写的槽位 → initialOutput */
   disabledResets: Array<{ slot: number; value: number }>;
+  /** 各 Outport 独立保持寄存器对应的本分区槽位与初值 */
+  holds: Array<{
+    index: number;
+    slot: number;
+    /** 上游生产者槽位（active 步采样来源） */
+    holdSlot?: number;
+    size: number;
+    initialOutput: number;
+    disabledOutput: 'hold' | 'reset';
+  }>;
 }
 
 interface Compiled {
@@ -228,7 +272,7 @@ interface Compiled {
   instructions: Instruction[];
   skip: Set<number>;
   sinks: SinkWriteMeta[];
-  outputs: ReadonlyArray<{ name: string; slot: number }>;
+  outputs: ReadonlyArray<{ name: string; slot: number; size?: number }>;
   maxIterations: number;
   /** 类型化执行：源/汇/输出的类型表；无 plan.types 时全部缺省 */
   sourceTypes?: DataType[];
@@ -480,11 +524,20 @@ function readRef(
       const group = state[ref.group];
       return group?.[ref.index] ?? 0;
     }
+    case 'guard-hold': {
+      const hold = (state as GuardedStateSnapshot).guardHold;
+      return hold?.[ref.guard]?.[ref.index] ?? ref.initialOutput;
+    }
     case 'input': {
       for (const name of ref.names) {
         if (Object.prototype.hasOwnProperty.call(inputs, name)) {
-          const value = inputs[name];
-          return typeof value === 'number' ? value : 0;
+          const value = (inputs as Readonly<Record<string, number | readonly number[]>>)[name];
+          if (typeof value === 'number') return value;
+          if (Array.isArray(value)) {
+            const item = value[ref.offset ?? 0];
+            return typeof item === 'number' ? item : 0;
+          }
+          return 0;
         }
         if (name === 't' || name === 'time') return time;
       }
@@ -493,55 +546,150 @@ function readRef(
   }
 }
 
+/** Constant 数组源的行主序 JSON 数组字面量（如 "[1,2,3]"） */
+function parseArrayLiteral(text: string | undefined): readonly number[] | undefined {
+  if (typeof text !== 'string' || !text.startsWith('[')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === 'number')) {
+      return parsed as readonly number[];
+    }
+  } catch {
+    // 非法字面量按标量 0 处理
+  }
+  return undefined;
+}
+
+/** 按 ShapeSpec 字符串求连续标量槽位数；缺省/非法均按 1 */
+function shapeSpan(spec: string | undefined): number {
+  if (spec === undefined || spec === 'scalar') return 1;
+  try {
+    return Math.max(1, shapeSize(spec));
+  } catch {
+    return 1;
+  }
+}
+
+/** Sink 的整段写回长度：size 优先，其次 shape / plan.slotShapes */
+function sinkSpanSize(sink: Sink, plan: ComputePlan): number {
+  const typed = sink as SinkWithSpan;
+  if (typeof typed.size === 'number' && Number.isInteger(typed.size) && typed.size >= 1) {
+    return typed.size;
+  }
+  return shapeSpan(typed.shape ?? plan.slotShapes?.[sink.slot]);
+}
+
 /* ------------------------------ 计划编译 --------------------------------- */
 
 function maxReferencedSlot(plan: ComputePlan): number {
   let max = -1;
-  const bump = (slot: number): void => {
-    if (Number.isFinite(slot) && slot > max && slot >= 0) max = Math.trunc(slot);
+  const bump = (slot: number, span = 1): void => {
+    if (!Number.isFinite(slot) || slot < 0) return;
+    const begin = Math.trunc(slot);
+    for (let k = 0; k < Math.max(1, span); k += 1) {
+      if (begin + k > max) max = begin + k;
+    }
   };
-  for (const s of plan.sources ?? []) bump(s.slot);
-  for (const n of plan.nodes ?? []) { bump(n.out); for (const o of n.in ?? []) if (typeof o === 'number') bump(o); }
-  for (const o of plan.outputs ?? []) bump(o.slot);
-  for (const s of plan.sinks ?? []) bump(s.slot);
+  const slotShapes = plan.slotShapes;
+  for (const s of plan.sources ?? []) bump(s.slot, shapeSpan(slotShapes?.[s.slot]));
+  for (const n of plan.nodes ?? []) {
+    bump(n.out, shapeSpan(slotShapes?.[n.out]));
+    for (const o of n.in ?? []) if (typeof o === 'number') bump(o);
+  }
+  for (const o of plan.outputs ?? []) bump(o.slot, shapeSpan(slotShapes?.[o.slot]));
+  for (const s of plan.sinks ?? []) bump(s.slot, sinkSpanSize(s, plan));
   return max + 1;
 }
 
-function sourceBindings(plan: ComputePlan, size: number): Array<SourceRef | undefined> {
+function sourceBindings(
+  plan: ComputePlan,
+  size: number,
+  layout?: StateLayout,
+): Array<SourceRef | undefined> {
   const bindings: Array<SourceRef | undefined> = new Array<SourceRef | undefined>(size);
   const indices = { continuous: 0, discrete: 0, zoh: 0 };
+  const stateIndex = layout ? buildStateIndex(layout) : undefined;
+  const layoutEntries: StateEntry[] = stateIndex
+    ? [...stateIndex.continuous, ...stateIndex.discrete, ...stateIndex.zoh]
+    : [];
   const sorted: Source[] = [...(plan.sources ?? [])].sort((a, b) => a.slot - b.slot);
   for (const src of sorted) {
     if (src.slot < 0 || src.slot >= size) continue;
     const label = src.name ?? src.id;
+    const entry = layoutEntries.find((e) => e.slot === src.slot || e.id === src.id);
+    const span = entry ? spanSize(entry) : shapeSpan(plan.slotShapes?.[src.slot]);
     switch (src.kind) {
-      case 'unitdelay-state':
-        bindings[src.slot] = { kind: 'state', group: 'discrete', index: indices.discrete++ };
+      case 'unitdelay-state': {
+        const base = entry?.group === 'discrete' ? entry.index : indices.discrete;
+        indices.discrete += span;
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          bindings[src.slot + k] = { kind: 'state', group: 'discrete', index: base + k };
+        }
         break;
-      case 'zoh-latch':
-        bindings[src.slot] = { kind: 'state', group: 'zoh', index: indices.zoh++ };
+      }
+      case 'zoh-latch': {
+        const base = entry?.group === 'zoh' ? entry.index : indices.zoh;
+        indices.zoh += span;
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          bindings[src.slot + k] = { kind: 'state', group: 'zoh', index: base + k };
+        }
         break;
-      case 'integrator-state':
-        bindings[src.slot] = { kind: 'state', group: 'continuous', index: indices.continuous++ };
+      }
+      case 'integrator-state': {
+        const base = entry?.group === 'continuous' ? entry.index : indices.continuous;
+        indices.continuous += span;
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          bindings[src.slot + k] = { kind: 'state', group: 'continuous', index: base + k };
+        }
         break;
-      case 'constant':
-        bindings[src.slot] = {
-          kind: 'literal',
-          value: plan.constants?.[label] ??
-            plan.constants?.[src.id] ??
-            asFiniteNumber(label) ??
-            asFiniteNumber(src.id) ??
-            0,
-        };
+      }
+      case 'constant': {
+        const constants = plan.constants as Record<string, number | readonly number[]> | undefined;
+        const raw = constants?.[label] ?? constants?.[src.id] ??
+          asFiniteNumber(label) ?? asFiniteNumber(src.id) ?? 0;
+        const array = Array.isArray(raw) ? raw : parseArrayLiteral(label) ?? parseArrayLiteral(src.id);
+        const scalar = typeof raw === 'number' ? raw : 0;
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          const item = array?.[k];
+          bindings[src.slot + k] = {
+            kind: 'literal',
+            value: typeof item === 'number' ? item : scalar,
+          };
+        }
         break;
-      case 'input':
-        bindings[src.slot] = (label === 't' || label === 'time')
-          ? { kind: 'time' }
-          : { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) };
+      }
+      case 'guard-hold': {
+        const meta = src.guardHold;
+        if (meta !== undefined) {
+          for (let k = 0; k < span && src.slot + k < size; k += 1) {
+            bindings[src.slot + k] = {
+              kind: 'guard-hold',
+              guard: meta.guard,
+              index: meta.index + k,
+              initialOutput: meta.initialOutput,
+              disabledOutput: meta.disabledOutput,
+            };
+          }
+        }
         break;
+      }
+      case 'input': {
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          bindings[src.slot + k] = (label === 't' || label === 'time')
+            ? { kind: 'time' }
+            : (k === 0
+              ? { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) }
+              : { kind: 'input', names: inputNames(label).concat(inputNames(src.id)), offset: k });
+        }
+        break;
+      }
       default:
         // boundary：来自连续/边界分区的采样边界值，由 inputs 显式注入
-        bindings[src.slot] = { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) };
+        for (let k = 0; k < span && src.slot + k < size; k += 1) {
+          bindings[src.slot + k] = (k === 0
+            ? { kind: 'input', names: inputNames(label).concat(inputNames(src.id)) }
+            : { kind: 'input', names: inputNames(label).concat(inputNames(src.id)), offset: k });
+        }
         break;
     }
   }
@@ -558,22 +706,60 @@ function nodeKind(node: InterpPlanNode): PlanNodeKind {
   return 'op';
 }
 
-function sinkStateIndex(sink: Sink, delays: readonly Source[], ordinal: number): number {
+/** sink 与状态源 / stateLayout 条目的名称候选匹配（保留历史口径） */
+function sinkMatchesItem(
+  sink: Sink,
+  item: { id: string; name?: string; blockId?: string },
+): boolean {
   const label = sink.name.replace(/\.next$/, '');
-  const candidates = [sink.blockId, label, sink.name].filter((v): v is string => typeof v === 'string' && v !== '');
-  for (let i = 0; i < delays.length; i += 1) {
-    const src = delays[i];
-    const hit = candidates.some((c) =>
-      c === src.id || c === src.name ||
-      src.id === `${c}.y` || src.id === `${c}:y` ||
-      src.id === `${c}.next` || src.id === `${c}:next` ||
-      src.id.startsWith(`${c}.`) || src.id.startsWith(`${c}:`) ||
-      (src.name !== undefined && src.name !== '' &&
-        (src.id.endsWith(`.${c}`) || src.id.endsWith(`:${c}`))));
-    if (hit) return i;
+  const candidates = [sink.blockId, label, sink.name]
+    .filter((v): v is string => typeof v === 'string' && v !== '');
+  return candidates.some((c) =>
+    c === item.id || c === item.name ||
+    item.id === `${c}.y` || item.id === `${c}:y` ||
+    item.id === `${c}.next` || item.id === `${c}:next` ||
+    item.id.startsWith(`${c}.`) || item.id.startsWith(`${c}:`) ||
+    (item.blockId !== undefined && item.blockId !== '' && c === item.blockId) ||
+    (item.name !== undefined && item.name !== '' &&
+      (item.id.endsWith(`.${c}`) || item.id.endsWith(`:${c}`))));
+}
+
+/** unitdelay-state 源占用的连续标量槽位数 */
+function delaySpan(src: Source, plan: ComputePlan): number {
+  const typed = src as Source & { size?: number; shape?: string };
+  if (typeof typed.size === 'number' && Number.isInteger(typed.size) && typed.size >= 1) {
+    return typed.size;
   }
-  // 无显式对应时按槽位顺序对齐（plan.ts 的 stateLayout 即按此顺序）
-  return ordinal < delays.length ? ordinal : -1;
+  return shapeSpan(typed.shape ?? plan.slotShapes?.[src.slot]);
+}
+
+/**
+ * sink 写回的目标 discrete 状态下标：优先取 stateLayout.discrete 的真实 index，
+ * 无布局时按匹配 delay 之前的 span 累加，标量模型与历史 ordinal 口径完全一致。
+ */
+function sinkStateIndex(
+  sink: Sink,
+  delays: readonly Source[],
+  ordinal: number,
+  plan: ComputePlan,
+  layout?: StateLayout,
+): number {
+  if (layout !== undefined) {
+    const entries = [...(layout.discrete ?? [])].sort((a, b) => a.index - b.index);
+    const direct = entries.find((e) => sinkMatchesItem(sink, e));
+    if (direct !== undefined) return direct.index;
+    const delay = delays.find((s) => sinkMatchesItem(sink, s));
+    if (delay !== undefined) {
+      const bySlot = entries.find((e) => e.slot === delay.slot || e.id === delay.id);
+      if (bySlot !== undefined) return bySlot.index;
+    }
+  }
+  const hit = delays.findIndex((s) => sinkMatchesItem(sink, s));
+  const idx = hit >= 0 ? hit : ordinal;
+  if (idx < 0 || idx >= delays.length) return -1;
+  let sum = 0;
+  for (let i = 0; i < idx; i += 1) sum += delaySpan(delays[i], plan);
+  return sum;
 }
 
 /* ------------------------------ Guard 编译 ------------------------------ */
@@ -631,6 +817,7 @@ function buildPortSlotMap(
       }
     }
   }
+  const lastByBlock = new Map<string, number>();
   for (let i = 0; i < instructions.length; i += 1) {
     const ins = instructions[i];
     const raw = rawNodes[i];
@@ -644,7 +831,16 @@ function buildPortSlotMap(
       const own = ins.id.startsWith(`${blockId}:`) ? ins.id.slice(blockId.length + 1)
         : ins.id.startsWith(`${blockId}.`) ? ins.id.slice(blockId.length + 1) : '';
       if (own) put(`${blockId}:${own}`, { ...value, score: 95 });
+      lastByBlock.set(blockId, i);
     }
+  }
+  // 多算子块（如 Compute）的块级输出 y 取该块最后一条指令的结果槽位，
+  // 否则禁用输出复位会误写到中间算子槽位而非真实输出槽位。
+  for (const [blockId, i] of lastByBlock) {
+    const ins = instructions[i];
+    const value: PortSlot = { slot: ins.out, producer: i, readyAtStart: false, score: 75 };
+    put(`${blockId}:y`, value);
+    put(`${blockId}.y`, value);
   }
   for (const o of plan.outputs ?? []) put(o.name, { slot: o.slot, readyAtStart: false, score: 40 });
   return map;
@@ -691,8 +887,9 @@ function compileGuards(
   if (!guards || guards.length === 0) return undefined;
   const portSlots = buildPortSlotMap(plan, instructions, rawNodes);
   const layout = options.stateLayout ?? plan.stateLayout;
-  const entries = layout
-    ? [...layout.continuous, ...layout.discrete, ...layout.zoh]
+  const stateIndex = layout ? buildStateIndex(layout) : undefined;
+  const entries: StateEntry[] = stateIndex
+    ? [...stateIndex.continuous, ...stateIndex.discrete, ...stateIndex.zoh]
     : [];
   const initialValues = options.initialValues ?? plan.initialValues ?? {};
   const nodeGuardByBlock = new Map<string, GuardKey>();
@@ -738,9 +935,16 @@ function compileGuards(
         const index = entry?.index ?? (binding && binding.kind === 'state' ? binding.index : -1);
         if (index < 0 || seen.has(`${group}:${index}`)) continue;
         seen.add(`${group}:${index}`);
-        const x0 = (entry && initialValues[entry.id]) ?? initialValues[blockId] ??
-          initialValues[src.id] ?? 0;
-        resets.push({ group, index, value: x0, slot: src.slot });
+        const spanEntry = entry ?? { id: src.id, blockId, index, size: 1 };
+        const x0 = initialSpanOf(spanEntry, initialValues);
+        const size = spanSize(spanEntry);
+        resets.push({
+          group,
+          index,
+          value: x0[0] ?? 0,
+          ...(size > 1 ? { values: x0, size } : {}),
+          slot: src.slot,
+        });
       }
     }
     const disabledResets: Array<{ slot: number; value: number }> = [];
@@ -772,12 +976,41 @@ function compileGuards(
         }
       }
     }
+    const holds: CompileGuard['holds'] = [];
+    if (binding?.outportHolds && binding.outportHolds.length > 0) {
+      binding.outportHolds.forEach((h, index) => {
+        holds.push({
+          index: h.index ?? index,
+          slot: h.slot,
+          holdSlot: h.holdSlot,
+          size: h.size ?? 1,
+          initialOutput: h.initialOutput,
+          disabledOutput: h.disabledOutput ?? decl.disabledOutput,
+        });
+      });
+    } else {
+      // 无编译期绑定时，仅登记指向计算节点（非固定源/状态源）的槽位；
+      // 状态源本身跨步保持，不可被保持寄存器覆写。
+      const maxSourceSlot = Math.max(-1, ...(plan.sources ?? []).map((s) => s.slot + (s.size ?? 1) - 1));
+      (decl.outportSources ?? []).forEach((item, index) => {
+        const resolved = resolveGuardSource(item.source, plan, portSlots);
+        if (resolved?.ref.kind !== 'slot' || resolved.ref.slot <= maxSourceSlot) return;
+        holds.push({
+          index,
+          slot: resolved.ref.slot,
+          size: 1,
+          initialOutput: item.initialOutput,
+          disabledOutput: item.disabledOutput ?? decl.disabledOutput,
+        });
+      });
+    }
     return {
       decl,
       source: (binding?.enable !== undefined ? bindingSource(binding.enable) : undefined) ??
         resolveGuardSource(decl.enableSource, plan, portSlots),
       resets,
       disabledResets,
+      holds,
     };
   });
 }
@@ -868,7 +1101,12 @@ class GuardRuntime {
       ) {
         this.resetDone.add(decl.guard);
         for (const reset of cg.resets) {
-          if (reset.slot !== undefined) slots[reset.slot] = reset.value;
+          if (reset.slot !== undefined) {
+            const size = resetSpanSize(reset);
+            for (let k = 0; k < size && reset.slot + k < slots.length; k += 1) {
+              slots[reset.slot + k] = resetValueAt(reset, k);
+            }
+          }
           this.resets.push(reset);
         }
       }
@@ -883,6 +1121,32 @@ class GuardRuntime {
     }
   }
 
+  /** 步末：按 active / disabledOutput 更新独立保持寄存器（不触碰内部状态） */
+  captureHoldOutputs(slots: Float64Array, state: StateSnapshot): Record<GuardKey, number[]> {
+    const prev = (state as GuardedStateSnapshot).guardHold;
+    const result: Record<GuardKey, number[]> = {};
+    for (const cg of this.guards) {
+      const active = this.active[cg.decl.guard] === true;
+      const prevValues = prev?.[cg.decl.guard];
+      const values: number[] = [];
+      for (const h of cg.holds) {
+        if (active) {
+          for (let k = 0; k < h.size; k += 1) values.push(slots[h.slot + k] ?? 0);
+        } else if (h.disabledOutput === 'reset') {
+          for (let k = 0; k < h.size; k += 1) values.push(h.initialOutput);
+        } else {
+          // disabledOutput='hold'：冻结上一步保持寄存器，不读取上游实时槽位，
+          // 与内部状态/上游计算完全解耦。
+          for (let k = 0; k < h.size; k += 1) {
+            values.push(prevValues?.[h.index + k] ?? h.initialOutput);
+          }
+        }
+      }
+      result[cg.decl.guard] = values;
+    }
+    return result;
+  }
+
   isActive(guard: GuardKey | undefined): boolean {
     return guard === undefined || guard === '' || this.active[guard] === true;
   }
@@ -891,8 +1155,9 @@ class GuardRuntime {
 function compile(plan: ComputePlan, options: InterpOptions): Compiled {
   const registry = options.registry ?? defaultFunctionRegistry;
   const maxIterations = Math.max(1, Math.trunc(options.maxLoopIterations ?? DEFAULT_MAX_LOOP_ITERATIONS));
-  const size = Math.max(0, Math.trunc(plan.slots ?? 0), maxReferencedSlot(plan));
-  const bindings = sourceBindings(plan, size);
+  const totalSlots = (plan as ComputePlan & { totalSlots?: number }).totalSlots ?? 0;
+  const size = Math.max(0, Math.trunc(plan.slots ?? 0), maxReferencedSlot(plan), Math.trunc(totalSlots));
+  const bindings = sourceBindings(plan, size, options.stateLayout ?? (plan as GuardedComputePlan).stateLayout);
   const rawNodes: readonly GuardedInterpPlanNode[] = (plan.nodes ?? []) as readonly GuardedInterpPlanNode[];
   const types = hasPlanTypes(plan.types) ? plan.types : undefined;
 
@@ -969,16 +1234,23 @@ function compile(plan: ComputePlan, options: InterpOptions): Compiled {
     const inferred = guards
       ? guardOfBlockId(sink.blockId, guardDecls, new Map(rawNodes.filter((n) => n.guard && n.blockId).map((n) => [n.blockId!, n.guard!])))
       : undefined;
+    const span = sinkSpanSize(sink, plan);
     return {
       name: sink.name,
       slot: Math.trunc(sink.slot),
       kind: sink.kind,
       ...(sink.blockId !== undefined ? { blockId: sink.blockId } : {}),
-      stateIndex: sinkStateIndex(sink, delays, ordinal),
+      stateIndex: sinkStateIndex(
+        sink, delays, ordinal, plan, options.stateLayout ?? (plan as GuardedComputePlan).stateLayout,
+      ),
       ...(typed.guard ? { guard: typed.guard } : inferred ? { guard: inferred } : {}),
+      ...(span > 1 ? { size: span } : {}),
     };
   });
-  const outputs = (plan.outputs ?? []).map((o) => ({ name: o.name, slot: Math.trunc(o.slot) }));
+  const outputs = (plan.outputs ?? []).map((o) => {
+    const size = (o as { size?: number }).size ?? shapeSpan(plan.slotShapes?.[o.slot]);
+    return { name: o.name, slot: Math.trunc(o.slot), ...(size > 1 ? { size } : {}) };
+  });
 
   // 编译器常量已在 compileOperand / sourceBindings 编译期内联，运行期不再查表
   return {
@@ -1138,6 +1410,7 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
         guardActive: runtime.active,
         guardResets: runtime.resets,
         guardDiagnostics: runtime.diagnostics,
+        guardHold: runtime.captureHoldOutputs(slots, state),
       });
     }
     return slots;
@@ -1154,6 +1427,14 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
       const original = c.sinks.indexOf(s);
       const type = c.sinkTypes?.[original];
       if (type !== undefined) value = coerceValue(type, value);
+      const size = s.size ?? 1;
+      const values = size > 1
+        ? Array.from({ length: size }, (_, k) => {
+            let item = slots[s.slot + k] ?? 0;
+            if (type !== undefined) item = coerceValue(type, item);
+            return item;
+          })
+        : undefined;
       return {
         name: s.name,
         slot: s.slot,
@@ -1161,6 +1442,7 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
         ...(s.blockId !== undefined ? { blockId: s.blockId } : {}),
         value,
         stateIndex: s.stateIndex,
+        ...(size > 1 ? { size, values } : {}),
       };
     });
   };
@@ -1172,7 +1454,12 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     const discrete = state.discrete.slice();
     for (const w of writes) {
       if (w.kind !== 'unitdelay' || w.stateIndex < 0) continue;
-      discrete[w.stateIndex] = w.value;
+      const size = w.size ?? 1;
+      for (let k = 0; k < size; k += 1) {
+        const index = w.stateIndex + k;
+        if (index >= discrete.length) break;
+        discrete[index] = w.values?.[k] ?? (k === 0 ? w.value : 0);
+      }
     }
     return {
       continuous: state.continuous,
@@ -1186,10 +1473,14 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     const result: Record<string, number> = {};
     for (let i = 0; i < c.outputs.length; i += 1) {
       const o = c.outputs[i];
-      let value = slots[o.slot] ?? 0;
+      const size = o.size ?? 1;
       const type = c.outputTypes?.[i];
-      if (type !== undefined) value = coerceValue(type, value);
-      result[o.name] = value;
+      for (let k = 0; k < size; k += 1) {
+        let value = slots[o.slot + k] ?? 0;
+        if (type !== undefined) value = coerceValue(type, value);
+        if (k === 0) result[o.name] = value;
+        if (size > 1) result[`${o.name}[${k}]`] = value;
+      }
     }
     return result;
   };
@@ -1208,7 +1499,12 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
         zoh: [...next.zoh],
       };
       for (const r of meta.guardResets) {
-        patched[r.group][r.index] = r.value;
+        const group = patched[r.group];
+        const size = resetSpanSize(r);
+        for (let k = 0; k < size; k += 1) {
+          const index = r.index + k;
+          if (index >= 0 && index < group.length) group[index] = resetValueAt(r, k);
+        }
       }
       next = { ...next, ...patched };
     }
@@ -1216,6 +1512,9 @@ export function createInterpreter(plan: ComputePlan, options: InterpOptions = {}
     if (meta?.guardActive) {
       (next as GuardedStateSnapshot).guardPrevActive = { ...meta.guardActive };
       (next as GuardedStateSnapshot).guardPrevSlots = Array.from(slots);
+    }
+    if (meta?.guardHold) {
+      (next as GuardedStateSnapshot).guardHold = meta.guardHold;
     }
     // 4) outputs 赋值
     const out = outputs(slots);

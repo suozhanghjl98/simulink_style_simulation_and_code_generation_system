@@ -13,7 +13,8 @@ import type {
   OdePyTypeNode,
   Span,
 } from './ast';
-import { OdePySyntaxError, tokenizeOdePy, type OdePyToken } from './lexer';
+import { OdePySyntaxError, tokenizeOdePy, tokenizeOdePyArray, type OdePyToken } from './lexer';
+import { SCALAR_TYPE_SET } from './types';
 
 export interface ParsedHeader {
   name: string;
@@ -191,6 +192,24 @@ class HeaderCursor {
     }
   }
 
+  /** 收集 constexpr 片段直到顶层 ',' 或 ']'，支持 N-1 / (N+1)/2 等常量表达式 */
+  private parseConstexprFragment(): string {
+    let depth = 0;
+    let text = '';
+    while (!this.isEof()) {
+      const t = this.peek();
+      if (depth === 0 && (t.text === ',' || t.text === ']')) break;
+      if (t.text === '(' || t.text === '[') depth += 1;
+      else if (t.text === ')' || t.text === ']') depth = Math.max(0, depth - 1);
+      text += this.take().text;
+    }
+    return text;
+  }
+
+  private defaultElement(span: Span): OdePyTypeNode {
+    return { kind: 'scalar', name: 'float64', span };
+  }
+
   parseType(): OdePyTypeNode {
     this.skipLayout();
     const first = this.peek();
@@ -198,33 +217,49 @@ class HeaderCursor {
       throw new OdePySyntaxError(`期望类型名，实际 "${first.text || '<EOF>'}"`, first.start, first.end);
     }
     const name = first.text;
-    if (name === 'vec' || name === 'mat') {
+    if (name === 'vec' || name === 'mat' || name === 'np.ndarray') {
       this.take();
       this.expect('[');
-      const sizes: string[] = [];
-      const expected = name === 'vec' ? 1 : 2;
+      const dims: string[] = [];
+      let element: OdePyTypeNode | undefined;
+      const expected = name === 'mat' ? 2 : 1;
       for (let i = 0; i < expected; i += 1) {
         this.skipLayout();
-        const size = this.peek();
-        if (size.kind !== 'number' && size.kind !== 'ident') {
-          throw new OdePySyntaxError('vec/mat 维度应为整数常量或标识符', size.start, size.end);
+        const fragment = this.parseConstexprFragment();
+        if (fragment === '') {
+          const t = this.peek();
+          throw new OdePySyntaxError('vec/mat 维度应为整数常量表达式', t.start, t.end);
         }
-        sizes.push(this.take().text);
+        dims.push(fragment);
         this.skipLayout();
-        this.expect(',');
+        if (this.at(',')) {
+          this.take();
+          this.skipLayout();
+          // 可选元素类型：标量类型名即元素类型，否则为下一个维度
+          if (dims.length >= expected && SCALAR_TYPE_SET.has(this.peek().text)) {
+            element = this.parseType();
+            break;
+          }
+        }
       }
-      const element = this.parseType();
-      this.skipLayout();
+      if (!element && dims.length >= expected && this.at(',')) {
+        this.take();
+        this.skipLayout();
+        element = this.parseType();
+      }
       const close = this.expect(']');
-      return name === 'vec'
-        ? { kind: 'vector', size: sizes[0]!, element, span: { start: first.start, end: close.end } }
-        : {
-            kind: 'matrix',
-            rows: sizes[0]!,
-            cols: sizes[1]!,
-            element,
-            span: { start: first.start, end: close.end },
-          };
+      const span: Span = { start: first.start, end: close.end };
+      const elem = element ?? this.defaultElement({ start: close.start, end: close.end });
+      if (name === 'mat' || (name === 'np.ndarray' && dims.length === 2)) {
+        return {
+          kind: 'matrix',
+          rows: dims[0]!,
+          cols: dims[1] ?? dims[0]!,
+          element: elem,
+          span,
+        };
+      }
+      return { kind: 'vector', size: dims[0]!, element: elem, span };
     }
     this.take();
     return { kind: 'scalar', name, span: { start: first.start, end: first.end } };

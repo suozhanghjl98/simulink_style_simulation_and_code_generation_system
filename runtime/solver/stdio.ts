@@ -37,6 +37,7 @@ import type {
   Frame,
   FrameState,
   FrameWindow,
+  ProbeBinding,
   ProbeValues,
   RateGroup,
   RpcMethod,
@@ -47,6 +48,7 @@ import type {
   SolverHandle,
   SolverProcessSpec,
   SolverRuntime,
+  StateLayoutEntry,
   TickTable,
 } from '@ode/contracts';
 import type { ZeroCrossingEvent, ZeroCrossingOptions } from './zeroCrossing';
@@ -97,6 +99,137 @@ function diag(code: string, message: string, pointer: string): Diagnostic {
   return { code, severity: 'error', message, path: pointer };
 }
 
+/** ShapeSpec 的标量元素数；与 FrameBuffer.signalSpan 同口径，scalar / 非法记 1 */
+function probeShapeSpan(shape: string | undefined): number {
+  if (shape === undefined || shape === 'scalar') return 1;
+  const match = /^(?:vec\[([1-9]\d*)\]|mat\[([1-9]\d*),([1-9]\d*)\])$/.exec(shape);
+  if (!match) return 1;
+  const rows = match[1] !== undefined ? Number(match[1]) : Number(match[2]);
+  const cols = match[3] !== undefined ? Number(match[3]) : 1;
+  return Number.isSafeInteger(rows) && Number.isSafeInteger(cols) ? rows * cols : 1;
+}
+
+/** 探针的 FrameBuffer 定义：跨度 > 1 时携带 shape/size 以触发 R18 分量展平；标量路径逐字段不变 */
+function probeFrameSignal(
+  p: ProbeBinding,
+  plan: ExecutablePlan,
+  layoutEntries: readonly StateLayoutEntry[],
+): { id: string; name: string | undefined; group?: string; shape?: string; size?: number } {
+  const typed = p as ProbeBinding & { size?: number; shape?: string; partition?: string };
+  const slot = p.slot;
+  const partitionShape = slot !== undefined
+    ? (typed.partition === 'discrete'
+        ? plan.discretePlan.slotShapes?.[slot]
+        : typed.partition === 'continuous'
+          ? plan.continuousPlan.slotShapes?.[slot]
+          : undefined)
+    : undefined;
+  const shape = typed.shape ?? partitionShape
+    ?? (slot !== undefined
+      ? plan.continuousPlan.slotShapes?.[slot] ?? plan.discretePlan.slotShapes?.[slot]
+      : undefined);
+  const explicitSize = typeof typed.size === 'number' && Number.isInteger(typed.size) && typed.size >= 1
+    ? typed.size
+    : undefined;
+  const entry = [p.signal, p.name, p.id]
+    .filter((token): token is string => token !== undefined)
+    .map((token) => layoutEntries.find((e) => e.id === token))
+    .find((e) => e !== undefined);
+  const layoutSpan = entry
+    ? (typeof entry.size === 'number' && Number.isInteger(entry.size) && entry.size >= 1
+        ? entry.size
+        : probeShapeSpan(entry.shape))
+    : 1;
+  const span = explicitSize ?? (shape !== undefined ? probeShapeSpan(shape) : layoutSpan);
+  return {
+    id: p.id,
+    name: p.name,
+    ...(p.group !== undefined ? { group: p.group } : {}),
+    ...(span > 1 ? { ...(shape !== undefined ? { shape } : {}), size: span } : {}),
+  };
+}
+
+/** 向量探针以分量数组喂给 FrameBuffer；标量探针直接透传原 result.probes */
+function frameProbeValues(result: StepResultLike): Readonly<Record<string, number | readonly number[]>> {
+  return result.probeSpans !== undefined
+    ? { ...result.probes, ...result.probeSpans }
+    : result.probes;
+}
+
+function layoutSpanOf(entry: StateLayoutEntry): number {
+  return typeof entry.size === 'number' && Number.isInteger(entry.size) && entry.size >= 1
+    ? entry.size
+    : probeShapeSpan(entry.shape);
+}
+
+/** 与 EulerSolver.candidateNames 的导数角色命名保持一致 */
+function derivativeCandidateNames(entry: StateLayoutEntry): string[] {
+  const names: string[] = [];
+  for (const role of ['dx', 'deriv', 'derivative', 'dot']) {
+    names.push(`${role}.${entry.id}`, `${entry.id}.${role}`, `${role}:${entry.id}`, `${role}_${entry.id}`);
+    if (entry.blockId !== undefined) {
+      names.push(`${role}.${entry.blockId}`, `${entry.blockId}.${role}`, `${role}:${entry.blockId}`);
+    }
+    names.push(`${role}[${entry.index}]`, `${role}${entry.index}`);
+  }
+  return names;
+}
+
+/**
+ * 从连续分区源 / 输出推导 Integrator 的导数槽位：
+ * 仅允许连续分区独占槽位（排除离散、ZOH 与连续状态自身），绝不串读离散分区。
+ * 已有 dx.* 显式输出/源时与 EulerSolver 自身解析同口径；只有无显式导数绑定且
+ * 连续侧存在唯一非状态驱动源时才补充绑定，从而不改变既有标量模型行为。
+ */
+function continuousDerivativeSlots(plan: ExecutablePlan): Record<string, number> | undefined {
+  const cp = plan.continuousPlan;
+  const dp = plan.discretePlan;
+  const slotSpan = (slot: number, p: ComputePlan): number => probeShapeSpan(p.slotShapes?.[slot]);
+  const addRange = (set: Set<number>, slot: number, span: number): void => {
+    for (let k = 0; k < span; k += 1) set.add(slot + k);
+  };
+  const discrete = new Set<number>();
+  for (const s of dp.sources) addRange(discrete, s.slot, slotSpan(s.slot, dp));
+  for (const n of dp.nodes) if (typeof n.out === 'number') addRange(discrete, n.out, slotSpan(n.out, dp));
+  for (const e of [...plan.stateLayout.discrete, ...plan.stateLayout.zoh]) {
+    addRange(discrete, typeof e.slot === 'number' ? e.slot : e.index, layoutSpanOf(e));
+  }
+  for (const s of cp.sources) {
+    if (s.period !== 'continuous') addRange(discrete, s.slot, slotSpan(s.slot, cp));
+  }
+  const continuous = new Set<number>();
+  for (const s of cp.sources) {
+    if (s.period === 'continuous') addRange(continuous, s.slot, slotSpan(s.slot, cp));
+  }
+  for (const n of cp.nodes) if (typeof n.out === 'number') addRange(continuous, n.out, slotSpan(n.out, cp));
+  for (const slot of discrete) continuous.delete(slot);
+  for (const e of plan.stateLayout.continuous) {
+    const base = typeof e.slot === 'number' ? e.slot : e.index;
+    for (let k = 0; k < layoutSpanOf(e); k += 1) continuous.delete(base + k);
+  }
+
+  const result: Record<string, number> = {};
+  for (const entry of plan.stateLayout.continuous) {
+    const names = derivativeCandidateNames(entry);
+    let slot = cp.outputs.find((o) => names.includes(o.name) && continuous.has(o.slot))?.slot;
+    if (slot === undefined) {
+      slot = cp.sources.find((s) => s.period === 'continuous' &&
+        (names.includes(s.id) || (s.name !== undefined && names.includes(s.name))) &&
+        continuous.has(s.slot))?.slot;
+    }
+    if (slot === undefined && !cp.outputs.some((o) => names.includes(o.name))) {
+      const candidates = cp.sources.filter((s) =>
+        s.period === 'continuous' &&
+        s.kind !== 'integrator-state' &&
+        s.kind !== 'zoh-latch' &&
+        continuous.has(s.slot));
+      if (candidates.length === 1) slot = candidates[0].slot;
+    }
+    if (slot !== undefined) result[entry.id] = slot;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 /** RPC 层可辨识的失败：错误码 + 可选冻结 Diagnostic */
 export class SolverFailure extends Error {
   readonly rpcCode: number;
@@ -125,6 +258,8 @@ interface StepResultLike {
   n: number;
   time: number;
   probes: Record<string, number>;
+  /** 向量探针的完整分量值（键为探针 id），与 EulerSolver.StepResult.probeSpans 同口径 */
+  probeSpans?: Record<string, number[]>;
 }
 interface SolverLike {
   readonly h: number;
@@ -138,7 +273,10 @@ interface SolverLike {
   readProbe(id: string): number[];
 }
 interface FrameBufferLike {
-  push(t: number, values: readonly number[] | Float64Array | Readonly<Record<string, number>>): void;
+  push(
+    t: number,
+    values: readonly number[] | Float64Array | Readonly<Record<string, number | readonly number[]>>,
+  ): void;
   emit(state: FrameState): Frame;
   reset(): void;
   clearHistory(): void;
@@ -482,23 +620,28 @@ export class SolverRuntimeCore implements SolverRuntime {
   }
 
   private makeSolver(plan: ExecutablePlan, deps: SolverRuntimeDeps): SolverLike {
+    const derivativeSlots = continuousDerivativeSlots(plan);
     return deps.createEulerSolver(plan, {
       continuousEval: deps.createInterpreter(plan.continuousPlan).eval,
       discreteEval: deps.createInterpreter(plan.discretePlan).eval,
       historyCapacity: this.options.historyCapacity ?? 8,
+      ...(derivativeSlots !== undefined ? { derivativeSlots } : {}),
     });
   }
 
   private makeBuffer(plan: ExecutablePlan, deps: SolverRuntimeDeps, window?: FrameWindow): FrameBufferLike {
+    const layoutEntries = [
+      ...plan.stateLayout.continuous,
+      ...plan.stateLayout.discrete,
+      ...plan.stateLayout.zoh,
+    ];
+    const signals = plan.probes.map((p) => probeFrameSignal(p, plan, layoutEntries));
+    const signalCount = signals.reduce((sum, s) => sum + (s.size ?? probeShapeSpan(s.shape)), 0);
     return deps.createFrameBuffer({
-      signals: plan.probes.map((p) => ({
-        id: p.id,
-        name: p.name,
-        ...(p.group !== undefined ? { group: p.group } : {}),
-      })),
+      signals,
       pixelWidth: this.options.pixelWidth ?? 4096,
       maxPoints: window?.maxPoints ?? this.options.maxPoints ?? 16384,
-      maxSignals: Math.max(plan.probes.length, window?.maxSignals ?? this.options.maxSignals ?? 64),
+      maxSignals: Math.max(signalCount, window?.maxSignals ?? this.options.maxSignals ?? 64),
       mode: this.options.mode ?? 'minmax',
     });
   }
@@ -721,7 +864,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       const result = session.solver.step();
       session.stepCalls += 1;
       const t = (result.n + 1) * h;
-      session.buffer.push(t, result.probes);
+      session.buffer.push(t, frameProbeValues(result));
       for (const [id, value] of Object.entries(result.probes)) {
         this.recordProbeSample(session, id, value, t);
       }
@@ -753,7 +896,7 @@ export class SolverRuntimeCore implements SolverRuntime {
       session.stepCalls += 1;
       ran += 1;
       const endT = session.solver.state.time;
-      session.buffer.push(endT, result.probes);
+      session.buffer.push(endT, frameProbeValues(result));
       session.probeTimes.push(endT);
       for (const [id, value] of Object.entries(result.probes)) {
         this.recordProbeSample(session, id, value, endT);

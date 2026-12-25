@@ -39,6 +39,7 @@ import type {
   RateGroup,
   RateInfo,
   StateNode,
+  ValueType,
 } from '@ode/contracts';
 
 /* --------------------------------- 端点解析 -------------------------------- */
@@ -176,7 +177,15 @@ function addEdge(
   ctx: Ctx,
   from: string,
   to: string,
-  spec: { id: string; period: Period; kind?: InternalEdge['kind']; signal?: string },
+  spec: {
+    id: string;
+    period: Period;
+    kind?: InternalEdge['kind'];
+    signal?: string;
+    shape?: string;
+    dimension?: number;
+    type?: ValueType;
+  },
 ): void {
   const kind = spec.kind ?? 'signal';
   const dedupe = `${kind}|${from}|${to}`;
@@ -193,6 +202,9 @@ function addEdge(
       period: spec.period,
       ...(spec.signal ? { signal: spec.signal } : {}),
       ...(kind !== 'signal' ? { kind } : {}),
+      ...(spec.shape !== undefined ? { shape: spec.shape } : {}),
+      ...(spec.dimension !== undefined ? { dimension: spec.dimension } : {}),
+      ...(spec.type !== undefined ? { type: spec.type } : {}),
     },
   });
 }
@@ -627,8 +639,20 @@ function buildConstantBlocks(ctx: Ctx): void {
     if (node.type !== 'Constant') continue;
     const params = (node.params ?? {}) as Record<string, unknown>;
     const raw = params.value;
-    const value = typeof raw === 'number' ? raw : Number(raw);
-    if (!Number.isFinite(value)) continue;
+    let value: number | string;
+    if (Array.isArray(raw)) {
+      // 数组常量按行主序扁平化为 JSON 数组字面量，供 plan.ts:parseArrayLiteral 解析
+      const flat: number[] = [];
+      for (const item of raw) {
+        if (Array.isArray(item)) for (const v of item) flat.push(Number(v));
+        else flat.push(Number(item));
+      }
+      if (flat.length === 0 || flat.some((v) => !Number.isFinite(v))) continue;
+      value = JSON.stringify(flat);
+    } else {
+      value = typeof raw === 'number' ? raw : Number(raw);
+      if (!Number.isFinite(value)) continue;
+    }
     const outs = node.outputs.length > 0 ? node.outputs : ['y'];
     for (const ref of outs) {
       addF(ctx, {
@@ -704,6 +728,9 @@ function buildFlatEdges(ctx: Ctx): void {
       period: periodFor(ctx, [e.id, e.signal, from, to], e.period),
       kind,
       signal: e.signal,
+      shape: e.shape,
+      dimension: e.dimension,
+      type: e.type,
     });
   }
 }

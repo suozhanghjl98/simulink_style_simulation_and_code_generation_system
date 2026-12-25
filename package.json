@@ -13,7 +13,8 @@
     "demo:build": "vite build --config apps/web/vite.config.ts",
     "demo": "node --experimental-transform-types scripts/serve-demo.mjs",
     "demo:codegen": "node --experimental-transform-types scripts/demo-codegen.mjs",
-    "demo:odepy": "node --experimental-transform-types scripts/demo-odepy.mjs"
+    "demo:odepy": "node --experimental-transform-types scripts/demo-odepy.mjs",
+    "demo:vector-matrix": "node --experimental-transform-types demos/p0-vector-matrix/server.mjs"
   },
   "devDependencies": {
     "@rjsf/core": "^6.11.1",

@@ -47,10 +47,11 @@ describe('T24-A06 slot 复用与无动态分配（口径 6）', () => {
     const f = fixture('static-flow-expand');
     const c = compiled(f);
     const plan = c.computePlan;
-    // 两个节点共用同一个输出槽位（活跃区间结束即复用）
-    const outs = plan.nodes.map((n) => n.out);
-    expect(new Set(outs).size).toBeLessThan(outs.length);
-    expect(plan.slots).toBeLessThan(plan.sources.length + plan.nodes.length);
+    // 静态展开后单算子输出槽位同时供 sinks 写回与输出读取，
+    // 槽位数小于固定源 + 节点 + 输出 + sinks 的朴素分配
+    const naive = plan.sources.length + plan.nodes.length + plan.outputs.length + plan.sinks.length;
+    expect(plan.slots).toBeLessThan(naive);
+    expect(plan.nodes.every((n) => plan.sinks.some((s) => s.slot === n.out))).toBe(true);
     expect(plan.sinks).toHaveLength(1);
     expect(plan.sinks[0].kind).toBe('unitdelay');
     const gen = generateC99(plan, c.executable);

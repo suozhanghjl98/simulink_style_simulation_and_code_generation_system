@@ -89,9 +89,25 @@ function scalarFields(body: string): string[] {
     .filter((name) => !name.startsWith('_reserved'));
 }
 
-/** ModelIn 字段名（生成代码的 header 里 typedef struct ... ModelIn） */
+/**
+ * ModelIn 字段名（生成代码的 header 里 typedef struct ... ModelIn）。
+ * 标量字段原样返回；数组字段 real_t name[N] 展开为 name[0]…name[N-1]，
+ * 与 interpSide.ts latchZoh 的输入键口径一致（驱动 stdin 每行按此顺序供值）。
+ */
 export function modelInFields(header: string): string[] {
-  return scalarFields(structBody(header, 'ModelIn'));
+  const body = structBody(header, 'ModelIn');
+  const fields: string[] = [];
+  for (const match of body.matchAll(/\breal_t\s+(\w+)\s*(?:\[(\d+)\])?\s*;/g)) {
+    const [, name, length] = match;
+    if (name.startsWith('_reserved')) continue;
+    if (length === undefined) {
+      fields.push(name);
+    } else {
+      const size = Number(length);
+      for (let k = 0; k < size; k += 1) fields.push(`${name}[${k}]`);
+    }
+  }
+  return fields;
 }
 
 /** ModelOut 字段名 */
@@ -123,7 +139,7 @@ export function buildDriverSource(files: readonly GeneratedCFile[], modelName = 
   const fields = modelInFields(header?.content ?? '');
   const outs = modelOutFields(header?.content ?? '');
   const { x_d, zoh } = modelStateSizes(header?.content ?? '');
-  const assigns = fields.map((field) => `    in.${field} = v[${fields.indexOf(field)}];`).join('\n');
+  const assigns = fields.map((field, index) => `    in.${field} = v[${index}];`).join('\n');
   const outPrint = outs.map((name) => `    printf(" OUT %s %a", "${name}", (double)out.${name});`).join('\n');
   const xdPrint = Array.from({ length: x_d }, (_, i) =>
     `    printf(" XD %d %a", ${i}, (double)s.x_d[${i}]);`).join('\n');
@@ -135,8 +151,8 @@ export function buildDriverSource(files: readonly GeneratedCFile[], modelName = 
     '#include <stdlib.h>',
     '',
     'int main(void) {',
-    '  ModelState s; ModelIn in; ModelOut out;',
-    `  real_t v[${Math.max(1, fields.length)}];`,
+    '  ModelState s; ModelIn in = {0}; ModelOut out;',
+    `  real_t v[${Math.max(1, fields.length)}] = {0};`,
     '  long steps = 0; long n = 0; int i;',
     '  if (scanf(" STEPS %ld", &steps) != 1) { return 2; }',
     '  model_init(&s, &in);',
@@ -256,7 +272,15 @@ export function buildDriverInput(
 ): string {
   const lines = [`STEPS ${inputVectors.length}`];
   for (const vector of inputVectors) {
-    lines.push(fields.map((field) => String(vector[field] ?? 0)).join(' '));
+    lines.push(fields.map((field) => {
+      let value = vector[field];
+      if (value === undefined) {
+        // 数组字段兼容 name_k 键（与 latchZoh 的 name[k] / name_k 口径一致）
+        const indexed = /^(\w+)\[(\d+)\]$/.exec(field);
+        if (indexed) value = vector[`${indexed[1]}_${indexed[2]}`];
+      }
+      return String(value ?? 0);
+    }).join(' '));
   }
   return `${lines.join('\n')}\n`;
 }

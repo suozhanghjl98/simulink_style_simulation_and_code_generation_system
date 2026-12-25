@@ -2,7 +2,7 @@
  * BlockSpec / FunctionSpec 注册表契约（T01 实现，T10/T13 只读消费）。
  * BlockSpec 是语义契约，刻意不含任何 x/y/w/h/style/color 等几何或颜色字段（I1）。
  */
-import type { BlockType, ValueType } from './constants';
+import type { BlockType, DataType, ValueType } from './constants';
 import type { JsonSchema } from './model';
 
 export type PortDirection = 'in' | 'out';
@@ -12,6 +12,10 @@ export interface PortSpec {
   direction: PortDirection;
   type: ValueType;
   dimension?: number;
+  /** ShapeSpec 字符串；缺省 = scalar */
+  shape?: string;
+  /** 元素标量数据类型；缺省由上下文推定 */
+  dtype?: DataType;
   /** 仅自动生成的使能输入端口带 role: 'enable' */
   role?: 'enable';
 }

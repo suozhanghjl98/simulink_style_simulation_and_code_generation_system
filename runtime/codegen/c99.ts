@@ -23,7 +23,7 @@
  *    ModelState 只含 1/z 离散状态、ZOH 锁存值与显式步序号 s->n。
  * 4) 块 ID 以 /* block: ... *\/ 注释保留并进入 CodegenReport.blockStatements 映射。
  */
-import { COMPILER_VERSION } from '@ode/contracts';
+import { COMPILER_VERSION, shapeSize } from '@ode/contracts';
 import type {
   BlockStatementMapping,
   CodegenReport,
@@ -160,11 +160,76 @@ function uniqueCFieldName(base: string, used: Set<string>): string {
   return candidate;
 }
 
+/** 行主序展开初值/常量数组为扁平 number[]；非有限数值交由 formatReal 报错 */
+function flattenNumberArray(raw: unknown): number[] {
+  const flat: number[] = [];
+  const push = (item: unknown): void => {
+    if (Array.isArray(item)) {
+      for (const child of item) push(child);
+    } else if (typeof item === 'number') {
+      flat.push(item);
+    }
+  };
+  push(raw);
+  return flat;
+}
+
+/** 按 size 取行主序连续标量元素；不足补 0、超出截断 */
+function initialSpanOf(raw: unknown, size: number): number[] {
+  const flat = flattenNumberArray(raw);
+  const result = new Array<number>(Math.max(1, size));
+  for (let k = 0; k < result.length; k += 1) result[k] = flat[k] ?? 0;
+  return result;
+}
+
+/** 状态/参数声明的标量元素数（size 优先，shape 兜底；缺省 1） */
+function spanSizeOf(entry: { size?: number; shape?: string } | undefined): number {
+  if (!entry) return 1;
+  if (Number.isInteger(entry.size) && entry.size! > 0) return entry.size!;
+  if (entry.shape && entry.shape !== 'scalar') {
+    try {
+      return shapeSize(entry.shape);
+    } catch {
+      return 1;
+    }
+  }
+  return 1;
+}
+
+/** ComputePlan 起始槽位对应的标量元素数；缺省每槽 1 标量 */
+function slotSpanSize(plan: ComputePlan, slot: number): number {
+  const shape = plan.slotShapes?.[slot];
+  return shape !== undefined ? spanSizeOf({ shape }) : 1;
+}
+
+/** 源/汇/输出的显式 size/shape 优先，否则查槽位形状表 */
+function spanOf(plan: ComputePlan, item: { slot: number; size?: number; shape?: string }): number {
+  const explicit = spanSizeOf(item);
+  return explicit > 1 ? explicit : slotSpanSize(plan, item.slot);
+}
+
+/** Constant 数组源：Source.id 为行主序 JSON 数组字符串（如 "[1,2,3]"） */
+function parseConstantArray(raw: string): number[] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[')) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  const flat = flattenNumberArray(parsed);
+  return flat.length > 0 ? flat : undefined;
+}
+
 interface ParamEntry {
   name: string;
   field: string;
-  value: number;
+  /** 标量参数与数组参数统一扁平化后的行主序元素 */
+  elements: number[];
   type: DataType;
+  isArray: boolean;
 }
 
 interface SignalStoreInfo {
@@ -209,6 +274,8 @@ class IdentifierTable {
 interface StateRef {
   array: 'x_d' | 'zoh';
   index: number;
+  /** 连续标量元素数（缺省 1） */
+  size: number;
   id: string;
   blockId?: string;
   slot?: number;
@@ -226,8 +293,9 @@ class StateAllocator {
     this.label = label;
   }
 
+  /** 组内标量元素总数：各状态块按 size 累加（标量模型等于状态块数量） */
   get size(): number {
-    return Math.max(1, ...this.refs.map((ref) => ref.index + 1));
+    return Math.max(1, ...this.refs.map((ref) => ref.index + Math.max(1, ref.size)));
   }
 
   /** 兜底索引：优先未占用槽，否则复用首个槽（避免非法索引） */
@@ -258,18 +326,23 @@ class StateAllocator {
   }
 
   /** 不占用、仅按 id 查找（模型初值写入用） */
-  lookup(keys: { id?: string; blockId?: string; name?: string } = {}): number | undefined {
+  lookupEntry(keys: { id?: string; blockId?: string; name?: string } = {}): StateRef | undefined {
     const candidates = [keys.id, keys.name, keys.blockId].filter(
       (key): key is string => typeof key === 'string' && key.length > 0,
     );
-    const ref = this.refs.find((entry) =>
+    return this.refs.find((entry) =>
       candidates.some((key) => entry.id === key || entry.blockId === key),
     );
-    return ref?.index;
+  }
+
+  lookup(keys: { id?: string; blockId?: string; name?: string } = {}): number | undefined {
+    return this.lookupEntry(keys)?.index;
   }
 
   private claim(index: number): number {
-    this.used.add(index);
+    const ref = this.refs.find((entry) => entry.index === index);
+    const span = Math.max(1, ref?.size ?? 1);
+    for (let k = 0; k < span; k += 1) this.used.add(index + k);
     return index;
   }
 }
@@ -286,6 +359,7 @@ function stateRefs(
   return source.map((entry, position) => ({
     array,
     index: Number.isInteger(entry.index) ? entry.index : position,
+    size: spanSizeOf(entry),
     id: entry.id,
     ...(entry.blockId !== undefined ? { blockId: entry.blockId } : {}),
     ...(entry.slot !== undefined ? { slot: entry.slot } : {}),
@@ -396,6 +470,21 @@ interface GuardOutportSource {
   name: string;
   source: GuardPortRef;
   initialOutput: number;
+  disabledOutput?: 'hold' | 'reset';
+}
+
+/** 与 PlanGuardBinding.outportHolds 同构的 C99 保持寄存器绑定 */
+interface GuardHoldField {
+  guard: string;
+  instanceId: string;
+  index: number;
+  name: string;
+  slot: number;
+  producerSlot?: number;
+  size: number;
+  initialOutput: number;
+  disabledOutput: 'hold' | 'reset';
+  field: string;
 }
 
 /** 与 §3.0 GuardDecl 同构；以结构类型读取，避免与并行契约包产生时序耦合 */
@@ -429,6 +518,45 @@ function normalizeGuardKey(key: GuardKey): string {
   return key.replace(/^\u0000+|\u0000+$/g, '').replace(/\u0000/g, '/');
 }
 
+/** 从 guard-hold 固定源提取各守卫 Outport 的独立保持寄存器字段（与内部状态分离） */
+function guardHoldFields(ctx: CodegenContext): GuardHoldField[] {
+  const bindings = (ctx.plan as ComputePlan & {
+    guardBindings?: ReadonlyArray<{
+      guard: GuardKey;
+      outportHolds?: ReadonlyArray<{
+        index?: number;
+        name: string;
+        slot: number;
+        size?: number;
+        initialOutput: number;
+        disabledOutput?: 'hold' | 'reset';
+      }>;
+    }>;
+  }).guardBindings ?? [];
+  const declByGuard = new Map(ctx.guards.map((d) => [d.guard, d]));
+  const result: GuardHoldField[] = [];
+  for (const source of ctx.plan.sources ?? []) {
+    if (source.kind !== 'guard-hold' || source.guardHold === undefined) continue;
+    const meta = source.guardHold;
+    const decl = declByGuard.get(meta.guard);
+    const binding = bindings.find((b) => b.guard === meta.guard)
+      ?.outportHolds?.find((h) => (h.index ?? -1) === meta.index);
+    result.push({
+      guard: meta.guard,
+      instanceId: decl?.instanceId ?? '',
+      index: meta.index,
+      name: source.name ?? binding?.name ?? '',
+      slot: source.slot,
+      producerSlot: binding?.slot,
+      size: spanOf(ctx.plan, source),
+      initialOutput: meta.initialOutput,
+      disabledOutput: meta.disabledOutput,
+      field: `${guardIdent(decl?.instanceId ?? '')}_hold_${meta.index}_${sanitize(source.name ?? '')}`,
+    });
+  }
+  return result;
+}
+
 function readGuards(plan: ComputePlan, executable: Partial<ExecutablePlan>): EnableGuardDecl[] {
   const raw = (plan as GuardedComputePlan).guards ?? (executable as GuardedExecutablePlan).guards;
   if (!Array.isArray(raw)) return [];
@@ -445,7 +573,12 @@ function readGuards(plan: ComputePlan, executable: Partial<ExecutablePlan>): Ena
       initialOutput: typeof item.initialOutput === 'number' && Number.isFinite(item.initialOutput)
         ? item.initialOutput
         : 0,
-      outportSources: Array.isArray(item.outportSources) ? item.outportSources : [],
+      outportSources: Array.isArray(item.outportSources)
+        ? item.outportSources.map((out: GuardOutportSource) => ({
+            ...out,
+            disabledOutput: out.disabledOutput === 'reset' ? 'reset' : (out.disabledOutput === 'hold' ? 'hold' : undefined),
+          }))
+        : [],
     });
   }
   // 外层到内层：守卫键分段数少的在前；同层保持声明顺序
@@ -522,6 +655,8 @@ function resolveRef(ctx: CodegenContext, ref: GuardPortRef | undefined): RefReso
       return match ? { expr, slot: Number(match[1]) } : { expr };
     }
     const constants = ctx.plan.constants ?? {};
+    const arrayExpr = constantArrayElementExpr(ctx, key, 0);
+    if (arrayExpr !== undefined) return { expr: arrayExpr };
     if (Object.prototype.hasOwnProperty.call(constants, key)) {
       const paramField = ctx.paramFields.get(key);
       return { expr: paramField !== undefined ? `model_params.${paramField}` : formatReal(constants[key]!) };
@@ -559,8 +694,14 @@ interface CodegenContext {
   loopLimit: number;
   /** 全局参数 name → ModelParams 字段名（空表示无全局参数） */
   paramFields: Map<string, string>;
+  /** 数组常量 name → ModelParams 数组成员字段名（供下标引用） */
+  paramArrayFields: Map<string, string>;
   /** 全局参数表（按名称排序，确定性发射） */
   paramEntries: ParamEntry[];
+  /** ModelIn 标量字段名 → 连续标量元素数（>1 时发射为定长数组） */
+  inputFieldSizes: Map<string, number>;
+  /** 固定源槽位 → 逐元素表达式（size > 1 的 span 按连续槽位访问） */
+  sourceSpans: Map<number, string[]>;
   /** 信号变量存储（按 ExecutablePlan.signalStores 顺序） */
   stores: SignalStoreInfo[];
   /** 存储隐藏状态 id / 块 id → 存储信息 */
@@ -579,12 +720,24 @@ function refKey(ref: GuardPortRef | undefined): string {
   return `${String(ref?.block ?? '')}\u0000${String(ref?.port ?? '')}`;
 }
 
+/** 数组常量引用：'R' / 'const.R' / 'const.R[2]' → model_params.<field>[k] */
+function constantArrayElementExpr(ctx: CodegenContext, rawKey: string, k: number): string | undefined {
+  const key = rawKey.replace(/^(const\.|const:|constants\.)/, '');
+  const indexed = /^([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]$/.exec(key);
+  if (indexed) {
+    const field = ctx.paramArrayFields.get(indexed[1]);
+    return field !== undefined ? `model_params.${field}[${indexed[2]}]` : undefined;
+  }
+  const field = ctx.paramArrayFields.get(key);
+  return field !== undefined ? `model_params.${field}[${k}]` : undefined;
+}
+
 /** 操作数表达式：整数=槽位；字符串=编译器常量/lit:/输入源/固定源 */
 function operandExpr(ctx: CodegenContext, operand: Operand): string {
   if (typeof operand === 'number') {
-    const size = Math.max(1, ctx.plan.slots);
-    if (!Number.isInteger(operand) || operand < 0 || operand >= size) {
-      throw new C99CodegenError(`槽位操作数越界: ${String(operand)} (slots=${ctx.plan.slots})`);
+    const total = Math.max(1, ctx.plan.totalSlots ?? ctx.plan.slots);
+    if (!Number.isInteger(operand) || operand < 0 || operand >= total) {
+      throw new C99CodegenError(`槽位操作数越界: ${String(operand)} (slots=${total})`);
     }
     return `v[${operand}]`;
   }
@@ -607,6 +760,8 @@ function operandExpr(ctx: CodegenContext, operand: Operand): string {
         : text;
   const constants = ctx.plan.constants ?? {};
   if (explicitConstant || Object.prototype.hasOwnProperty.call(constants, constantKey)) {
+    const arrayExpr = constantArrayElementExpr(ctx, constantKey, 0);
+    if (arrayExpr !== undefined) return arrayExpr;
     const paramField = ctx.paramFields.get(constantKey);
     if (paramField !== undefined) return `model_params.${paramField}`;
     if (Object.prototype.hasOwnProperty.call(constants, constantKey)) {
@@ -615,6 +770,8 @@ function operandExpr(ctx: CodegenContext, operand: Operand): string {
   }
   const bySource = ctx.sourceById.get(text);
   if (bySource) return bySource;
+  const arrayExpr = constantArrayElementExpr(ctx, constantKey, 0);
+  if (arrayExpr !== undefined) return arrayExpr;
   const bareParamField = ctx.paramFields.get(constantKey);
   if (bareParamField !== undefined) return `model_params.${bareParamField}`;
   const known = ctx.fields.get(text);
@@ -695,34 +852,73 @@ function nodeStatement(ctx: CodegenContext, node: PlanNode, sequence: number): s
   return lines;
 }
 
-function sourceExpression(ctx: CodegenContext, source: Source): string {
+/** 固定源的逐元素表达式（size > 1 的 span 映射为连续状态/输入/常量数组下标） */
+function sourceExpressions(ctx: CodegenContext, source: Source): string[] {
+  const size = spanOf(ctx.plan, source);
+  const exprs: string[] = [];
   switch (source.kind) {
     case 'unitdelay-state': {
       const store = ctx.storeByState.get(source.id);
-      if (store !== undefined) return `g_signal_store.${store.field}`;
-      return `s->x_d[${ctx.discrete.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
+      if (store !== undefined) {
+        for (let k = 0; k < size; k += 1) exprs.push(`g_signal_store.${store.field}`);
+        return exprs;
+      }
+      const index = ctx.discrete.allocate({ slot: source.slot, id: source.id, name: source.name });
+      for (let k = 0; k < size; k += 1) exprs.push(`s->x_d[${index + k}]`);
+      return exprs;
     }
-    case 'zoh-latch':
-      return `s->zoh[${ctx.zoh.allocate({ slot: source.slot, id: source.id, name: source.name })}]`;
+    case 'zoh-latch': {
+      const index = ctx.zoh.allocate({ slot: source.slot, id: source.id, name: source.name });
+      for (let k = 0; k < size; k += 1) exprs.push(`s->zoh[${index + k}]`);
+      return exprs;
+    }
     case 'input':
     case 'boundary': {
       const logical = source.name ?? source.id;
-      return `in->${ctx.fields.take(logical)}`;
+      const field = ctx.fields.take(logical);
+      for (let k = 0; k < size; k += 1) exprs.push(size > 1 ? `in->${field}[${k}]` : `in->${field}`);
+      return exprs;
     }
     case 'constant': {
       const byName = source.name !== undefined ? ctx.paramFields.get(source.name) : undefined;
-      if (byName !== undefined) return `model_params.${byName}`;
       const byId = ctx.paramFields.get(source.id);
-      if (byId !== undefined) return `model_params.${byId}`;
-      const constants = ctx.plan.constants ?? {};
-      if (Object.prototype.hasOwnProperty.call(constants, source.id)) {
-        return formatReal(constants[source.id]);
+      const arrayBase =
+        constantArrayElementExpr(ctx, source.id, 0) ??
+        (source.name !== undefined ? constantArrayElementExpr(ctx, source.name, 0) : undefined);
+      if (arrayBase !== undefined) {
+        for (let k = 0; k < size; k += 1) {
+          exprs.push(
+            constantArrayElementExpr(ctx, source.id, k) ??
+              (source.name !== undefined ? constantArrayElementExpr(ctx, source.name, k) : undefined) ??
+              arrayBase,
+          );
+        }
+        return exprs;
       }
-      if (source.name && Object.prototype.hasOwnProperty.call(constants, source.name)) {
-        return formatReal(constants[source.name]);
+      let scalar: string;
+      if (byName !== undefined) scalar = `model_params.${byName}`;
+      else if (byId !== undefined) scalar = `model_params.${byId}`;
+      else {
+        const constants = ctx.plan.constants ?? {};
+        if (Object.prototype.hasOwnProperty.call(constants, source.id)) {
+          scalar = formatReal(constants[source.id]);
+        } else if (source.name && Object.prototype.hasOwnProperty.call(constants, source.name)) {
+          scalar = formatReal(constants[source.name]);
+        } else {
+          const numeric = Number(source.id);
+          scalar = Number.isFinite(numeric) ? formatReal(numeric) : '0.0';
+        }
       }
-      const numeric = Number(source.id);
-      return Number.isFinite(numeric) ? formatReal(numeric) : '0.0';
+      for (let k = 0; k < size; k += 1) exprs.push(scalar);
+      return exprs;
+    }
+    case 'guard-hold': {
+      const hold = guardHoldFields(ctx).find((h) => h.slot === source.slot);
+      if (hold === undefined) throw new C99CodegenError(`守卫保持寄存器源 ${source.id} 未绑定字段`);
+      for (let k = 0; k < size; k += 1) {
+        exprs.push(hold.size > 1 ? `s->${hold.field}[${k}]` : `s->${hold.field}`);
+      }
+      return exprs;
     }
     case 'integrator-state':
       // C3 反向闭包：离散分区只允许 1/z 状态、ZOH 锁存值、编译器常量与 ModelIn 输入。
@@ -730,6 +926,10 @@ function sourceExpression(ctx: CodegenContext, source: Source): string {
     default:
       throw new C99CodegenError(`未知 source.kind: ${String(source.kind)}`);
   }
+}
+
+function sourceExpression(ctx: CodegenContext, source: Source): string {
+  return sourceExpressions(ctx, source)[0] ?? '0.0';
 }
 
 function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, version: string): void {
@@ -759,18 +959,30 @@ function emitHeader(ctx: CodegenContext, builder: CodeBuilder, guard: string, ve
     builder.line(`  bool ${id}_active;`);
     builder.line(`  bool ${id}_prev_active;`);
   }
+  for (const hold of guardHoldFields(ctx)) {
+    builder.line(hold.size > 1
+      ? `  real_t ${hold.field}[${hold.size}];`
+      : `  real_t ${hold.field};`);
+  }
   builder.line('} ModelState;');
   builder.line('');
   builder.line('/* ZOH 采样边界输入与可调量只在 ModelIn；编译器常量全部内联 */');
   builder.line('typedef struct {');
   const fieldList = ctx.fields.list().length > 0 ? ctx.fields.list() : ['_reserved'];
-  for (const field of fieldList) builder.line(`  real_t ${field};`);
+  for (const field of fieldList) {
+    const size = ctx.inputFieldSizes.get(field) ?? 1;
+    builder.line(size > 1 ? `  real_t ${field}[${size}];` : `  real_t ${field};`);
+  }
   builder.line('} ModelIn;');
   builder.line('');
   builder.line('typedef struct {');
   const outputs = plan.outputs ?? [];
   const outFields = outputs.length > 0 ? outputs.map((out) => sanitize(out.name)) : ['_reserved'];
-  for (const field of outFields) builder.line(`  real_t ${field};`);
+  outputs.forEach((out, index) => {
+    const size = spanOf(plan, out);
+    builder.line(size > 1 ? `  real_t ${outFields[index]}[${size}];` : `  real_t ${outFields[index]};`);
+  });
+  if (outputs.length === 0) builder.line(`  real_t ${outFields[0]};`);
   builder.line('} ModelOut;');
   builder.line('');
   builder.line('void model_init(ModelState *s, const ModelIn *in);');
@@ -789,12 +1001,17 @@ function emitSourceDeclarations(ctx: CodegenContext, builder: CodeBuilder): void
     builder.line('/* 全局参数：编译期常量，只读 const 结构体（不进入 ModelIn） */');
     builder.line('typedef struct {');
     for (const param of ctx.paramEntries) {
-      builder.line(`  ${C_TYPE_BY_DATATYPE[param.type] ?? 'double'} ${param.field};`);
+      const cType = C_TYPE_BY_DATATYPE[param.type] ?? 'double';
+      builder.line(param.isArray
+        ? `  ${cType} ${param.field}[${param.elements.length}];`
+        : `  ${cType} ${param.field};`);
     }
     builder.line('} ModelParams;');
     builder.line('static const ModelParams model_params = {');
     for (const param of ctx.paramEntries) {
-      builder.line(`  .${param.field} = ${formatTypedParameterLiteral(param.value, param.type)},`);
+      builder.line(param.isArray
+        ? `  .${param.field} = {${param.elements.map((value) => formatTypedParameterLiteral(value, param.type)).join(', ')}},`
+        : `  .${param.field} = ${formatTypedParameterLiteral(param.elements[0] ?? 0, param.type)},`);
     }
     builder.line('};');
     builder.line('');
@@ -883,9 +1100,14 @@ function emitGuardActivations(ctx: CodegenContext, builder: CodeBuilder): Set<Gu
         : undefined;
       const rawX0 = initial[sink.name] ??
         (sink.blockId !== undefined ? initial[sink.blockId] : undefined) ?? sourceX0 ?? 0;
-      lines.push(
-        `    v[${slot}] = ${formatReal(rawX0)}; /* statesWhenEnabling=reset | ${safeComment(sink.name)} */`,
-      );
+      const flatLen = flattenNumberArray(rawX0).length;
+      const span = Math.max(spanOf(ctx.plan, sink as Sink & { shape?: string }), flatLen);
+      const values = initialSpanOf(rawX0, span);
+      for (let k = 0; k < span; k += 1) {
+        lines.push(
+          `    v[${slot + k}] = ${formatReal(values[k])}; /* statesWhenEnabling=reset | ${safeComment(sink.name)} */`,
+        );
+      }
     }
     if (lines.length === 0) continue;
     builder.line(`  if (${id}_active && !s->${id}_prev_active) {`);
@@ -908,10 +1130,21 @@ function emitGuardDisabledOutputs(ctx: CodegenContext, builder: CodeBuilder): vo
       if (res.slot === undefined) continue;
       const value = Number.isFinite(out.initialOutput) ? out.initialOutput : decl.initialOutput;
       const varName = `${id}_out_${sanitize(out.name)}`;
-      builder.line(
-        `  real_t ${varName} = ${formatReal(value)}; /* disabledOutput=reset | ${safeComment(out.name)} */`,
-      );
-      builder.line(`  if (!${id}_active) { v[${res.slot}] = ${varName}; }`);
+      const span = slotSpanSize(ctx.plan, res.slot);
+      if (span === 1) {
+        builder.line(
+          `  real_t ${varName} = ${formatReal(value)}; /* disabledOutput=reset | ${safeComment(out.name)} */`,
+        );
+        builder.line(`  if (!${id}_active) { v[${res.slot}] = ${varName}; }`);
+      } else {
+        const literal = formatReal(value);
+        builder.line(
+          `  real_t ${varName}[${span}] = {${new Array(span).fill(literal).join(', ')}}; /* disabledOutput=reset | ${safeComment(out.name)} */`,
+        );
+        for (let k = 0; k < span; k += 1) {
+          builder.line(`  if (!${id}_active) { v[${res.slot + k}] = ${varName}[${k}]; }`);
+        }
+      }
     }
   }
 }
@@ -927,7 +1160,7 @@ function emitGuardCommit(ctx: CodegenContext, builder: CodeBuilder): void {
 
 function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
   const { plan, groups } = ctx;
-  const slots = Math.max(1, plan.slots);
+  const slots = Math.max(1, plan.totalSlots ?? plan.slots);
   builder.line('/* 唯一的线性语句序列；due 为 rateGroups 到期掩码（显式参数，非全局状态） */');
   builder.line('static void model_compute(ModelState *s, const ModelIn *in, ModelOut *out, unsigned int due) {');
   builder.line('  (void)s; (void)in; (void)out; (void)due;');
@@ -941,10 +1174,14 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     const logical = source.name ?? source.id;
     const field = ctx.fields.take(logical);
     const mask = groups[groupIndex(groups, { period: source.period, id: source.id })].mask;
-    builder.statement(
-      [`  ${guard(mask, `s->zoh[${match[1]}] = in->${field}; /* block: ${safeComment(source.id)} | ZOH 锁存 */`)}`],
-      source.id,
-    );
+    const span = spanOf(plan, source);
+    for (let k = 0; k < span; k += 1) {
+      const rhs = span > 1 ? `in->${field}[${k}]` : `in->${field}`;
+      builder.statement(
+        [`  ${guard(mask, `s->zoh[${Number(match[1]) + k}] = ${rhs}; /* block: ${safeComment(source.id)} | ZOH 锁存 */`)}`],
+        source.id,
+      );
+    }
   }
   builder.line('');
   builder.line(`  /* 2) 静态槽位数组，大小 = plan.slots = ${plan.slots} */`);
@@ -953,14 +1190,26 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
   builder.line('');
   builder.line('  /* 3) sources 固定槽位：直接映射 1/z 状态 / ZOH 锁存值 / ModelIn / 内联常量 */');
   for (const source of plan.sources ?? []) {
-    const expr = ctx.sourceExpr.get(source.slot) ?? '0.0';
-    builder.statement(
-      [`  v[${source.slot}] = ${expr}; /* block: ${safeComment(source.id)} | source.kind=${safeComment(source.kind)} */`],
-      source.id,
-    );
+    const exprs = ctx.sourceSpans.get(source.slot) ?? [ctx.sourceExpr.get(source.slot) ?? '0.0'];
+    exprs.forEach((expr, k) => {
+      builder.statement(
+        [`  v[${source.slot + k}] = ${expr}; /* block: ${safeComment(source.id)} | source.kind=${safeComment(source.kind)} */`],
+        source.id,
+      );
+    });
   }
   builder.line('');
   const hoisted = ctx.guards.length > 0 ? emitGuardActivations(ctx, builder) : new Set<GuardedPlanNode>();
+  const holdFields = ctx.guards.length > 0 ? guardHoldFields(ctx) : [];
+  if (holdFields.length > 0) {
+    builder.line('');
+    builder.line('  /* 4c\') 守卫输出保持寄存器注入 v[]（与内部状态分离） */');
+    for (const hold of holdFields) {
+      for (let k = 0; k < hold.size; k += 1) {
+        builder.line(`  v[${hold.slot + k}] = s->${hold.field}${hold.size > 1 ? `[${k}]` : ''};`);
+      }
+    }
+  }
   builder.line('');
   builder.line('  /* 4) plan.nodes 拓扑序语句：直线代码 / 定界循环 / 通用循环 */');
   (plan.nodes ?? []).forEach((node, sequence) => {
@@ -968,6 +1217,23 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     emitPlanNode(ctx, builder, node as GuardedPlanNode, sequence);
   });
   if (ctx.guards.length > 0) emitGuardDisabledOutputs(ctx, builder);
+  if (holdFields.length > 0) {
+    builder.line('');
+    builder.line('  /* 4d\') 守卫输出保持寄存器更新（active 采样；reset 回初值） */');
+    for (const hold of holdFields) {
+      const active = guardActiveVar(ctx, hold.guard);
+      if (!active || hold.producerSlot === undefined) continue;
+      const literal = formatReal(hold.initialOutput);
+      for (let k = 0; k < hold.size; k += 1) {
+        const field = hold.size > 1 ? `s->${hold.field}[${k}]` : `s->${hold.field}`;
+        builder.line(`  if (${active}) { ${field} = v[${hold.producerSlot + k}]; }`);
+        if (hold.disabledOutput === 'reset') {
+          builder.line(`  else { ${field} = ${literal}; }`);
+        }
+        builder.line(`  v[${hold.slot + k}] = ${field};`);
+      }
+    }
+  }
   builder.line('');
   builder.line('  /* 5) 1/z 状态统一写回：sinks 仅 unitdelay，位于整张 DAG 求值之后 */');
   for (const sink of plan.sinks ?? []) {
@@ -976,31 +1242,37 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     }
     const store = sink.blockId !== undefined ? ctx.storeByBlock.get(sink.blockId) : undefined;
     let target: string;
-    if (store !== undefined) {
-      target = `g_signal_store.${store.field}`;
-    } else {
-      const index = ctx.discrete.lookup({ id: sink.name, blockId: sink.blockId }) ??
-        ctx.discrete.fallback();
-      target = `s->x_d[${index}]`;
-    }
+    const stateRef = ctx.discrete.lookupEntry({ id: sink.name, blockId: sink.blockId });
+    const index = stateRef?.index ?? ctx.discrete.fallback();
+    const span = store !== undefined ? 1 : Math.max(spanOf(plan, sink), stateRef?.size ?? 1);
     const mask = groups[groupIndex(groups, { period: sink.period, id: sink.name, blockId: sink.blockId })].mask;
-    const body = `  ${guard(mask, `${target} = v[${sink.slot}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`;
     const sinkGuard = (sink as GuardedSink).guard ??
       (sink.blockId !== undefined ? inferGuardOfId(sink.blockId, ctx.guards) : undefined) ??
       inferGuardOfId(sink.name, ctx.guards);
     const guardVar = guardActiveVar(ctx, sinkGuard);
-    builder.statement(
-      guardVar ? [`  if (${guardVar}) {`, `  ${body}`, '  }'] : [body],
-      sink.blockId ?? sink.name,
-    );
+    for (let k = 0; k < span; k += 1) {
+      const elementTarget = store !== undefined
+        ? `g_signal_store.${store.field}`
+        : `s->x_d[${index + k}]`;
+      const body = `  ${guard(mask, `${elementTarget} = v[${sink.slot + k}]; /* block: ${safeComment(sink.blockId ?? sink.name)} | sink: ${safeComment(sink.name)} */`)}`;
+      builder.statement(
+        guardVar ? [`  if (${guardVar}) {`, `  ${body}`, '  }'] : [body],
+        sink.blockId ?? sink.name,
+      );
+    }
   }
   builder.line('');
-  builder.line('  /* 6) 输出赋值（多输出映射） */');
+  builder.line('  /* 6) 输出赋值（多输出映射；span 输出按行主序逐元素发射探针列） */');
   for (const output of plan.outputs ?? []) {
-    builder.statement(
-      [`  out->${sanitize(output.name)} = v[${output.slot}]; /* output: ${safeComment(output.name)} */`],
-      undefined,
-    );
+    const span = spanOf(plan, output);
+    const field = sanitize(output.name);
+    for (let k = 0; k < span; k += 1) {
+      const lhs = span > 1 ? `out->${field}[${k}]` : `out->${field}`;
+      builder.statement(
+        [`  ${lhs} = v[${output.slot + k}]; /* output: ${safeComment(output.name)} */`],
+        undefined,
+      );
+    }
   }
   if (ctx.guards.length > 0) {
     builder.line('');
@@ -1026,16 +1298,26 @@ function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
   const initial = executable.initialValues ?? {};
   const used = new Set<string>();
   for (const [key, value] of Object.entries(initial)) {
-    const discrete = ctx.discrete.lookup({ id: key });
-    if (discrete !== undefined && !used.has(`x_d:${discrete}`)) {
-      used.add(`x_d:${discrete}`);
-      builder.line(`  s->x_d[${discrete}] = ${formatReal(value)}; /* initialValue: ${safeComment(key)} */`);
+    const discreteRef = ctx.discrete.lookupEntry({ id: key });
+    if (discreteRef !== undefined && !used.has(`x_d:${discreteRef.index}`)) {
+      used.add(`x_d:${discreteRef.index}`);
+      const values = initialSpanOf(value, discreteRef.size);
+      for (let k = 0; k < discreteRef.size; k += 1) {
+        builder.line(
+          `  s->x_d[${discreteRef.index + k}] = ${formatReal(values[k])}; /* initialValue: ${safeComment(key)} */`,
+        );
+      }
       continue;
     }
-    const zoh = ctx.zoh.lookup({ id: key });
-    if (zoh !== undefined && !used.has(`zoh:${zoh}`)) {
-      used.add(`zoh:${zoh}`);
-      builder.line(`  s->zoh[${zoh}] = ${formatReal(value)}; /* initialValue: ${safeComment(key)} */`);
+    const zohRef = ctx.zoh.lookupEntry({ id: key });
+    if (zohRef !== undefined && !used.has(`zoh:${zohRef.index}`)) {
+      used.add(`zoh:${zohRef.index}`);
+      const values = initialSpanOf(value, zohRef.size);
+      for (let k = 0; k < zohRef.size; k += 1) {
+        builder.line(
+          `  s->zoh[${zohRef.index + k}] = ${formatReal(values[k])}; /* initialValue: ${safeComment(key)} */`,
+        );
+      }
     }
   }
   for (const store of ctx.stores) {
@@ -1052,6 +1334,16 @@ function emitInit(ctx: CodegenContext, builder: CodeBuilder): void {
     const id = guardIdent(decl.instanceId);
     builder.line(`  s->${id}_active = false;`);
     builder.line(`  s->${id}_prev_active = false;`);
+  }
+  for (const hold of guardHoldFields(ctx)) {
+    const literal = formatReal(hold.initialOutput);
+    if (hold.size > 1) {
+      for (let k = 0; k < hold.size; k += 1) {
+        builder.line(`  s->${hold.field}[${k}] = ${literal};`);
+      }
+    } else {
+      builder.line(`  s->${hold.field} = ${literal};`);
+    }
   }
   builder.line('  s->n = 0u;');
   builder.line('}');
@@ -1147,6 +1439,7 @@ export function generateC99(
   // 全局参数 / 信号变量存储元数据（无则保持旧版内联常量与 1/z 状态生成）
   const globalParams: Record<string, ResolvedParameter> = exec.globalParameters ?? {};
   const paramFields = new Map<string, string>();
+  const paramArrayFields = new Map<string, string>();
   const paramEntries: ParamEntry[] = [];
   {
     const used = new Set<string>();
@@ -1154,7 +1447,45 @@ export function generateC99(
       const param = globalParams[name]!;
       const field = uniqueCFieldName(parameterCIdentifier(name), used);
       paramFields.set(name, field);
-      paramEntries.push({ name, field, value: param.value, type: param.type });
+      const rawValue: unknown = (param as ResolvedParameter & { value?: unknown }).value;
+      const isArray = Array.isArray(rawValue);
+      const elements = isArray ? flattenNumberArray(rawValue) : [Number(rawValue)];
+      if (isArray) {
+        if (elements.length === 0) {
+          throw new C99CodegenError(`全局参数 ${name} 的常量数组为空，无法发射定长 ROM`);
+        }
+        paramArrayFields.set(name, field);
+      }
+      paramEntries.push({ name, field, elements, type: param.type, isArray });
+    }
+    // 数组方言 ROM（ComputePlan.romConstants）：与全局参数数组同口径纳入
+    // static const ModelParams model_params，不新增独立文件作用域静态数组（I7）。
+    const planRom = (plan as ComputePlan & { romConstants?: Record<string, number[]> }).romConstants;
+    for (const name of Object.keys(planRom ?? {}).sort(compareText)) {
+      const elements = planRom![name];
+      if (!Array.isArray(elements) || elements.length === 0 || !elements.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+        throw new C99CodegenError(`ROM 常量 ${name} 必须为非空有限数值数组`);
+      }
+      if (paramArrayFields.has(name)) continue;
+      const field = uniqueCFieldName(sanitize(`rom_${name}`), used);
+      paramEntries.push({ name, field, elements: [...elements], type: 'float64', isArray: true });
+      paramArrayFields.set(name, field);
+    }
+    // Constant 块数组源（Source.id 为行主序 JSON 数组字符串）纳入 ModelParams 只读常量区，
+    // 不新增其他文件作用域静态数组，供下标引用 model_params.<field>[k]。
+    for (const source of plan.sources ?? []) {
+      if (source.kind !== 'constant') continue;
+      const elements = parseConstantArray(source.id) ??
+        (source.name !== undefined ? parseConstantArray(source.name) : undefined);
+      if (elements === undefined) continue;
+      // 参数引用已有同名 ROM 字段时复用，避免重复发射只读数组
+      const existing = source.name !== undefined ? paramArrayFields.get(source.name) : undefined;
+      const field = existing ?? uniqueCFieldName(sanitize(`const_${source.name ?? source.id}`), used);
+      if (existing === undefined) {
+        paramEntries.push({ name: source.id, field, elements, type: 'float64', isArray: true });
+      }
+      paramArrayFields.set(source.id, field);
+      if (source.name !== undefined) paramArrayFields.set(source.name, field);
     }
   }
   const stores: SignalStoreInfo[] = [];
@@ -1179,9 +1510,16 @@ export function generateC99(
     rawDiscrete.some((entry) => stores.some((store) => isStoreStateEntry(entry, store.meta)));
   const keptDiscrete = rawDiscrete && rawDiscrete.length > 0
     ? hasStoreEntries
-      ? rawDiscrete
-          .filter((entry) => !stores.some((store) => isStoreStateEntry(entry, store.meta)))
-          .map((entry, index) => ({ ...entry, index }))
+      ? (() => {
+          let cursor = 0;
+          return rawDiscrete
+            .filter((entry) => !stores.some((store) => isStoreStateEntry(entry, store.meta)))
+            .map((entry) => {
+              const compact = { ...entry, index: cursor };
+              cursor += spanSizeOf(entry);
+              return compact;
+            });
+        })()
       : rawDiscrete
     : undefined;
   const fallbackStateIds = (plan.sinks ?? [])
@@ -1222,7 +1560,10 @@ export function generateC99(
     sourceById: new Map(),
     loopLimit,
     paramFields,
+    paramArrayFields,
     paramEntries,
+    inputFieldSizes: new Map(),
+    sourceSpans: new Map(),
     stores,
     storeByState,
     storeByBlock,
@@ -1240,10 +1581,26 @@ export function generateC99(
   }
   // 预解析所有固定源表达式（分配状态索引），并登记字符串操作数用到的 ModelIn 字段
   for (const source of plan.sources ?? []) {
-    const expr = sourceExpression(ctx, source);
+    const exprs = sourceExpressions(ctx, source);
+    const expr = exprs[0] ?? '0.0';
     ctx.sourceExpr.set(source.slot, expr);
+    ctx.sourceSpans.set(source.slot, exprs);
     ctx.sourceById.set(source.id, expr);
     if (source.name) ctx.sourceById.set(source.name, expr);
+  }
+  // ModelIn 字段尺寸：由对应固定源槽位的 ShapeSpec 或输入声明 shape 决定（标量保持 1）
+  for (const field of identifiers.list()) {
+    const source = (plan.sources ?? []).find(
+      (src) => (src.kind === 'input' || src.kind === 'boundary' || src.kind === 'zoh-latch') &&
+        (src.name ?? src.id) === field,
+    );
+    const inputDecl = exec.inputSources?.[field];
+    const size = source !== undefined
+      ? spanOf(plan, source)
+      : (inputDecl?.slot !== undefined
+          ? slotSpanSize(plan, inputDecl.slot)
+          : spanSizeOf(inputDecl as { shape?: string; size?: number } | undefined));
+    ctx.inputFieldSizes.set(field, Math.max(1, size));
   }
   // 按需判定 <stdint.h>：仅当参数结构体或实际生成的算子表达式含定宽整数类型时包含
   let needsStdint = false;

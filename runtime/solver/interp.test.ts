@@ -338,6 +338,95 @@ describe('T10 语句 / 循环节点与操作数编码', () => {
   });
 });
 
+/* ---------------------------- 向量 / 矩阵状态写回 ---------------------------- */
+
+function vectorPlan(): ComputePlan {
+  return {
+    partition: 'discrete',
+    period: 'T_min',
+    rateGroups: [{ period: 'T_min', k: 1, m: 1 }],
+    flow: { unrolled: true, warnings: [] },
+    sources: [
+      { slot: 0, kind: 'unitdelay-state', id: 'ud_a:y', name: 'y', size: 3 } as Source,
+      { slot: 3, kind: 'unitdelay-state', id: 'ud_b:y', name: 'y', size: 2 } as Source,
+      { slot: 5, kind: 'unitdelay-state', id: 'ud_c:y', name: 'y', size: 4 } as Source,
+      { slot: 9, kind: 'zoh-latch', id: 'z:y', name: 'z', size: 2 } as Source,
+    ],
+    nodes: [
+      { id: 'n0', op: 'identity', in: [3], out: 11 },
+      { id: 'n1', op: 'identity', in: [4], out: 12 },
+      { id: 'n2', op: 'identity', in: [5], out: 13 },
+      { id: 'n3', op: 'identity', in: [0], out: 14 },
+      { id: 'n4', op: 'identity', in: [1], out: 15 },
+      { id: 'n5', op: 'identity', in: [2], out: 16 },
+      { id: 'n6', op: 'identity', in: [3], out: 17 },
+      { id: 'n7', op: 'identity', in: [4], out: 18 },
+      { id: 'n8', op: 'identity', in: [5], out: 19 },
+    ],
+    slots: 20,
+    outputs: [
+      { name: 'o_a', slot: 0, size: 3 },
+      { name: 'o_z', slot: 9, size: 2 },
+    ] as ComputePlan['outputs'],
+    sinks: [
+      { name: 'ud_a.next', slot: 11, kind: 'unitdelay', blockId: 'ud_a', size: 3 } as Sink,
+      { name: 'ud_b.next', slot: 14, kind: 'unitdelay', blockId: 'ud_b', size: 2 } as Sink,
+      { name: 'ud_c.next', slot: 16, kind: 'unitdelay', blockId: 'ud_c', size: 4 } as Sink,
+    ],
+    constants: {},
+  };
+}
+
+const VECTOR_LAYOUT: StateLayout = {
+  continuous: [],
+  discrete: [
+    { id: 'ud_a:y', blockId: 'ud_a', index: 0, slot: 0, size: 3, shape: 'vec[3]' },
+    { id: 'ud_b:y', blockId: 'ud_b', index: 3, slot: 3, size: 2, shape: 'vec[2]' },
+    { id: 'ud_c:y', blockId: 'ud_c', index: 5, slot: 5, size: 4, shape: 'mat[2,2]' },
+  ],
+  zoh: [{ id: 'z:y', blockId: 'z', index: 0, slot: 9, size: 2, shape: 'vec[2]' }],
+};
+
+describe('向量 / 矩阵状态：按 span 累加的 stateLayout 下标整段读写', () => {
+  it('sourceBindings 与 sinks 写回均按 stateLayout 真实下标逐元素生效', () => {
+    const plan = vectorPlan();
+    const interp = createInterpreter(plan, { stateLayout: VECTOR_LAYOUT });
+    const snap: StateSnapshot = {
+      continuous: [],
+      discrete: [1, 2, 3, 10, 20, 100, 200, 300, 400],
+      zoh: [7, 8],
+    };
+    const slots = interp.eval(snap, 0, {}) as Float64Array;
+    expect(Array.from(slots.slice(0, 3))).toEqual([1, 2, 3]);
+    expect(Array.from(slots.slice(3, 5))).toEqual([10, 20]);
+    expect(Array.from(slots.slice(5, 9))).toEqual([100, 200, 300, 400]);
+    expect(Array.from(slots.slice(9, 11))).toEqual([7, 8]);
+    expect(interp.outputs(slots)).toEqual({
+      o_a: 1, 'o_a[0]': 1, 'o_a[1]': 2, 'o_a[2]': 3,
+      o_z: 7, 'o_z[0]': 7, 'o_z[1]': 8,
+    });
+
+    const step = interp.step(snap, 0, {});
+    expect(step.sinkWrites.map((w) => [w.stateIndex, w.size, w.values])).toEqual([
+      [0, 3, [10, 20, 100]],
+      [3, 2, [1, 2]],
+      [5, 4, [3, 10, 20, 100]],
+    ]);
+    expect(step.state.discrete).toEqual([10, 20, 100, 1, 2, 3, 10, 20, 100]);
+    expect(snap.discrete).toEqual([1, 2, 3, 10, 20, 100, 200, 300, 400]);
+  });
+
+  it('无显式 stateLayout 时按 delay 之前的 span 累加，不退回紧凑 ordinal', () => {
+    const interp = createInterpreter(vectorPlan());
+    const step = interp.step(
+      { continuous: [], discrete: [1, 2, 3, 10, 20, 100, 200, 300, 400], zoh: [7, 8] },
+      0,
+      {},
+    );
+    expect(step.sinkWrites.map((w) => w.stateIndex)).toEqual([0, 3, 5]);
+  });
+});
+
 /* ---------------------------- 使能子系统守卫语义 ---------------------------- */
 
 const GUARD = '\u0000sub';

@@ -10,18 +10,55 @@
  *
  * 掩码后的计划只在每步构造一次浅拷贝，不修改冻结 fixture。
  */
-import type { ComputePlan, EvalInputs, StateSnapshot } from '@ode/contracts';
+import type { ComputePlan, EvalInputs, StateLayoutEntry, StateSnapshot } from '@ode/contracts';
+import { shapeSize } from '@ode/contracts';
 import { createInterpreter } from '../../solver/interp';
 import type { EquivalenceCase, ExecutionTrace, HarnessRateGroup, TraceStep } from './types';
 import { dueMask, groupBit, harnessRateGroups } from './types';
 
+/** 行主序展开扁平初值数组；不足补 0、超出截断 */
+function initialSpanOf(raw: unknown, size: number): number[] {
+  const flat: number[] = [];
+  const push = (item: unknown): void => {
+    if (Array.isArray(item)) {
+      for (const child of item) push(child);
+    } else if (typeof item === 'number') {
+      flat.push(item);
+    }
+  };
+  push(raw);
+  const span = new Array<number>(Math.max(1, size));
+  for (let k = 0; k < span.length; k += 1) span[k] = flat[k] ?? 0;
+  return span;
+}
+
+/** 布局条目的标量元素数（size 优先，shape 兜底；缺省 1） */
+function spanSizeOf(entry: { size?: number; shape?: string }): number {
+  if (Number.isInteger(entry.size) && entry.size! > 0) return entry.size!;
+  if (entry.shape && entry.shape !== 'scalar') {
+    try {
+      return shapeSize(entry.shape);
+    } catch {
+      return 1;
+    }
+  }
+  return 1;
+}
+
+/** ZOH 锁存源的目标状态布局条目（与 c99.ts StateAllocator / interp.ts sourceBindings 对齐） */
+export function zohStateEntry(
+  testCase: EquivalenceCase,
+  slot: number,
+  id: string,
+): StateLayoutEntry | undefined {
+  const entries = testCase.executable.stateLayout?.zoh ?? [];
+  return entries.find((entry) => entry.slot === slot) ?? entries.find((entry) => entry.id === id);
+}
+
 /** ZOH 锁存源的目标状态索引（与 c99.ts StateAllocator / interp.ts sourceBindings 对齐） */
 export function zohStateIndex(testCase: EquivalenceCase, slot: number, id: string): number {
-  const entries = testCase.executable.stateLayout?.zoh ?? [];
-  const bySlot = entries.find((entry) => entry.slot === slot);
-  if (bySlot) return bySlot.index;
-  const byId = entries.find((entry) => entry.id === id);
-  if (byId) return byId.index;
+  const entry = zohStateEntry(testCase, slot, id);
+  if (entry) return entry.index;
   const latches = (testCase.plan.sources ?? [])
     .filter((source) => source.kind === 'zoh-latch')
     .sort((a, b) => a.slot - b.slot);
@@ -31,9 +68,13 @@ export function zohStateIndex(testCase: EquivalenceCase, slot: number, id: strin
 /** 初始 stage 快照：来自 ExecutablePlan.initialValues 与紧凑状态布局 */
 export function initialSnapshot(testCase: EquivalenceCase): StateSnapshot {
   const initial = testCase.executable.initialValues ?? {};
-  const build = (entries: readonly { id: string; index: number }[]): number[] => {
+  const build = (entries: readonly StateLayoutEntry[]): number[] => {
     const values: number[] = [];
-    for (const entry of entries) values[entry.index] = initial[entry.id] ?? 0;
+    for (const entry of entries) {
+      const raw = initial[entry.id] ?? (entry.blockId !== undefined ? initial[entry.blockId] : undefined);
+      const span = initialSpanOf(raw, spanSizeOf(entry));
+      for (let k = 0; k < span.length; k += 1) values[entry.index + k] = span[k];
+    }
     return values;
   };
   return {
@@ -73,10 +114,21 @@ export function latchZoh(
     if (source.kind !== 'zoh-latch') continue;
     const bit = groupBit(groups, { period: source.period, id: source.id });
     if ((due & (1 << bit)) === 0) continue;
-    const index = zohStateIndex(testCase, source.slot, source.id);
+    const entry = zohStateEntry(testCase, source.slot, source.id);
+    const index = entry?.index ?? zohStateIndex(testCase, source.slot, source.id);
     if (index < 0) continue;
     const field = (source.name ?? source.id).replace(/[^A-Za-z0-9_]/g, '_');
-    zoh[index] = inputs[field] ?? 0;
+    const shape = testCase.plan.slotShapes?.[source.slot];
+    const span = Math.max(spanSizeOf(entry ?? {}), shape !== undefined ? spanSizeOf({ shape }) : 1);
+    const values = initialSpanOf(
+      Array.isArray((inputs as Record<string, unknown>)[field])
+        ? (inputs as Record<string, unknown>)[field]
+        : Array.from({ length: span }, (_unused, k) =>
+            inputs[`${field}[${k}]`] ?? inputs[`${field}_${k}`] ?? (k === 0 ? inputs[field] : 0),
+          ),
+      span,
+    );
+    for (let k = 0; k < span; k += 1) zoh[index + k] = values[k];
   }
   return { ...snapshot, zoh };
 }
@@ -92,7 +144,9 @@ export function runInterpreter(testCase: EquivalenceCase): ExecutionTrace {
     // 1) 采样边界锁存（节拍开头，当拍可见）
     state = latchZoh(state, testCase, groups, due, inputs);
     // 2) 掩码后的固定顺序：boundary-latch → nodes → sinks → outputs
-    const interpreter = createInterpreter(maskedPlan(testCase, groups, due));
+    const interpreter = createInterpreter(maskedPlan(testCase, groups, due), {
+      stateLayout: testCase.executable.stateLayout,
+    });
     const step = interpreter.step(state, seq * testCase.h, inputs);
     state = step.state;
     steps.push({

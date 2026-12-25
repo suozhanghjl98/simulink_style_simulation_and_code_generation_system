@@ -206,7 +206,12 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
   const allLines: GuardedLine[] = [];
   interface PendingGuard {
     decl: Omit<GuardDecl, 'outportSources'>;
-    outports: Array<{ name: string; labelId: string; initialOutput: number }>;
+    outports: Array<{
+      name: string;
+      labelId: string;
+      initialOutput: number;
+      disabledOutput?: 'hold' | 'reset';
+    }>;
   }
   const pendingGuards: PendingGuard[] = [];
   const rootLineIds = new Set<string>(
@@ -377,7 +382,12 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
                 typeof enable.initialOutput === 'number' && Number.isFinite(enable.initialOutput)
                   ? enable.initialOutput
                   : 0;
-              const outports: Array<{ name: string; labelId: string; initialOutput: number }> = [];
+              const outports: Array<{
+                name: string;
+                labelId: string;
+                initialOutput: number;
+                disabledOutput?: 'hold' | 'reset';
+              }> = [];
               for (const candidate of defBlocks) {
                 if (!candidate || typeof candidate !== 'object' || candidate.type !== 'Outport') continue;
                 const name = portLabelName(candidate);
@@ -390,6 +400,9 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
                     typeof outParams.initialOutput === 'number' && Number.isFinite(outParams.initialOutput)
                       ? outParams.initialOutput
                       : initialOutput,
+                  ...(outParams.disabledOutput === 'hold' || outParams.disabledOutput === 'reset'
+                    ? { disabledOutput: outParams.disabledOutput }
+                    : {}),
                 });
               }
               pendingGuards.push({
@@ -703,11 +716,12 @@ export function expandSubsystems(normalized: NormalizedSemantic): ExpandSubsyste
   const guards: GuardDecl[] = pendingGuards
     .map(({ decl, outports }) => ({
       ...decl,
-      outportSources: outports.map(({ name, labelId, initialOutput }) => ({
+      outportSources: outports.map(({ name, labelId, initialOutput, disabledOutput }) => ({
         name,
         source: upstreamSource({ block: labelId, port: OUTPORT_INPUT_PORT }, new Set())
           ?? { block: labelId, port: OUTPORT_INPUT_PORT },
         initialOutput,
+        ...(disabledOutput !== undefined ? { disabledOutput } : {}),
       })),
     }))
     .sort((a, b) => compareText(a.instanceId, b.instanceId));

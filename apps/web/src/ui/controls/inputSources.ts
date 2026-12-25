@@ -70,7 +70,8 @@ export function normalizeInputSources(spec: InputSourceSpec): Map<string, Tunabl
           result.set(decl.name, {
             name: decl.name,
             tunable: true,
-            ...(decl.default !== undefined ? { defaultValue: decl.default } : {}),
+            // 数组默认值待初值展开阶段（P1/P3）支持，P0 仅接受标量
+            ...(typeof decl.default === 'number' ? { defaultValue: decl.default } : {}),
             ...(decl.type !== undefined ? { type: decl.type } : {}),
           });
         }

@@ -57,12 +57,30 @@
       "description": "编译器常量表，编译期内联；可调量只在 inputSources / ModelIn",
       "additionalProperties": { "type": "number" }
     },
+    "romConstants": {
+      "type": "object",
+      "description": "编译期常量数组 ROM（行主序扁平数值，键为常量名）；仅数组 ROM 出现时写入",
+      "additionalProperties": { "type": "array", "items": { "type": "number" } }
+    },
     "eval": {
       "description": "运行时注入：eval(stateSnapshot, time, inputs) -> slots；无状态纯函数，JSON 中不存在"
     },
     "types": {
       "description": "类型化仿真的计划级类型标注；未标注 dtype 的模型缺省",
       "$ref": "#/definitions/PlanTypes"
+    },
+    "slotShapes": {
+      "type": "object",
+      "description": "起始槽位 → ShapeSpec 字符串；缺省 = 每槽 1 标量",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$"
+      }
+    },
+    "totalSlots": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "标量槽位总数；缺省时等于 slots"
     }
   },
   "definitions": {
@@ -131,12 +149,30 @@
             "integrator-state",
             "input",
             "constant",
-            "boundary"
+            "boundary",
+            "guard-hold"
           ]
         },
         "id": { "type": "string", "minLength": 1 },
         "name": { "type": "string" },
-        "period": { "type": "string" }
+        "period": { "type": "string" },
+        "size": { "type": "integer", "minimum": 1, "description": "占用的标量槽位数；缺省 1" },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；仅跨度 > 1 时登记"
+        },
+        "guardHold": {
+          "type": "object",
+          "description": "守卫 Outport 独立保持寄存器元数据",
+          "required": ["guard", "index", "initialOutput", "disabledOutput"],
+          "properties": {
+            "guard": { "type": "string" },
+            "index": { "type": "integer", "minimum": 0 },
+            "initialOutput": { "type": "number" },
+            "disabledOutput": { "type": "string", "enum": ["hold", "reset"] }
+          }
+        }
       }
     },
     "Operand": {
@@ -171,7 +207,13 @@
       "required": ["name", "slot"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
-        "slot": { "type": "integer", "minimum": 0 }
+        "slot": { "type": "integer", "minimum": 0 },
+        "size": { "type": "integer", "minimum": 1, "description": "占用的标量槽位数；缺省 1" },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
+        }
       }
     },
     "Sink": {
@@ -182,7 +224,13 @@
         "slot": { "type": "integer", "minimum": 0 },
         "kind": { "type": "string", "const": "unitdelay" },
         "blockId": { "type": "string" },
-        "period": { "type": "string" }
+        "period": { "type": "string" },
+        "size": { "type": "integer", "minimum": 1, "description": "占用的标量槽位数；缺省 1" },
+        "shape": {
+          "type": "string",
+          "pattern": "^(scalar|vec\\[[1-9][0-9]*\\]|mat\\[[1-9][0-9]*,[1-9][0-9]*\\])$",
+          "description": "ShapeSpec 字符串；缺省 = scalar"
+        }
       }
     }
   }

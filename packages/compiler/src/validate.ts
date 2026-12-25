@@ -44,6 +44,14 @@ import {
 import { createValidator, type SchemaViolation } from '../../contracts/src/schema';
 import { hasErrors, makeDiagnostic } from '../../contracts/src/diagnostics';
 import {
+  equivalentShape,
+  inferArrayShape,
+  normalizeLegacyShape,
+  parseShape,
+  ShapeError,
+  type ShapeSpec,
+} from '../../contracts/src/shape';
+import {
   isStructuralBlockType,
   resolveBlockPorts,
 } from '../../blockspecs/src/blockPorts';
@@ -792,6 +800,7 @@ function cleanLine(value: unknown): Line {
   };
   if (typeof raw.type === 'string') line.type = raw.type as ValueType;
   if (typeof raw.dimension === 'number') line.dimension = raw.dimension;
+  if (typeof raw.shape === 'string') line.shape = raw.shape;
   if (typeof raw.signal === 'string') line.signal = raw.signal;
   if (typeof raw.guard === 'string') line.guard = raw.guard;
   return line;
@@ -840,7 +849,12 @@ function endpointKey(endpoint: unknown): string {
 
 /** 与 T00 冻结口径一致：from(block,port) → to(block,port) → line.id */
 function lineKey(line: Line): string {
-  return [endpointKey(line.from), endpointKey(line.to), String(line.id ?? '')].join('\u0000');
+  return [
+    endpointKey(line.from),
+    endpointKey(line.to),
+    String(line.id ?? ''),
+    ...(line.shape !== undefined ? [line.shape] : []),
+  ].join('\u0000');
 }
 
 function idKey(value: unknown): string {
@@ -977,8 +991,11 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
         const entry = raw.parameters[key];
         if (!isRecord(entry)) continue;
         parameters[key] = {
-          value: Number(entry.value),
+          value: (Array.isArray(entry.value)
+            ? entry.value
+            : Number(entry.value)) as import('@ode/contracts').ParameterDecl['value'],
           type: String(entry.type) as import('@ode/contracts').ParameterDecl['type'],
+          ...(typeof entry.shape === 'string' ? { shape: entry.shape } : {}),
           ...(typeof entry.tunable === 'boolean' ? { tunable: entry.tunable } : {}),
         };
       }
@@ -1002,6 +1019,7 @@ export function normalizeSemantic(input: Semantic | unknown): NormalizedSemantic
 /* --------------------------- 5b. 使能子系统校验 --------------------------- */
 
 const ENABLE_PORT_CODE = ENABLE_DIAGNOSTIC_CODES.E_ENABLE_PORT;
+const ENABLE_TYPE_CODE = EXTENDED_DIAGNOSTIC_CODES.E_ENABLE_TYPE;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** 校验 SubsystemDef.enable 配置、Outport 策略与使能端口连线基数 */
@@ -1142,7 +1160,22 @@ function enableDiagnostics(semantic: Semantic, exempt?: Set<string>): Diagnostic
           String(line.to.block ?? '') === subId &&
           String(line.to.port ?? '') === portName,
       );
-      if (matching.length === 1) return;
+      if (matching.length === 1) {
+        // R13：向量/矩阵使能信号须先经 Compute 归约为标量 bool
+        const enableLine = matching[0]!;
+        const enableShape = enableSignalShape(enableLine, lines);
+        if (!equivalentShape(enableShape, 'scalar')) {
+          out.push(
+            diag(
+              ENABLE_TYPE_CODE,
+              `使能子系统实例 ${subId} 的使能信号形状为 ${enableShape}，须先经 Compute 归约为标量 bool`,
+              under(scope.base, 'lines', lines.indexOf(enableLine), 'shape'),
+              { blockId: subId, port: portName, lineId: String(enableLine.id ?? '') },
+            ),
+          );
+        }
+        return;
+      }
       if (matching.length > 1) exempt?.add(`${scope.base}\u0000${subId}\u0000${portName}`);
       const path = matching.length > 1
         ? under(scope.base, 'lines', lines.indexOf(matching[1]), 'to')
@@ -1155,6 +1188,211 @@ function enableDiagnostics(semantic: Semantic, exempt?: Set<string>): Diagnostic
           { blockId: subId, port: portName },
         ),
       );
+    });
+  }
+  return out;
+}
+
+/* --------------------------- 5c. 形状与数组初值校验 --------------------------- */
+
+const SHAPE_CODES = {
+  E_SHAPE: EXTENDED_DIAGNOSTIC_CODES.E_SHAPE,
+  E_SHAPE_RANGE: EXTENDED_DIAGNOSTIC_CODES.E_SHAPE_RANGE,
+  E_TYPE_RANGE: EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
+} as const;
+
+const PARAM_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function isShapeRangeError(error: ShapeError): boolean {
+  return error.code === 'E_SHAPE_RANGE';
+}
+
+/** 既有标量参数引用：名称在 semantic.parameters 中且值为有限标量数值 */
+function isScalarParamRef(value: string, semantic: Semantic): boolean {
+  if (!PARAM_IDENT.test(value)) return false;
+  const params = (semantic as unknown as UnknownRecord).parameters;
+  if (!isRecord(params)) return false;
+  const decl = params[value];
+  return isRecord(decl) && typeof decl.value === 'number' && Number.isFinite(decl.value);
+}
+
+/** 数组初值叶子元素检查：有限数值或既有标量参数引用；不做表达式分析 */
+function arrayLeafDiagnostics(
+  value: unknown,
+  path: string,
+  origin: DiagnosticOrigin,
+  semantic: Semantic,
+  out: Diagnostic[],
+): void {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      out.push(
+        diag(
+          SHAPE_CODES.E_TYPE_RANGE,
+          `${path} 数组初值元素必须为有限数值：${String(value)}`,
+          path,
+          origin,
+        ),
+      );
+    }
+    return;
+  }
+  if (typeof value === 'string') {
+    if (!isScalarParamRef(value, semantic)) {
+      out.push(
+        diag(
+          SHAPE_CODES.E_TYPE_RANGE,
+          `${path} 数组初值元素必须是有限数值或既有标量参数引用：${value}`,
+          path,
+          origin,
+        ),
+      );
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, index) =>
+      arrayLeafDiagnostics(item, append(path, index), origin, semantic, out),
+    );
+    return;
+  }
+  out.push(
+    diag(
+      SHAPE_CODES.E_TYPE_RANGE,
+      `${path} 数组初值元素必须是有限数值或既有标量参数引用：${String(value)}`,
+      path,
+      origin,
+    ),
+  );
+}
+
+/** 将合法标量参数引用替换为 0，仅保留数组嵌套结构供 inferArrayShape 推导形状 */
+function sanitizeArrayForShape(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeArrayForShape);
+  return 0;
+}
+
+/** 连线形状：显式 shape → 历史 dimension/type 规范化 → 缺省 scalar */
+function lineShapeSpec(line: unknown): { spec?: ShapeSpec; error?: ShapeError } {
+  const raw = isRecord(line) ? line : {};
+  const declared = raw.shape;
+  if (typeof declared === 'string' && declared !== '') {
+    try {
+      parseShape(declared);
+      return { spec: declared };
+    } catch (err) {
+      return { error: err as ShapeError };
+    }
+  }
+  try {
+    return {
+      spec: normalizeLegacyShape(
+        typeof raw.type === 'string' ? raw.type : undefined,
+        typeof raw.dimension === 'number' ? raw.dimension : undefined,
+      ),
+    };
+  } catch (err) {
+    return { error: err as ShapeError };
+  }
+}
+
+/** 使能信号形状：取驱动连线及其直接上游连线的 shape；缺省 scalar */
+function enableSignalShape(line: Line, lines: readonly Line[]): ShapeSpec {
+  const direct = lineShapeSpec(line);
+  if (direct.error) return 'scalar'; // 非法 shape 由形状校验阶段报告
+  if (direct.spec && !equivalentShape(direct.spec, 'scalar')) return direct.spec;
+  const from = isRecord(line.from) ? line.from : undefined;
+  if (!from) return direct.spec ?? 'scalar';
+  for (const upstream of lines) {
+    if (String(upstream.to?.block ?? '') !== String(from.block ?? '')) continue;
+    if (String(upstream.to?.port ?? '') !== String(from.port ?? '')) continue;
+    const spec = lineShapeSpec(upstream);
+    if (!spec.error && spec.spec && !equivalentShape(spec.spec, 'scalar')) return spec.spec;
+  }
+  return direct.spec ?? 'scalar';
+}
+
+/**
+ * 数组初值块的形状推导与连线形状一致性校验（additive；标量参数路径不进入）。
+ * - 非法数组 → E_SHAPE；超限 → E_SHAPE_RANGE；非有限数值/非法元素 → E_TYPE_RANGE
+ * - 输入/输出连线与推导形状不满足 equivalentShape → E_SHAPE
+ */
+function shapeDiagnostics(semantic: Semantic, scopes: ScopeInfo[]): Diagnostic[] {
+  const out: Diagnostic[] = [];
+  for (const scope of scopes) {
+    const blocks = asArray<SemanticBlock>(scope.blocks);
+    const lines = asArray<Line>(scope.lines);
+    blocks.forEach((block, index) => {
+      if (!isRecord(block)) return;
+      const type = String(block.type ?? '');
+      const key =
+        type === 'Constant'
+          ? 'value'
+          : type === 'Integrator' || type === 'UnitDelay'
+            ? 'x0'
+            : undefined;
+      if (key === undefined) return;
+      const params = isRecord(block.params) ? block.params : {};
+      const raw = params[key];
+      if (!Array.isArray(raw)) return; // 标量/参数引用路径保持既有语义与诊断顺序不变
+      const id = String(block.id ?? '');
+      const origin: DiagnosticOrigin = { blockId: id };
+      const base = under(scope.base, 'blocks', index, 'params', key);
+      arrayLeafDiagnostics(raw, base, origin, semantic, out);
+      let blockShape: ShapeSpec;
+      try {
+        blockShape = inferArrayShape(sanitizeArrayForShape(raw));
+      } catch (err) {
+        const shapeErr = err as ShapeError;
+        out.push(
+          diag(
+            isShapeRangeError(shapeErr) ? SHAPE_CODES.E_SHAPE_RANGE : SHAPE_CODES.E_SHAPE,
+            `${base} ${shapeErr.message}`,
+            base,
+            origin,
+          ),
+        );
+        return;
+      }
+      lines.forEach((line, lineIndex) => {
+        if (!isRecord(line) || !isRecord(line.from) || !isRecord(line.to)) return;
+        const isOutput = String(line.from.block ?? '') === id;
+        const isInput = String(line.to.block ?? '') === id;
+        if (!isOutput && !isInput) return;
+        const linePath = under(scope.base, 'lines', lineIndex);
+        const lineId = String(line.id ?? '');
+        const lineOrigin: DiagnosticOrigin = {
+          lineId,
+          blockId: id,
+          port: isOutput ? String(line.from.port ?? '') : String(line.to.port ?? ''),
+        };
+        const parsed = lineShapeSpec(line);
+        if (parsed.error) {
+          out.push(
+            diag(
+              isShapeRangeError(parsed.error)
+                ? SHAPE_CODES.E_SHAPE_RANGE
+                : SHAPE_CODES.E_SHAPE,
+              `${linePath} ${parsed.error.message}`,
+              linePath,
+              lineOrigin,
+            ),
+          );
+          return;
+        }
+        const lineSpec = parsed.spec ?? 'scalar';
+        if (!equivalentShape(lineSpec, blockShape)) {
+          const side = isOutput ? '输出' : '输入';
+          out.push(
+            diag(
+              SHAPE_CODES.E_SHAPE,
+              `${linePath} 块 ${id} 的 ${key} 推导形状为 ${blockShape}，${side}连线 ${lineId} 形状为 ${lineSpec}，形状不兼容`,
+              `${linePath}/shape`,
+              lineOrigin,
+            ),
+          );
+        }
+      });
     });
   }
   return out;
@@ -1183,6 +1421,7 @@ export const validate: ValidateStage = (semantic: Semantic, registry: BlockRegis
   for (const scope of scopes) {
     diagnostics.push(...multiDriveDiagnostics(scope, multiDriveExempt));
   }
+  diagnostics.push(...shapeDiagnostics(semantic, scopes));
   if (hasErrors(diagnostics)) return { ok: false, diagnostics };
   return { ok: true, diagnostics, normalized: normalizeSemantic(semantic) };
 };

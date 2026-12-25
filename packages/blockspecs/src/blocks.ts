@@ -43,11 +43,47 @@ const NUMERIC_OR_PARAM_PROPERTY: JsonSchema = {
   ],
 };
 
-const INITIAL_STATE_PROPERTY: JsonSchema = {
+/** 定长数值数组分支（行主序；元素为有限数值，二维数组允许等长多行） */
+const NUMERIC_ARRAY_BRANCHES: readonly JsonSchema[] = [
+  {
+    title: '一维有限数值数组',
+    type: 'array',
+    minItems: 1,
+    items: { title: '有限数值', type: 'number' },
+  },
+  {
+    title: '二维等长有限数值数组',
+    type: 'array',
+    minItems: 1,
+    items: {
+      title: '矩阵行',
+      type: 'array',
+      minItems: 1,
+      items: { title: '有限数值', type: 'number' },
+    },
+  },
+];
+
+/** 数值 / 全局标量参数标识符 / 一维或二维定长数值数组（形状由 inferArrayShape 推导） */
+const VALUE_OR_ARRAY_BRANCHES: readonly JsonSchema[] = [
+  { title: '数值', type: 'number' },
+  { title: '参数引用', type: 'string', pattern: PARAM_IDENT_PATTERN },
+  ...NUMERIC_ARRAY_BRANCHES,
+];
+
+/** 严格标量初值（R10：SignalWrite.x0 仅数值或全局标量参数标识符） */
+const SCALAR_INITIAL_STATE_PROPERTY: JsonSchema = {
   title: '状态初值',
-  description: '数值字面量，或全局参数标识符（整值引用）',
+  description: '有限数值字面量，或全局标量参数标识符（整值引用）',
   ...NUMERIC_OR_PARAM_PROPERTY,
   default: 0,
+};
+
+const INITIAL_STATE_PROPERTY: JsonSchema = {
+  ...SCALAR_INITIAL_STATE_PROPERTY,
+  description:
+    '有限数值字面量、全局标量参数标识符（整值引用），或一维/二维定长有限数值数组（行主序；元素类型由上下文与 inferArrayShape 推导）',
+  oneOf: [...VALUE_OR_ARRAY_BRANCHES],
 };
 
 /** 标量数据类型（9 种 + 浮点/整型 default 占位）；组件代码生成范围内为必填，由类型推定阶段检查 */
@@ -213,7 +249,7 @@ export const COMPUTE_SPEC: BlockSpec = {
         title: '函数体语言',
         description: '选择 Compute 函数体脚本语言；缺省 python-subset 保持既有行为',
         type: 'string',
-        enum: ['python-subset', 'odepy'],
+        enum: ['python-subset', 'odepy', 'matlab-subset'],
         default: 'python-subset',
       },
     },
@@ -251,8 +287,9 @@ export const CONSTANT_SPEC: BlockSpec = {
     properties: {
       value: {
         title: '常量值',
-        description: '固定数值输出，或全局参数标识符（编译期常量，生成代码经参数结构体访问）',
-        ...NUMERIC_OR_PARAM_PROPERTY,
+        description:
+          '固定有限数值输出、全局参数标识符（编译期常量，生成代码经参数结构体访问），或一维/二维定长有限数值数组（行主序；元素类型由上下文与 inferArrayShape 推导）',
+        oneOf: [...VALUE_OR_ARRAY_BRANCHES],
         default: 1,
       },
       dtype: {
@@ -428,7 +465,7 @@ export const SIGNAL_WRITE_SPEC: BlockSpec = {
         description: '变量数据类型；组件代码生成必填，仿真缺省按输入类型推定/float64',
       },
       x0: {
-        ...INITIAL_STATE_PROPERTY,
+        ...SCALAR_INITIAL_STATE_PROPERTY,
         title: '变量初值',
         description: '变量初值（数值或全局参数标识符）；输入为纯常值源时由常值充当初值并忽略 x0',
       },

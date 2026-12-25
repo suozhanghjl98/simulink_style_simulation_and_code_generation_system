@@ -143,8 +143,8 @@
   "goldenApplicable": true,
   "golden": {
     "semanticHash": "ca238b6d68631c17779bf07a459ca1d85515b31a045b1dda2855e59c8165d6cb",
-    "computePlanHash": "b2177ed569e7ca3fa6ea065e04dd4c2fd77be3c9400599c1f3bf14142665f3c3",
-    "executablePlanHash": "873f94b1795053df10ccde4144c2f5c384ba4814041aa6d1ec19e128f4b73bc1",
+    "computePlanHash": "e02c137b9fc93ea776b8a188656f5a69fb67fc6e5826e180609f40ce2b4c7c64",
+    "executablePlanHash": "d18d9aab8c984369be20b2e70cb7ea52f5a9c792eda9aaff7150554d5c7c54b9",
     "compilerVersion": "1.0.0-stage1",
     "acceptanceIds": [
       "A8"

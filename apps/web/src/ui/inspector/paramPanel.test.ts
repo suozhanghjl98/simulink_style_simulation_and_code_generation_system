@@ -373,6 +373,7 @@ describe('createParamPanel（rjsf by BlockSpec.params）', () => {
     expect(Array.from(language!.options).map((option) => option.textContent)).toEqual([
       'python-subset',
       'odepy',
+      'matlab-subset',
     ]);
     expect(compute.panel.element.querySelector('#root_body')).not.toBeNull();
     expect(compute.panel.highlightField('/semantic/blocks/0/params/body')).toBe('body');

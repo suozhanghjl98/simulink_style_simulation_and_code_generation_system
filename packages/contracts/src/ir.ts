@@ -2,7 +2,7 @@
  * 编译器中间 IR（T00 冻结）。所有结构可逐字段比较，供 Goto/From 等价、
  * CSE 规范化顺序、golden ComputePlan 等回归断言使用。
  */
-import type { BlockType, PartitionKind } from './constants';
+import type { BlockType, PartitionKind, ValueType } from './constants';
 import type { Diagnostic } from './diagnostics';
 import type {
   Boundaries,
@@ -53,6 +53,12 @@ export interface Edge {
   period: Period;
   signal?: string;
   kind?: 'signal' | 'state' | 'alias';
+  /** ShapeSpec 字符串；缺省 = scalar（历史 dimension/type 语义不变） */
+  shape?: string;
+  /** 历史向量维度；与 shape 等价 */
+  dimension?: number;
+  /** 历史信号类型；'vector' 表示向量 */
+  type?: ValueType;
 }
 
 export interface FlattenedNode {

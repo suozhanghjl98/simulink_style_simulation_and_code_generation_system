@@ -16,10 +16,17 @@ import type {
   ResolvedParameter,
 } from '@ode/contracts';
 import {
+  checkShapeLimits,
   DATA_TYPES,
   DTYPE_CHOICES,
+  equivalentShape,
   EXTENDED_DIAGNOSTIC_CODES,
+  formatShape,
+  inferArrayShape,
   makeDiagnostic,
+  parseShape,
+  ShapeError,
+  shapeSize,
 } from '@ode/contracts';
 import {
   resolveDefaultTypes,
@@ -62,6 +69,33 @@ export function isConcreteDataType(type: unknown): type is DataType {
 export function normalizeParameterValue(value: number, type: DataType): number {
   if (type === 'float32') return Math.fround(value);
   return value;
+}
+
+type NumericParameterValue = number | number[] | number[][];
+
+function shapeErrorCode(error: unknown): 'E_SHAPE' | 'E_SHAPE_RANGE' {
+  return error instanceof ShapeError && error.code === 'E_SHAPE_RANGE'
+    ? EXTENDED_DIAGNOSTIC_CODES.E_SHAPE_RANGE
+    : EXTENDED_DIAGNOSTIC_CODES.E_SHAPE;
+}
+
+/** 数组参数逐元素按声明类型归一化（保留一维/二维嵌套层次） */
+function normalizeArrayParameterValue(
+  value: number[] | number[][],
+  type: DataType,
+): number[] | number[][] {
+  if (value.length > 0 && Array.isArray(value[0])) {
+    return (value as number[][]).map((row) =>
+      row.map((cell) => normalizeParameterValue(cell, type)),
+    );
+  }
+  return (value as number[]).map((item) => normalizeParameterValue(item, type));
+}
+
+/** 行主序展开数值/一维/二维数组为标量叶子，供类型取值范围检查 */
+function flattenNumericLeaves(value: NumericParameterValue): number[] {
+  if (typeof value === 'number') return [value];
+  return value.flatMap((item) => (Array.isArray(item) ? item : [item]));
 }
 
 export interface ParameterValidationResult {
@@ -142,9 +176,9 @@ export function validateAndResolveParameters(
       continue;
     }
     const decl = entry as Partial<ParameterDecl> & Record<string, unknown>;
-    // 只接受 value/type/tunable，拒绝未知键，避免拼写错误静默失效
+    // 只接受 value/type/tunable/shape，拒绝未知键，避免拼写错误静默失效
     for (const key of Object.keys(decl)) {
-      if (key !== 'value' && key !== 'type' && key !== 'tunable') {
+      if (key !== 'value' && key !== 'type' && key !== 'tunable' && key !== 'shape') {
         diagnostics.push(
           makeDiagnostic(
             EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
@@ -155,17 +189,76 @@ export function validateAndResolveParameters(
         );
       }
     }
-    if (typeof decl.value !== 'number' || !Number.isFinite(decl.value)) {
+    const rawValue: unknown = decl.value;
+    const isScalarValue = typeof rawValue === 'number';
+    if (!isScalarValue && !Array.isArray(rawValue)) {
       diagnostics.push(
         makeDiagnostic(
           EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
-          `${path}/value 全局参数值必须为有限数值：${String(decl.value)}`,
+          `${path}/value 全局参数值必须为有限数值：${String(rawValue)}`,
           `${path}/value`,
           { origin: { signal: name } },
         ),
       );
       continue;
     }
+    if (isScalarValue && !Number.isFinite(rawValue as number)) {
+      diagnostics.push(
+        makeDiagnostic(
+          EXTENDED_DIAGNOSTIC_CODES.E_PARAM,
+          `${path}/value 全局参数值必须为有限数值：${String(rawValue)}`,
+          `${path}/value`,
+          { origin: { signal: name } },
+        ),
+      );
+      continue;
+    }
+    let valueShape: string = 'scalar';
+    if (Array.isArray(rawValue)) {
+      try {
+        valueShape = inferArrayShape(rawValue);
+        checkShapeLimits({ romElements: shapeSize(valueShape) });
+      } catch (err) {
+        diagnostics.push(
+          makeDiagnostic(
+            shapeErrorCode(err),
+            `${path}/value ${(err as Error).message}`,
+            `${path}/value`,
+            { origin: { signal: name } },
+          ),
+        );
+        continue;
+      }
+    }
+    if (decl.shape !== undefined) {
+      let declaredShape: string;
+      try {
+        declaredShape = formatShape(parseShape(decl.shape as string));
+        checkShapeLimits({ romElements: shapeSize(declaredShape) });
+      } catch (err) {
+        diagnostics.push(
+          makeDiagnostic(
+            shapeErrorCode(err),
+            `${path}/shape ${(err as Error).message}`,
+            `${path}/shape`,
+            { origin: { signal: name } },
+          ),
+        );
+        continue;
+      }
+      if (!equivalentShape(valueShape, declaredShape)) {
+        diagnostics.push(
+          makeDiagnostic(
+            EXTENDED_DIAGNOSTIC_CODES.E_SHAPE,
+            `${path}/shape 全局参数 ${name} 声明形状 ${declaredShape} 与初值推导形状 ${valueShape} 冲突`,
+            `${path}/shape`,
+            { origin: { signal: name } },
+          ),
+        );
+        continue;
+      }
+    }
+    const numericValue = rawValue as NumericParameterValue;
     if (!isValidParameterType(decl.type)) {
       diagnostics.push(
         makeDiagnostic(
@@ -201,27 +294,36 @@ export function validateAndResolveParameters(
       );
       continue;
     }
-    if (!valueFits(decl.value, resolvedType)) {
+    const outOfRangeLeaf = flattenNumericLeaves(numericValue).find(
+      (leaf) => !valueFits(leaf, resolvedType),
+    );
+    if (outOfRangeLeaf !== undefined) {
       diagnostics.push(
         makeDiagnostic(
           EXTENDED_DIAGNOSTIC_CODES.E_TYPE_RANGE,
-          `${path}/value 全局参数 ${name}=${String(decl.value)} 不能表示为 ${resolvedType}`,
+          `${path}/value 全局参数 ${name}=${String(isScalarValue ? numericValue : outOfRangeLeaf)} 不能表示为 ${resolvedType}`,
           `${path}/value`,
           { origin: { signal: name } },
         ),
       );
       continue;
     }
-    const normalizedValue = normalizeParameterValue(decl.value, resolvedType);
+    const normalizedValue: NumericParameterValue =
+      typeof numericValue === 'number'
+        ? normalizeParameterValue(numericValue, resolvedType)
+        : normalizeArrayParameterValue(numericValue, resolvedType);
+    // ResolvedParameter.value 在契约类型中仍标为 number，但 plan.ts / c99.ts 已按数组值消费
     parameters[name] = {
       value: normalizedValue,
       type: resolvedType,
       tunable: decl.tunable === true,
       declaredType,
-    };
+    } as ResolvedParameter;
   }
   const constants: Record<string, number> = {};
-  for (const [name, param] of Object.entries(parameters)) constants[name] = param.value;
+  for (const [name, param] of Object.entries(parameters)) {
+    if (typeof param.value === 'number') constants[name] = param.value;
+  }
   return {
     ok: !diagnostics.some((d) => d.severity === 'error'),
     diagnostics,

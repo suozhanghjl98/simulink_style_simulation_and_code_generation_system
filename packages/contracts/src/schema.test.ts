@@ -1,4 +1,6 @@
+import Ajv from 'ajv';
 import { describe, expect, it } from 'vitest';
+import odemDocumentSchema from '../schema/OdemDocument.schema.json';
 import {
   SCHEMA_NAMES,
   createValidator,
@@ -286,5 +288,180 @@ describe('使能子系统契约（docs/13 §3.0）', () => {
     expect(validateModelDocument(badExtra).errors.map((e) => e.path)).toContain(
       '/semantic/subsystems/def_ctrl/enable',
     );
+  });
+});
+
+describe('P0 向量与矩阵契约扩展（docs/14 §2.3 / V26）', () => {
+  const validShapes = ['scalar', 'vec[1]', 'vec[3]', 'mat[1,1]', 'mat[2,2]'];
+  const invalidShapes = ['vec[0]', 'mat[1,2,3]', 'vec[-1]', 'mat[0,2]', 'vec[01]'];
+
+  function shapedModel(): Record<string, any> {
+    const doc = structuredClone(modelDocument) as Record<string, any>;
+    doc.semantic.lines[0].shape = 'vec[3]';
+    doc.semantic.boundaries.inputs = [
+      { name: 'u', type: 'real', shape: 'vec[3]', default: [0, 1, 2] },
+    ];
+    doc.semantic.boundaries.outputs = [{ name: 'y', shape: 'mat[2,2]' }];
+    doc.semantic.outputs = [{ name: 'y', shape: 'mat[2,2]' }];
+    doc.semantic.parameters = {
+      k: { value: 0.5, type: 'float64', shape: 'scalar' },
+      v: { value: [1, 2, 3], type: 'float64', shape: 'vec[3]' },
+      m: { value: [[1, 0], [0, 1]], type: 'float64' },
+    };
+    return doc;
+  }
+
+  function shapedComputePlan(): Record<string, any> {
+    const plan = structuredClone(computePlan) as Record<string, any>;
+    plan.slotShapes = { 0: 'vec[3]', 3: 'mat[2,2]' };
+    plan.totalSlots = 7;
+    return plan;
+  }
+
+  function shapedExecutablePlan(): Record<string, any> {
+    const plan = structuredClone(executablePlan) as Record<string, any>;
+    plan.stateLayout.continuous[0].shape = 'mat[2,2]';
+    plan.stateLayout.continuous[0].size = 4;
+    plan.stateLayout.discrete[0].shape = 'vec[3]';
+    plan.stateLayout.discrete[0].size = 3;
+    plan.initialValues.x_c0 = [0, 0, 0, 0];
+    plan.initialValues.x_d0 = [1, 2, 3];
+    return plan;
+  }
+
+  it('ShapeSpec 合法取值在 ModelDocument 的 Line/InputDecl/OutputDecl/ParameterDecl 均通过', () => {
+    for (const shape of validShapes) {
+      const doc = shapedModel();
+      doc.semantic.lines[0].shape = shape;
+      doc.semantic.boundaries.inputs[0].shape = shape;
+      doc.semantic.boundaries.outputs[0].shape = shape;
+      doc.semantic.outputs[0].shape = shape;
+      doc.semantic.parameters.k.shape = shape;
+      const report = validateModelDocument(doc);
+      expect(formatViolations(report)).toEqual([]);
+      expect(report.valid).toBe(true);
+    }
+  });
+
+  it('ModelDocument 支持一维/二维 ParameterDecl.value 与数组 InputDecl.default', () => {
+    const doc = shapedModel();
+    expect(formatViolations(validateModelDocument(doc))).toEqual([]);
+    expect(validateModelDocument(doc).valid).toBe(true);
+    // 缺省 shape 等价于 scalar，标量写法仍合法
+    const scalarDoc = structuredClone(modelDocument) as Record<string, any>;
+    scalarDoc.semantic.parameters = { k: { value: 1, type: 'float64' } };
+    expect(validateModelDocument(scalarDoc).valid).toBe(true);
+  });
+
+  it('ComputePlan.slotShapes 与 totalSlots 为正例且不进入 required', () => {
+    const plan = shapedComputePlan();
+    expect(formatViolations(validateComputePlan(plan))).toEqual([]);
+    expect(validateComputePlan(plan).valid).toBe(true);
+    expect(requiredFields('ComputePlan')).not.toContain('slotShapes');
+    expect(requiredFields('ComputePlan')).not.toContain('totalSlots');
+  });
+
+  it('ComputePlan.romConstants 为可选数组 ROM 且不进入 required', () => {
+    const plan = shapedComputePlan();
+    plan.romConstants = { A: [1, 2, 3] };
+    expect(validateComputePlan(plan).valid).toBe(true);
+    expect(requiredFields('ComputePlan')).not.toContain('romConstants');
+  });
+
+  it('ExecutablePlan 支持 StateLayoutEntry.shape/size 与数组 InitialValues', () => {
+    const plan = shapedExecutablePlan();
+    expect(formatViolations(validateExecutablePlan(plan))).toEqual([]);
+    expect(validateExecutablePlan(plan).valid).toBe(true);
+  });
+
+  it('OdemDocument 同步支持 shape 与一维/二维数组初值（含边短键）', () => {
+    const validateOdem = new Ajv({ allErrors: true, strict: false, validateSchema: false })
+      .compile(odemDocumentSchema as any);
+    const doc = {
+      format: 'odem-1',
+      schemaVersion: '0.2',
+      id: 'mdl_01',
+      name: 'odem-shape',
+      semantic: {
+        blocks: [
+          {
+            id: 'b1',
+            t: 'Integrator',
+            p: { x0: [0, 0, 0] },
+            out: [{ i: 'l1', fp: 'y', tb: 'b2', tp: 'u', shape: 'vec[3]' }],
+          },
+          {
+            id: 'b2',
+            t: 'UnitDelay',
+            p: {},
+            in: [{ i: 'l1', sb: 'b1', fp: 'y', tp: 'u', shape: 'vec[3]' }],
+          },
+        ],
+        boundaries: {
+          inputs: [{ name: 'u', type: 'real', shape: 'vec[3]', default: [1, 2, 3] }],
+          constants: {},
+          outputs: [{ name: 'y', shape: 'mat[2,2]' }],
+        },
+        config: { solver: { type: 'fixed-step-euler', h: 0.001 } },
+        parameters: { m: { value: [[1, 0], [0, 1]], type: 'float64', shape: 'mat[2,2]' } },
+      },
+    };
+    expect(validateOdem(doc)).toBe(true);
+    const invalid = structuredClone(doc);
+    invalid.semantic.blocks[0]!.out![0]!.shape = 'vec[0]';
+    expect(validateOdem(invalid)).toBe(false);
+  });
+
+  it.each(invalidShapes)('非法 ShapeSpec %s 被拒并给出精确路径', (shape) => {
+    const doc = shapedModel();
+    doc.semantic.lines[0].shape = shape;
+    doc.semantic.boundaries.inputs[0].shape = shape;
+    doc.semantic.boundaries.outputs[0].shape = shape;
+    doc.semantic.outputs[0].shape = shape;
+    doc.semantic.parameters.v.shape = shape;
+    const paths = validateModelDocument(doc).errors.map((e) => e.path);
+    expect(paths).toContain('/semantic/lines/0/shape');
+    expect(paths).toContain('/semantic/boundaries/inputs/0/shape');
+    expect(paths).toContain('/semantic/boundaries/outputs/0/shape');
+    expect(paths).toContain('/semantic/outputs/0/shape');
+    expect(paths).toContain('/semantic/parameters/v/shape');
+  });
+
+  it('ComputePlan.slotShapes 与 totalSlots 非法值给出精确路径', () => {
+    const plan = shapedComputePlan();
+    plan.slotShapes = { 0: 'vec[0]' };
+    plan.totalSlots = -1;
+    const paths = validateComputePlan(plan).errors.map((e) => e.path);
+    expect(paths).toContain('/slotShapes/0');
+    expect(paths).toContain('/totalSlots');
+  });
+
+  it('ComputePlan.romConstants 非法元素给出精确路径', () => {
+    const plan = shapedComputePlan();
+    plan.romConstants = { A: [1, 'x'] };
+    const paths = validateComputePlan(plan).errors.map((e) => e.path);
+    expect(paths).toContain('/romConstants/A/1');
+  });
+
+  it('ExecutablePlan 非法 StateLayoutEntry.shape/size 与 InitialValues 给出精确路径', () => {
+    const plan = shapedExecutablePlan();
+    plan.stateLayout.discrete[0].shape = 'mat[1,2,3]';
+    plan.stateLayout.discrete[0].size = 0;
+    plan.initialValues.x_d0 = [1, 'x'];
+    const paths = validateExecutablePlan(plan).errors.map((e) => e.path);
+    expect(paths).toContain('/stateLayout/discrete/0/shape');
+    expect(paths).toContain('/stateLayout/discrete/0/size');
+    expect(paths).toContain('/initialValues/x_d0');
+  });
+
+  it('ParameterDecl.value 三维数组与非数值数组元素被拒并给出精确路径', () => {
+    const doc = shapedModel();
+    doc.semantic.parameters.m.value = [[[1, 0], [0, 1]]];
+    doc.semantic.parameters.v.value = [1, 'x'];
+    doc.semantic.boundaries.inputs[0].default = [1, 'x'];
+    const paths = validateModelDocument(doc).errors.map((e) => e.path);
+    expect(paths).toContain('/semantic/parameters/m/value');
+    expect(paths).toContain('/semantic/parameters/v/value');
+    expect(paths).toContain('/semantic/boundaries/inputs/0/default');
   });
 });

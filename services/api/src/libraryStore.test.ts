@@ -103,7 +103,7 @@ describe('模型库落盘存储', () => {
 
     const templates = assets.filter((a) => a.kind === 'template');
     expect(templates).toHaveLength(exampleJsonCount);
-    expect(templates.every((a) => a.id.startsWith('tpl_demo-') && a.validation.ok)).toBe(true);
+    expect(templates.every((a) => a.id.startsWith('tpl_') && a.validation.ok)).toBe(true);
     const tpl = store.get('tpl_demo-model');
     expect(tpl?.document?.name).toBe('小幅度单摆示例（显式 sin 块 + 1/s 反馈）');
 

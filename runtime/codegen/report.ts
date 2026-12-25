@@ -132,7 +132,7 @@ export function buildCodegenReport(
       statements: [...entry.statements],
       ...(entry.line !== undefined ? { line: entry.line } : {}),
     })),
-    staticArraySize: plan.slots,
+    staticArraySize: plan.totalSlots ?? plan.slots,
     invariants: [...(options.invariants ?? CODEGEN_INVARIANTS)],
     generatedFiles: [...(options.generatedFiles ?? ['model.h', 'model.c'])],
   };
@@ -307,7 +307,7 @@ export function classifyStatements(code: string): OrderedStatements {
       if (/\bs->x_d\[[^\]]*\]\s*=/.test(line) || /\bg_signal_store\.\w+\s*=/.test(line)) {
         result.writeback.push(at);
       }
-      if (/\bout->\w+\s*=/.test(line)) result.output.push(at);
+      if (/\bout->\w+(?:\[[^\]]*\])?\s*=/.test(line)) result.output.push(at);
     });
   return result;
 }

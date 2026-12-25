@@ -761,6 +761,7 @@ describe('模块设置精简（检查器）', () => {
       expect(Array.from(languageSelect!.options).map((option) => option.textContent)).toEqual([
         'python-subset',
         'odepy',
+        'matlab-subset',
       ]);
       expect(q('[data-testid="body-editor"]')).not.toBeNull();
 
