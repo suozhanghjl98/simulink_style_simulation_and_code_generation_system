@@ -321,8 +321,16 @@ export function registerTsResolutionHooks(root: string = workspaceRoot()): boole
       if (specifier.startsWith('.') && context.parentURL !== undefined) {
         const parent = fileURLToPath(context.parentURL);
         let candidate = path.resolve(path.dirname(parent), specifier);
-        if (path.extname(candidate) === '' && fs.existsSync(`${candidate}.ts`)) {
-          candidate = `${candidate}.ts`;
+        if (path.extname(candidate) === '') {
+          if (fs.existsSync(`${candidate}.ts`)) {
+            candidate = `${candidate}.ts`;
+          } else if (
+            fs.existsSync(candidate) &&
+            fs.statSync(candidate).isDirectory() &&
+            fs.existsSync(path.join(candidate, 'index.ts'))
+          ) {
+            candidate = path.join(candidate, 'index.ts');
+          }
         }
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
           return { url: pathToFileURL(candidate).href, shortCircuit: true };

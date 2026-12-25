@@ -48,8 +48,16 @@ registerHooks({
     if (specifier.startsWith('.') && context.parentURL !== undefined) {
       const parent = fileURLToPath(context.parentURL);
       let candidate = path.resolve(path.dirname(parent), specifier);
-      if (path.extname(candidate) === '' && fs.existsSync(`${candidate}.ts`)) {
-        candidate = `${candidate}.ts`;
+      if (path.extname(candidate) === '') {
+        if (fs.existsSync(`${candidate}.ts`)) {
+          candidate = `${candidate}.ts`;
+        } else if (
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isDirectory() &&
+          fs.existsSync(path.join(candidate, 'index.ts'))
+        ) {
+          candidate = path.join(candidate, 'index.ts');
+        }
       }
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
         return { url: pathToFileURL(candidate).href, shortCircuit: true };
@@ -79,13 +87,24 @@ const { DEFAULT_LIBRARY_DIR, seedLibraryStore } = await import('../services/api/
 const { stdioProcessSpec } = await import('../runtime/solver/stdio.ts');
 const { semanticHash } = await import('../packages/contracts/src/index.ts');
 const { createSyntaxChecker } = await import('../services/api/src/syntaxCheck.ts');
+const { parseOdem } = await import('../apps/web/src/projectFormat.ts');
 
 if (!fs.existsSync(path.join(DIST, 'index.html'))) {
   console.error('[demo] 缺少 apps/web/dist/index.html，请先执行 vite build');
   process.exit(1);
 }
 
-const demoDocument = JSON.parse(fs.readFileSync(DEMO_MODEL, 'utf8'));
+let demoDocument;
+if (DEMO_MODEL.endsWith('.odem')) {
+  const parsed = parseOdem(fs.readFileSync(DEMO_MODEL, 'utf8'));
+  if (!parsed.ok) {
+    console.error(`[demo] 加载 .odem 示例模型失败（${DEMO_MODEL}）：${parsed.error}`);
+    process.exit(1);
+  }
+  demoDocument = parsed.document;
+} else {
+  demoDocument = JSON.parse(fs.readFileSync(DEMO_MODEL, 'utf8'));
+}
 
 // 首次启动导入模型库种子（目录不存在或空目录时执行，已有资产绝不覆盖）
 const libraryDir = LIBRARY_DIR ?? DEFAULT_LIBRARY_DIR;
