@@ -637,6 +637,23 @@ export class SolverRuntimeCore implements SolverRuntime {
     });
   }
 
+  /**
+   * 合并帧窗口元数据：frame.window 描述本帧缓冲区实际容量，makeBuffer 已按
+   * probe 展开后的 signalCount 抬高 maxSignals；advance 请求中的较小上限不得
+   * 回写覆盖，否则前端按 window.maxSignals 截断已发出的尾部信号。
+   */
+  private mergeFrameWindow(frame: Frame, request?: FrameWindow): Frame {
+    if (request === undefined) return frame;
+    return {
+      ...frame,
+      window: {
+        ...frame.window,
+        ...request,
+        maxSignals: Math.max(frame.window?.maxSignals ?? 0, request.maxSignals ?? 0),
+      },
+    };
+  }
+
   private makeBuffer(plan: ExecutablePlan, deps: SolverRuntimeDeps, window?: FrameWindow): FrameBufferLike {
     const layoutEntries = [
       ...plan.stateLayout.continuous,
@@ -881,9 +898,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     const frame = session.buffer.emit(
       stop !== undefined && n * h + steps * h >= stop - TOL ? 'finished' : 'running',
     );
-    return request?.frame
-      ? { ...frame, window: { ...frame.window, ...request.frame } }
-      : frame;
+    return this.mergeFrameWindow(frame, request?.frame);
   }
 
   /** 纯连续模型（无离散节拍 h）：按求解器自身自适应步推进，时间由 state.time 给出 */
@@ -915,9 +930,7 @@ export class SolverRuntimeCore implements SolverRuntime {
     session.frameCount += 1;
     const ended = stop !== undefined && session.solver.state.time >= stop - TOL;
     const frame = session.buffer.emit(ended ? 'finished' : 'running');
-    return request?.frame
-      ? { ...frame, window: { ...frame.window, ...request.frame } }
-      : frame;
+    return this.mergeFrameWindow(frame, request?.frame);
   }
 
   set_param(handle: SolverHandle, name: string, value: number): SetParamResult {

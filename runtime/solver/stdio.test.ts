@@ -194,6 +194,34 @@ describe('九方法 JSON-RPC 2.0 契约（W3 / T14）', () => {
     expect((second.result as Frame).seq).toBe(1);
   });
 
+  it('advance 请求的较小 maxSignals 不得覆盖帧缓冲区真实上限（多分量探针）', async () => {
+    const core = createSolverRuntimeCore({ pixelWidth: 4096, maxPoints: 16384 });
+    const dispatcher = createRpcDispatcher(core);
+    const multi: ExecutablePlan = {
+      ...plan(),
+      probes: Array.from({ length: 24 }, (_, i) => ({
+        id: `p${i}`,
+        name: `p${i}`,
+        signal: 'x0',
+        kind: 'continuous' as const,
+        shape: 'vec[3]',
+        size: 3,
+      })),
+    };
+    const created = await rpc(dispatcher, 'create', [multi, CONFIG]);
+    expect(created.error).toBeUndefined();
+    const handle = created.result as SolverHandle;
+    await rpc(dispatcher, 'init', [handle]);
+    const frame = (await rpc(
+      dispatcher,
+      'advance',
+      [handle, { n_steps: 2, frame: { maxSignals: 64 } }],
+    )).result as Frame;
+    expect(frame.signals).toHaveLength(72);
+    expect(frame.window?.maxSignals).toBeGreaterThanOrEqual(frame.signals.length);
+    expect(validateFrame(frame).valid).toBe(true);
+  });
+
   it('命令只在帧边界生效且可复现（FIFO / atFrame / atStep）', async () => {
     const run = async (): Promise<{
       core: SolverRuntimeCore;
