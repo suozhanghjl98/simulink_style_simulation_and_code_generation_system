@@ -110,7 +110,7 @@ function inferReturnOutputs(body: string, inputs: readonly string[]): string[] {
   let headerIndex = -1;
   for (let i = 0; i < lines.length; i += 1) {
     const code = stripComment(lines[i] ?? '').trim();
-    if (code === '' || code.toLowerCase().startsWith('#pragma')) continue;
+    if (code === '' || code.toLowerCase().startsWith('#pragma') || /^import\s+/.test(code)) continue;
     if (/^def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(code)) {
       headerIndex = i;
       break;
@@ -394,7 +394,7 @@ function extractHeaderText(body: string): string | undefined {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? '';
     const code = stripComment(line).trim();
-    if (code === '' || code.toLowerCase().startsWith('#pragma')) {
+    if (code === '' || code.toLowerCase().startsWith('#pragma') || /^import\s+/.test(code)) {
       offset += line.length + 1;
       continue;
     }

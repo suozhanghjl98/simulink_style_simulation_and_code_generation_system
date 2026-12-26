@@ -1,0 +1,31 @@
+{
+  "format": "odem-1",
+  "schemaVersion": "0.2",
+  "id": "mdl_vector_pi",
+  "name": "Odem 向量边短键示例",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "b1",
+        "t": "Integrator",
+        "p": { "x0": [0, 0, 0] },
+        "out": [{ "i": "l1", "fp": "y", "tb": "b2", "tp": "u", "shape": "vec[3]" }]
+      },
+      {
+        "id": "b2",
+        "t": "UnitDelay",
+        "p": {},
+        "in": [{ "i": "l1", "sb": "b1", "fp": "y", "tp": "u", "shape": "vec[3]" }]
+      }
+    ],
+    "boundaries": {
+      "inputs": [{ "name": "u", "type": "real", "shape": "vec[3]", "default": [1, 2, 3] }],
+      "constants": {},
+      "outputs": [{ "name": "y", "shape": "mat[2,2]" }]
+    },
+    "config": { "solver": { "type": "fixed-step-euler", "h": 0.001 } },
+    "parameters": {
+      "R": { "value": [[1, 0], [0, 1]], "type": "float64", "shape": "mat[2,2]" }
+    }
+  }
+}

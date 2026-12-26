@@ -3620,3 +3620,94 @@ describe('画布自动微调', () => {
     }
   });
 });
+
+describe('画布按间距比例扩大', () => {
+  it('点击工具条「扩大间距」：相对方位不变地拉开模块间距，语义不变且一步可撤销', async () => {
+    const base = emptyModelDocument();
+    const doc: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'src', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+          { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        ],
+        lines: [{ id: 'L0', from: { block: 'src', port: 'y' }, to: { block: 'dst', port: 'u' } }],
+      },
+      view: {
+        nodes: [
+          { id: 'src', x: 40, y: 200, w: 160, h: 80 },
+          { id: 'dst', x: 220, y: 200, w: 160, h: 80 },
+        ],
+        edges: [{ id: 'L0' }],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      const toolbarButtons = Array.from(
+        q('[data-testid="canvas-toolbar"]')?.querySelectorAll('button') ?? [],
+      );
+      const adjustIndex = toolbarButtons.findIndex(
+        (button) => button.getAttribute('data-testid') === 'auto-adjust-button',
+      );
+      const expandIndex = toolbarButtons.findIndex(
+        (button) => button.getAttribute('data-testid') === 'expand-spacing-button',
+      );
+      expect(adjustIndex).toBeGreaterThanOrEqual(0);
+      expect(expandIndex).toBe(adjustIndex + 1);
+      expect(toolbarButtons[expandIndex]?.textContent).toBe('扩大间距');
+
+      const hashBefore = app.store.getSemanticHash();
+      await fireClick(q('[data-testid="expand-spacing-button"]'));
+      const after = app.store.getDocument();
+      expect(after.semantic).toEqual(doc.semantic);
+      expect(app.store.getSemanticHash()).toBe(hashBefore);
+      expect(app.store.getHistory().undo.length).toBe(1);
+      const src = after.view?.nodes?.find((node) => node.id === 'src')!;
+      const dst = after.view?.nodes?.find((node) => node.id === 'dst')!;
+      expect(src.y).toBe(dst.y);
+      expect(dst.x - src.x).toBeGreaterThan(220 - 40);
+      expect(src.x % GRID_SIZE).toBe(0);
+      expect(dst.x % GRID_SIZE).toBe(0);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('扩大间距完成');
+
+      await fireClick(q('[data-testid="undo-button"]'));
+      const restored = app.store.getDocument();
+      expect(restored.view?.nodes?.find((node) => node.id === 'src')?.x).toBe(40);
+      expect(restored.view?.nodes?.find((node) => node.id === 'dst')?.x).toBe(220);
+    } finally {
+      await dispose();
+    }
+  });
+
+  it('布局已留出布线通道时点击「扩大间距」不产生任何改动', async () => {
+    const base = emptyModelDocument();
+    const doc: ModelDocument = {
+      ...base,
+      semantic: {
+        ...base.semantic,
+        blocks: [
+          { id: 'src', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+          { id: 'dst', type: 'Compute', params: { body: 'def f(u):\n    return u' } },
+        ],
+        lines: [{ id: 'L0', from: { block: 'src', port: 'y' }, to: { block: 'dst', port: 'u' } }],
+      },
+      view: {
+        nodes: [
+          { id: 'src', x: 40, y: 200, w: 160, h: 80 },
+          { id: 'dst', x: 280, y: 200, w: 160, h: 80 },
+        ],
+        edges: [{ id: 'L0' }],
+      },
+    };
+    const { app, q, dispose } = await mountApp({ store: createAppStore(doc) });
+    try {
+      await fireClick(q('[data-testid="expand-spacing-button"]'));
+      expect(app.store.getDocument().view?.nodes).toEqual(doc.view?.nodes);
+      expect(app.store.getHistory().undo.length).toBe(0);
+      expect(q('[data-testid="canvas-notice"]')?.textContent).toContain('无需扩大间距');
+    } finally {
+      await dispose();
+    }
+  });
+});

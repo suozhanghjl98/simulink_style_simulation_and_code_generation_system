@@ -161,7 +161,7 @@ function extractOdePyHeaderText(body: string): string | undefined {
   let start = -1;
   for (const line of lines) {
     const code = stripComment(line).trim();
-    if (code === '' || code.toLowerCase().startsWith('#pragma')) {
+    if (code === '' || code.toLowerCase().startsWith('#pragma') || /^import\s+/.test(code)) {
       offset += line.length + 1;
       continue;
     }
@@ -265,7 +265,7 @@ export function computePortsFromBody(body: string, language?: string): ComputePo
   let inlineSuite = '';
   for (let i = 0; i < lines.length; i += 1) {
     const code = stripComment(lines[i] ?? '').trim();
-    if (code === '') continue;
+    if (code === '' || code.toLowerCase().startsWith('#pragma') || /^import\s+/.test(code)) continue;
     const match = /^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:(.*)$/.exec(code);
     if (!match) return undefined;
     inputs = parseDefParams(match[2] ?? '');

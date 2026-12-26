@@ -1,0 +1,32 @@
+{
+  "title": "违规模型：单行/单列自动转换、初值形状冲突、单信号超限",
+  "inputs": [{ "name": "u", "shape": "vec[3]" }],
+  "outputs": [{ "name": "y", "shape": "mat[1,3]" }],
+  "ports": [
+    { "block": "src", "port": "y", "shape": "vec[3]" },
+    { "block": "sink", "port": "u", "shape": "mat[1,3]" }
+  ],
+  "lines": [
+    {
+      "id": "l1",
+      "from": { "block": "src", "port": "y" },
+      "to": { "block": "sink", "port": "u" },
+      "shape": "vec[3]"
+    },
+    {
+      "id": "l2",
+      "from": { "block": "src", "port": "y" },
+      "to": { "block": "sink", "port": "u" },
+      "shape": "vec[4097]"
+    }
+  ],
+  "parameters": {
+    "k": { "value": [1, 2, 3], "shape": "vec[2]" }
+  },
+  "offsets": {
+    "l1": { "start": 10, "end": 22 },
+    "l2": { "start": 25, "end": 40 },
+    "param:k": { "start": 50, "end": 58 },
+    "limits": { "start": 0, "end": 6 }
+  }
+}

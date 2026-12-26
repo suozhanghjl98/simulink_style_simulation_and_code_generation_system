@@ -1,0 +1,89 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_vector_invalid",
+  "name": "含非法形状的对照示例",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "b1",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "l1",
+        "from": {
+          "block": "b1",
+          "port": "y"
+        },
+        "to": {
+          "block": "b2",
+          "port": "u"
+        },
+        "shape": "vec[0]"
+      }
+    ],
+    "boundaries": {
+      "inputs": [
+        {
+          "name": "u",
+          "type": "real",
+          "shape": "mat[1,2,3]",
+          "default": [
+            1,
+            "x"
+          ]
+        }
+      ],
+      "constants": {},
+      "outputs": [
+        {
+          "name": "y",
+          "shape": "vec[-1]"
+        }
+      ]
+    },
+    "outputs": [
+      {
+        "name": "y",
+        "shape": "vec[-1]"
+      }
+    ],
+    "parameters": {
+      "R": {
+        "value": [
+          [
+            [
+              1,
+              0
+            ],
+            [
+              0,
+              1
+            ]
+          ]
+        ],
+        "type": "float64"
+      },
+      "kp": {
+        "value": 0.5,
+        "type": "float64",
+        "kind": "constant"
+      }
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "h": 0.001
+      }
+    }
+  },
+  "view": {
+    "nodes": [],
+    "edges": [],
+    "annotations": []
+  }
+}

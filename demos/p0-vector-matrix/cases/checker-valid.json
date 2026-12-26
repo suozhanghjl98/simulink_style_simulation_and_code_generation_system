@@ -1,0 +1,27 @@
+{
+  "title": "合规模型：vec[3] 与 mat[3,1] 属归一化等价类",
+  "inputs": [{ "name": "u", "shape": "vec[3]" }],
+  "outputs": [{ "name": "y", "shape": "mat[3,1]" }],
+  "ports": [
+    { "block": "src", "port": "y", "shape": "vec[3]" },
+    { "block": "sink", "port": "u", "shape": "mat[3,1]" }
+  ],
+  "lines": [
+    {
+      "id": "l1",
+      "from": { "block": "src", "port": "y" },
+      "to": { "block": "sink", "port": "u" },
+      "shape": "vec[3]"
+    }
+  ],
+  "parameters": {
+    "R": { "value": [[0, -1], [1, 0]], "shape": "mat[2,2]" },
+    "kp": { "value": 0.5, "shape": "scalar" }
+  },
+  "offsets": {
+    "l1": { "start": 10, "end": 22 },
+    "param:R": { "start": 30, "end": 46 },
+    "param:kp": { "start": 50, "end": 62 },
+    "limits": { "start": 0, "end": 6 }
+  }
+}

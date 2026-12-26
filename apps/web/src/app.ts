@@ -66,6 +66,7 @@ import {
   isThinBlockType,
   nodePortAnchors,
   planAutoAdjust,
+  planExpandSpacing,
   quantizeToGrid,
   type DuplicatePlan,
   type EditorAdapterHandle,
@@ -223,6 +224,8 @@ export interface AppServices {
   splitEdge(edgeId: string): boolean;
   /** 在当前作用域内小幅微调模块纵向位置以消除连线小弯折（单条视图命令，一步撤销） */
   autoAdjustCanvas(): boolean;
+  /** 仅在模块粘连/间距不足时按间距比例扩大并拆开剩余粘连，相对方位与语义不变（单条视图命令，一步撤销） */
+  expandSpacingCanvas(): boolean;
   compileModel(): Promise<AckResult>;
   selectDiagnostic(diagnostic: Diagnostic): void;
   /** 画布挂载后应用挂起的诊断定位（从仿真操作页点击诊断跳转建模页时使用） */
@@ -1415,6 +1418,27 @@ export function createAppServices(
     return true;
   };
 
+  /** 按需扩大间距：仅在存在粘连时最小必要倍率放大，并拆开剩余粘连，相对方位与语义不变 */
+  const expandSpacingCanvas = (): boolean => {
+    clearNotice();
+    const projection = currentProjection(store.getDocument());
+    const plan = planExpandSpacing(adapter.getCanvas());
+    if (!plan.changed) {
+      showNotice('当前布局无需扩大间距（模块间距已满足要求）');
+      return false;
+    }
+    store.dispatch({
+      kind: 'move-node',
+      target: 'view',
+      payload: { nodes: plan.patches },
+      ...(projection.definitionId !== undefined ? { scope: projection.definitionId } : {}),
+    });
+    showNotice(
+      `扩大间距完成：倍率 ${String(plan.factor)} 倍，移动 ${String(plan.patches.length)} 个模块，粘连 ${String(plan.adhesionBefore)} → ${String(plan.adhesionAfter)} 对，最小净距 ${String(plan.minGapBefore)} → ${String(plan.minGapAfter)} px${plan.separated ? '（含局部拆开）' : ''}${plan.feasible ? '' : '（仍有连线不可严格布线）'}`,
+    );
+    return true;
+  };
+
   /* --------------------------- 工程保存 / 加载 --------------------------- */
 
   /** 旧版 .json 后缀判定；其余统一走 .odem 新格式 */
@@ -2082,6 +2106,7 @@ export function createAppServices(
     deleteSelection,
     splitEdge,
     autoAdjustCanvas,
+    expandSpacingCanvas,
     async compileModel() {
       clearNotice();
       const compiledHash = store.getSemanticHash();
@@ -2352,7 +2377,7 @@ function CanvasScopeAddressBar(props: { services: AppServices }): ReactElement {
   });
 }
 
-/** 建模页工具条：撤销/重做/删除选中连线/拆分/自动微调/复制模块/子模块打包与解包（编译与诊断在仿真页） */
+/** 建模页工具条：撤销/重做/删除选中连线/拆分/自动微调/扩大间距/复制模块/子模块打包与解包（编译与诊断在仿真页） */
 function ModelToolbar(props: { services: AppServices }): ReactElement {
   const { services } = props;
   // 订阅文档与选中态，确保按钮 disabled 随变化刷新
@@ -2431,6 +2456,16 @@ function ModelToolbar(props: { services: AppServices }): ReactElement {
         onClick: () => services.autoAdjustCanvas(),
       },
       '自动微调',
+    ),
+    createElement(
+      'button',
+      {
+        type: 'button',
+        'data-testid': 'expand-spacing-button',
+        title: '仅当模块粘连或间距不足时按间距比例扩大，并拆开剩余粘连（一步可撤销）',
+        onClick: () => services.expandSpacingCanvas(),
+      },
+      '扩大间距',
     ),
     createElement(
       'button',

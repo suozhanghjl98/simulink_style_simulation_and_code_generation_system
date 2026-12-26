@@ -1,0 +1,132 @@
+{
+  "schemaVersion": "0.2",
+  "id": "mdl_vector_pi",
+  "name": "向量 PI 控制器（P0 契约示例）",
+  "semantic": {
+    "blocks": [
+      {
+        "id": "b1",
+        "type": "Integrator",
+        "params": {
+          "x0": 0
+        }
+      },
+      {
+        "id": "b2",
+        "type": "Compute",
+        "params": {
+          "body": "y = u + kp * v",
+          "language": "odepy"
+        }
+      },
+      {
+        "id": "b3",
+        "type": "UnitDelay",
+        "params": {
+          "x0": 0,
+          "samplePeriod": "T"
+        }
+      }
+    ],
+    "lines": [
+      {
+        "id": "l1",
+        "from": {
+          "block": "b1",
+          "port": "y"
+        },
+        "to": {
+          "block": "b2",
+          "port": "u"
+        },
+        "shape": "vec[3]"
+      },
+      {
+        "id": "l2",
+        "from": {
+          "block": "b2",
+          "port": "y"
+        },
+        "to": {
+          "block": "b3",
+          "port": "u"
+        },
+        "shape": "mat[3,1]"
+      }
+    ],
+    "boundaries": {
+      "inputs": [
+        {
+          "name": "u",
+          "type": "real",
+          "shape": "vec[3]",
+          "default": [
+            0,
+            1,
+            2
+          ]
+        }
+      ],
+      "constants": {},
+      "outputs": [
+        {
+          "name": "y",
+          "shape": "vec[3]"
+        }
+      ]
+    },
+    "outputs": [
+      {
+        "name": "y",
+        "shape": "vec[3]"
+      }
+    ],
+    "parameters": {
+      "kp": {
+        "value": 0.5,
+        "type": "float64",
+        "shape": "scalar"
+      },
+      "v": {
+        "value": [
+          1,
+          2,
+          3
+        ],
+        "type": "float64",
+        "shape": "vec[3]"
+      },
+      "R": {
+        "value": [
+          [
+            0,
+            -1
+          ],
+          [
+            1,
+            0
+          ]
+        ],
+        "type": "float64",
+        "shape": "mat[2,2]"
+      },
+      "T": {
+        "value": 0.01,
+        "type": "float64",
+        "kind": "constant"
+      }
+    },
+    "config": {
+      "solver": {
+        "type": "fixed-step-euler",
+        "h": 0.001,
+        "stop": 2
+      }
+    }
+  },
+  "view": {
+    "nodes": [],
+    "edges": [],
+    "annotations": []
+  }
+}

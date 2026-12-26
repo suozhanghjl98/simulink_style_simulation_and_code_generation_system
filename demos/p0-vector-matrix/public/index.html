@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>向量与矩阵原生支持 · P0 功能演示</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-main">
+      <h1>向量与矩阵原生支持 · P0 功能演示</h1>
+      <p>Simulink 风格仿真与代码生成系统 — 所有判定均由服务端调用真实契约与形状实现，前端不重复实现规则</p>
+    </div>
+    <div class="topbar-meta">
+      <span class="badge">P0 契约与形状基础设施</span>
+      <span class="badge badge-muted">编译器静态检查器：P2 交付</span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs" aria-label="演示模块">
+    <button class="tab active" data-tab="parse">1. ShapeSpec 解析</button>
+    <button class="tab" data-tab="legacy">2. 历史规范化</button>
+    <button class="tab" data-tab="broadcast">3. 等价与广播</button>
+    <button class="tab" data-tab="array">4. 数组初值</button>
+    <button class="tab" data-tab="limits">5. 规模护栏</button>
+    <button class="tab" data-tab="checker">6. 形状静态检查演示</button>
+    <button class="tab" data-tab="schema">7. Schema 校验</button>
+    <button class="tab" data-tab="hash">8. 语义哈希与方言</button>
+  </nav>
+
+  <main class="content">
+    <!-- 1. ShapeSpec 解析 -->
+    <section class="panel active" data-panel="parse">
+      <div class="panel-head">
+        <div>
+          <h2>ShapeSpec 解析与行主序槽位</h2>
+          <p>合法形式：<code>scalar</code> | <code>vec[N]</code> | <code>mat[R,C]</code>，N/R/C 为正整数，rank ≤ 2，行主序存放。</p>
+        </div>
+        <div class="chips" data-chips="parse" data-target="parse-spec">
+          <button data-value="scalar">scalar</button>
+          <button data-value="vec[1]">vec[1]</button>
+          <button data-value="vec[3]">vec[3]</button>
+          <button data-value="mat[2,3]">mat[2,3]</button>
+          <button data-value="vec[0]">vec[0]（非法）</button>
+          <button data-value="mat[100,100]">mat[100,100]（超限）</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <label class="field-label" for="parse-spec">输入 ShapeSpec</label>
+          <div class="row">
+            <input id="parse-spec" type="text" value="mat[2,3]" />
+            <button class="primary" data-action="run-parse">解析</button>
+          </div>
+          <div class="hint" id="parse-pattern"></div>
+          <div id="parse-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>行主序槽位布局</h3>
+          <div id="parse-grid" class="slot-grid-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 历史规范化 -->
+    <section class="panel" data-panel="legacy">
+      <div class="panel-head">
+        <div>
+          <h2>历史 dimension / type 规范化映射（R4 / V26）</h2>
+          <p>历史模型逐字段不变：<code>dimension: n → n===1 ? 'scalar' : 'vec[n]'</code>；无 dimension 时 <code>type:'vector'</code> 报 E_SHAPE。</p>
+        </div>
+        <div class="chips" data-chips="legacy" data-target="legacy-dim">
+          <button data-value="1">dimension = 1</button>
+          <button data-value="3">dimension = 3</button>
+          <button data-value="0">dimension = 0（非法）</button>
+          <button data-value="undefined">无 dimension</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="row">
+            <div class="field">
+              <label class="field-label" for="legacy-type">type</label>
+              <select id="legacy-type">
+                <option value="real">real</option>
+                <option value="boolean">boolean</option>
+                <option value="vector">vector</option>
+                <option value="unknown">unknown</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="legacy-dim">dimension</label>
+              <input id="legacy-dim" type="text" value="3" />
+            </div>
+          </div>
+          <button class="primary" data-action="run-legacy">规范化</button>
+          <div id="legacy-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>规范化映射表</h3>
+          <table class="data-table">
+            <thead><tr><th>历史输入</th><th>ShapeSpec</th><th>诊断码</th></tr></thead>
+            <tbody>
+              <tr><td>dimension = 1</td><td>scalar</td><td>—</td></tr>
+              <tr><td>dimension = 3</td><td>vec[3]</td><td>—</td></tr>
+              <tr><td>type='vector' 且无 dimension</td><td>—</td><td><span class="code">E_SHAPE</span></td></tr>
+              <tr><td>dimension = 0 或非整数</td><td>—</td><td><span class="code">E_TYPE_RANGE</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 等价与广播 -->
+    <section class="panel" data-panel="broadcast">
+      <div class="panel-head">
+        <div>
+          <h2>图层归一化等价类与方言双向广播</h2>
+          <p>图层只接受归一化等价类（R26）；函数体内允许双向规范化广播，但禁止单行 ↔ 单列自动转换，点积须显式 <code>np.dot</code> / <code>a.T @ b</code> / <code>a' * b</code>。</p>
+        </div>
+      </div>
+      <div class="chips" data-chips="pairs">
+        <button data-a="scalar" data-b="vec[1]">scalar ↔ vec[1]</button>
+        <button data-a="vec[3]" data-b="mat[3,1]">vec[3] ↔ mat[3,1]</button>
+        <button data-a="vec[3]" data-b="mat[1,3]">vec[3] ↔ mat[1,3]（禁止）</button>
+        <button data-a="vec[3]" data-b="mat[3,4]">vec[3] ↔ mat[3,4]</button>
+        <button data-a="mat[1,3]" data-b="mat[2,3]">mat[1,3] ↔ mat[2,3]</button>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="row">
+            <div class="field"><label class="field-label" for="bc-a">形状 A</label><input id="bc-a" value="vec[3]" /></div>
+            <div class="field"><label class="field-label" for="bc-b">形状 B</label><input id="bc-b" value="mat[3,4]" /></div>
+            <button class="primary" data-action="run-broadcast">判定</button>
+          </div>
+          <div id="bc-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>广播结果槽位</h3>
+          <div id="bc-grid" class="slot-grid-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 数组初值 -->
+    <section class="panel" data-panel="array">
+      <div class="panel-head">
+        <div>
+          <h2>行主序数组初值推导（R17 / R25）</h2>
+          <p>JSON 定长数组初值：<code>number[] → vec[N]</code>、<code>number[][] → mat[R,C]</code>；空数组、锯齿数组与 rank &gt; 2 报 E_SHAPE。</p>
+        </div>
+        <div class="chips" data-chips="array" data-target="array-input">
+          <button data-value="[1,2,3]">[1,2,3]</button>
+          <button data-value="[[1,0],[0,1]]">[[1,0],[0,1]]</button>
+          <button data-value="[[1,2,3]]">[[1,2,3]]</button>
+          <button data-value="[]">[]（空）</button>
+          <button data-value="[[1,2],[3]]">锯齿</button>
+          <button data-value="[[[1]]]">rank &gt; 2</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <label class="field-label" for="array-input">数组初值（JSON）</label>
+          <textarea id="array-input" rows="5">[[1,0],[0,1]]</textarea>
+          <button class="primary" data-action="run-array">推导形状</button>
+          <div id="array-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>行主序展开（slot → 值 / 坐标）</h3>
+          <div id="array-slots" class="slot-grid-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 规模护栏 -->
+    <section class="panel" data-panel="limits">
+      <div class="panel-head">
+        <div>
+          <h2>静态展开降级阈值与绝对资源上限（R27）</h2>
+          <p>每维 ≤ 16 或单 Compute ≤ 4096 条语句时降级为定界循环（不报错）；绝对上限超限报 <code>E_SHAPE_RANGE</code>。</p>
+        </div>
+        <div class="chips" data-chips="limits">
+          <button data-preset="edge">四项边界值（通过）</button>
+          <button data-preset="over">四项各超 1（报错）</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="form-grid">
+            <div class="field"><label class="field-label" for="lim-signal">dynamicSignalElements</label><input id="lim-signal" type="number" value="4096" /></div>
+            <div class="field"><label class="field-label" for="lim-rom">romElements</label><input id="lim-rom" type="number" value="8192" /></div>
+            <div class="field"><label class="field-label" for="lim-slots">totalSlots</label><input id="lim-slots" type="number" value="65536" /></div>
+            <div class="field"><label class="field-label" for="lim-loop">loopBound</label><input id="lim-loop" type="number" value="1024" /></div>
+          </div>
+          <button class="primary" data-action="run-limits">检查上限</button>
+          <div id="limits-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>上限常量表（shape.ts）</h3>
+          <table class="data-table" id="limits-table">
+            <thead><tr><th>常量</th><th>值</th><th>用途</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 形状静态检查演示 -->
+    <section class="panel" data-panel="checker">
+      <div class="panel-head">
+        <div>
+          <h2>形状静态检查器演示（基于 P0 原型的 demo 级检查）</h2>
+          <p>说明：本模块只组合 <code>shape.ts</code> 的形状判定与 <code>shapeDiagnostic</code> 诊断原语演示规则效果；编译器集成的前端语法/类型静态检查器属 P2 交付范围。</p>
+        </div>
+        <div class="chips" data-chips="checker">
+          <button data-case="/cases/checker-valid.json">加载合规示例</button>
+          <button data-case="/cases/checker-invalid.json">加载违规示例</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <label class="field-label" for="checker-input">示意模型（可编辑 JSON）</label>
+          <textarea id="checker-input" rows="16" spellcheck="false"></textarea>
+          <button class="primary" data-action="run-checker">运行形状静态检查</button>
+        </div>
+        <div class="card">
+          <h3>检查结果</h3>
+          <div id="checker-summary" class="summary-row"></div>
+          <div id="checker-diagnostics" class="result"></div>
+          <h3>连线形状视图</h3>
+          <div id="checker-lines" class="line-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Schema 校验 -->
+    <section class="panel" data-panel="schema">
+      <div class="panel-head">
+        <div>
+          <h2>四份 JSON Schema 正反例校验</h2>
+          <p>所有 shape 字段均为 additive 可选，缺省等价于 <code>scalar</code>；<code>SignalStoreMeta</code> 与信号存储严格保持标量。</p>
+        </div>
+        <div class="chips" data-chips="schema">
+          <button data-case="/cases/model-vector-valid.json">ModelDocument 正例</button>
+          <button data-case="/cases/model-vector-invalid.json">ModelDocument 反例</button>
+          <button data-case="/cases/odem-vector-valid.json">OdemDocument 正例</button>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="row">
+            <div class="field">
+              <label class="field-label" for="schema-name">Schema</label>
+              <select id="schema-name">
+                <option value="ModelDocument">ModelDocument</option>
+                <option value="OdemDocument">OdemDocument</option>
+                <option value="ComputePlan">ComputePlan</option>
+                <option value="ExecutablePlan">ExecutablePlan</option>
+              </select>
+            </div>
+            <button class="primary" data-action="run-schema">校验 JSON</button>
+          </div>
+          <label class="field-label" for="schema-input">文档 JSON（可编辑）</label>
+          <textarea id="schema-input" rows="15" spellcheck="false"></textarea>
+        </div>
+        <div class="card">
+          <h3>校验结果</h3>
+          <div id="schema-result" class="result"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. 语义哈希与方言 -->
+    <section class="panel" data-panel="hash">
+      <div class="panel-head">
+        <div>
+          <h2>数组参数语义哈希与三语言方言枚举</h2>
+          <p><code>normalizeParameterValue</code> 支持一维/二维数组参数且保持历史标量模型逐字节不变；<code>language</code> 新增 <code>matlab-subset</code>。</p>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>语义哈希对比</h3>
+          <label class="field-label" for="hash-input">semantic JSON（修改 parameters 观察哈希变化）</label>
+          <textarea id="hash-input" rows="12" spellcheck="false"></textarea>
+          <button class="primary" data-action="run-hash">计算 normalizeSemantic 与 semanticHash</button>
+          <div id="hash-result" class="result"></div>
+        </div>
+        <div class="card">
+          <h3>Compute 函数体语言枚举</h3>
+          <div id="language-result" class="result"></div>
+          <h3>诊断码注册</h3>
+          <div id="diag-codes" class="result"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

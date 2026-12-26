@@ -23,6 +23,8 @@ export {
 export { buildDuplicatePlan } from './duplicatePlan';
 export { planAutoAdjust } from './autoAdjust';
 export type { AutoAdjustOptions, AutoAdjustResult } from './autoAdjust';
+export { planExpandSpacing } from './expandSpacing';
+export type { ExpandSpacingOptions, ExpandSpacingResult } from './expandSpacing';
 export { isCanvasMoveFeasible } from './xyflow';
 export { isRoutingFeasible } from './routing';
 export type {

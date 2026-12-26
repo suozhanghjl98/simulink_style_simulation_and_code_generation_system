@@ -53,6 +53,8 @@ describe('parseBodyForLanguage 分发与冻结契约', () => {
       .toEqual({ inputs: ['u'], outputs: ['a', 'b'] });
     expect(parseOdePyHeader('def f(u: float32) -> float32:\n    return u'))
       .toEqual({ inputs: ['u'], outputs: ['y'] });
+    expect(parseOdePyHeader('import numpy as np\n\ndef f(v: vec[3,float64], w: vec[3,float64]) -> (d: float64, e: float64):\n    return np.dot(v, w), v[0]'))
+      .toEqual({ inputs: ['v', 'w'], outputs: ['d', 'e'] });
     expect(parseOdePyHeader('y = u + 1')).toBeUndefined();
   });
 });
