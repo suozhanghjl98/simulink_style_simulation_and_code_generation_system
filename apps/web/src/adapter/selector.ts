@@ -32,10 +32,27 @@ import {
   quantizePoints,
 } from './geometry';
 import type { Point } from './geometry';
-import { routeOrthogonalEdges } from './routing';
+import {
+  createRoutingSnapshot,
+  evaluateOrthogonalRouting,
+  evaluateOrthogonalRoutingIncremental,
+  type RoutingOptions,
+  type RoutingSnapshot,
+} from './routing';
 import { sanitizeNodeAppearance } from './nodeAppearance';
 import { resolveBlockPorts } from '../../../../packages/blockspecs/src/blockPorts';
-import type { RoutingOptions } from './routing';
+
+/**
+ * 按节点/边 ID 集合缓存最近几次 selector 派生的路由快照，供相邻帧几何微调增量复用。
+ * 多作用域交替渲染时各自命中，避免单槽缓存抖动；上限 4 项防止长期持有旧布局。
+ */
+const routingSnapshots = new Map<string, RoutingSnapshot>();
+const canvasSnapshots = new WeakMap<CanvasModel, RoutingSnapshot>();
+
+/** 取某个 canvas 对应的路由快照（仅对 selector 产出的 canvas 有效） */
+export function routingSnapshotOf(canvas: CanvasModel): RoutingSnapshot | undefined {
+  return canvasSnapshots.get(canvas);
+}
 
 export interface SelectorOptions {
   /** 网格步长，默认 GRID_SIZE */
@@ -277,8 +294,24 @@ export function buildCanvasModel(
     ...(grid !== undefined ? { grid } : {}),
     ...(options.margin !== undefined ? { margin: options.margin } : {}),
   };
+  const topologyKey = `${nodes.map((node) => node.id).join(',')}|${edges.map((edge) => edge.id).join(',')}`;
+  const manualPointsKey = edges
+    .map((edge) => edge.points ? `${edge.id}:${edge.points.map((p) => `${p[0]},${p[1]}`).join(';')}` : '')
+    .filter(Boolean)
+    .join('|');
+  const cachedSnapshot = routingSnapshots.get(topologyKey);
+  const routingResult = cachedSnapshot
+    ? evaluateOrthogonalRoutingIncremental(nodes, edges, cachedSnapshot, routingOptions, manualPointsKey)
+    : evaluateOrthogonalRouting(nodes, edges, routingOptions);
+  const snapshot = createRoutingSnapshot(nodes, edges, routingOptions, routingResult, manualPointsKey);
+  routingSnapshots.delete(topologyKey);
+  routingSnapshots.set(topologyKey, snapshot);
+  if (routingSnapshots.size > 4) {
+    const oldest = routingSnapshots.keys().next().value;
+    if (oldest !== undefined) routingSnapshots.delete(oldest);
+  }
   const routed = new Map(
-    routeOrthogonalEdges(nodes, edges, routingOptions)
+    routingResult.edges
       // 路由结果含首尾端口锚点；CanvasEdge.points 与 ViewEdge.points 只存中间折点，
       // 端点由渲染层用真实 handle 坐标补齐，节点尺寸变化时无需改写 view。
       .map((item) => [item.id, item.points.slice(1, -1)]),
@@ -286,7 +319,9 @@ export function buildCanvasModel(
   for (const edge of edges) {
     edge.points = quantizePoints(edgesById.get(edge.id)?.points, grid) ?? routed.get(edge.id) ?? [];
   }
-  return { nodes, edges };
+  const canvas: CanvasModel = { nodes, edges };
+  canvasSnapshots.set(canvas, snapshot);
+  return canvas;
 }
 
 export function createViewSelector(options: SelectorOptions = {}): ViewSelector {

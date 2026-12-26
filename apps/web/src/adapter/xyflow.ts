@@ -61,10 +61,12 @@ import {
 import type { Point, Rect } from './geometry';
 import {
   evaluateOrthogonalRouting,
+  evaluateOrthogonalRoutingIncremental,
   isRoutingFeasible,
   sameSignalJunctionPoints,
   type RoutedEdge,
 } from './routing';
+import { routingSnapshotOf } from './selector';
 import type { AdapterEvent, NodeGeometryPatch } from './events';
 import { OdeBlockFace } from '../ui/nodes/OdeBlockFace';
 
@@ -698,10 +700,13 @@ export function evaluateCanvasMove(
   if (clearanceConflict(nodes, moved, grid)) {
     return { feasible: false, nodes, routed: [] };
   }
-  const routed = evaluateOrthogonalRouting(nodes, canvas.edges, {
-    grid,
-    stopOnInfeasible: true,
-  });
+  const snapshot = routingSnapshotOf(canvas);
+  const routed = snapshot
+    ? evaluateOrthogonalRoutingIncremental(nodes, canvas.edges, snapshot, { grid })
+    : evaluateOrthogonalRouting(nodes, canvas.edges, {
+        grid,
+        stopOnInfeasible: true,
+      });
   return { feasible: routed.feasible, nodes, routed: routed.edges };
 }
 

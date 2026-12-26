@@ -85,10 +85,17 @@ interface GridContext {
   W: number;
   H: number;
   obstacles: readonly Obstacle[];
-  /** 已被占用的单位网格段 -> 占用该段的信号分组集合（不同分组之间为硬冲突，同组允许重叠） */
-  occupancy: Map<string, Set<number>>;
-  /** 已被占用的桩线段（含非格点锚点，兼容非格点几何）；anchor 为该桩线所接端口锚点 */
-  usedStubs: Array<{ a: Pt; b: Pt; group: number; anchor: Pt }>;
+  /** 已被占用的单位网格段 -> 占用该段的信号分组（单组直接用数字，多组升级为 Set） */
+  occupancy: Map<number, number | Set<number>>;
+  /**
+   * 非格线坐标的桩线段索引：仅用于同坐标非格线段的共线重叠检测。
+   * 格线坐标段一律落入 occupancy，因此 A* 单位步只需 O(1) 查 occupancy 即可。
+   * 键为坐标按 1e-6 量化后的整数；桶内再按 EPS 精确判定，避免相邻桶误判。
+   */
+  looseH: Map<number, Array<{ y: number; lo: number; hi: number; group: number }>>;
+  looseV: Map<number, Array<{ x: number; lo: number; hi: number; group: number }>>;
+  /** 按列索引的已占用竖直单位段（与 occupancy 同步），供桩线候选 O(1) 冲突过滤 */
+  occVByIx: Map<number, Array<{ iy: number; group: number }>>;
   bendPenalty: number;
   /** 同信号 X 形交叉惩罚（crossingPenalty），也是历史 overlap 软成本量级 */
   overlapPenalty: number;
@@ -96,6 +103,10 @@ interface GridContext {
   nearOwnPenalty: number;
   /** 沿端口所在边界列长距离竖直贴边走的桩线软成本，鼓励桩线先离开模块再走通道 */
   edgeHugPenalty: number;
+  /** A* 搜索复用缓冲区，避免每条边重复分配 W*H*3 规模的数组 */
+  dist: Float64Array;
+  prev: Int32Array;
+  visited: Uint8Array;
 }
 
 interface Stub {
@@ -125,6 +136,9 @@ const MAX_SPAN = 400;
 /** 端口法线方向：源出口向右、目标入口向左（CanvasEdge 始终 out -> in） */
 const START_OUTWARD = 1;
 const END_OUTWARD = -1;
+const STEP_DX = [1, -1, 0, 0] as const;
+const STEP_DY = [0, 0, 1, -1] as const;
+const STEP_DIR = [1, 1, 2, 2] as const;
 
 /** 两个同向共线（都水平或都垂直且坐标相同）的段是否有正长度的重叠区间 */
 export function segmentsOverlap(
@@ -254,6 +268,8 @@ function makeContext(
   }
   const obstacles: Obstacle[] = rects;
   const span = (hiX - loX) + (hiY - loY) + 4;
+  const W = hiX - loX + 1;
+  const H = hiY - loY + 1;
   return {
     grid,
     clearance,
@@ -262,16 +278,21 @@ function makeContext(
     hiX,
     loY,
     hiY,
-    W: hiX - loX + 1,
-    H: hiY - loY + 1,
+    W,
+    H,
     obstacles,
-    occupancy: new Map<string, Set<number>>(),
-    usedStubs: [],
+    occupancy: new Map<number, number | Set<number>>(),
+    looseH: new Map(),
+    looseV: new Map(),
+    occVByIx: new Map(),
     bendPenalty: 0.4,
     // 同信号 X 形自我交叉惩罚：远大于任何一次绕行的成本
     overlapPenalty: 12 * span,
     nearOwnPenalty: 4,
     edgeHugPenalty: 4,
+    dist: new Float64Array(W * H * 3 + 1),
+    prev: new Int32Array(W * H * 3 + 1),
+    visited: new Uint8Array(W * H * 3 + 1),
   };
 }
 
@@ -406,17 +427,13 @@ function buildStub(
   grid: number,
   blocked: (a: Pt, b: Pt, lead: boolean) => boolean,
 ): Stub | null {
-  const points: Pt[] = [anchor];
   const mid: Pt = [columnX, anchor[1]];
   const end: Pt = [columnX, rowY];
-  if (Math.abs(anchor[0] - columnX) > EPS) {
-    if (blocked(points[points.length - 1], mid, true)) return null;
-    points.push(mid);
-  }
-  if (Math.abs(anchor[1] - rowY) > EPS) {
-    if (blocked(points[points.length - 1], end, false)) return null;
-    points.push(end);
-  }
+  if (blocked(anchor, mid, true)) return null;
+  if (blocked(mid, end, false)) return null;
+  const points: Pt[] = [anchor];
+  if (Math.abs(anchor[0] - columnX) > EPS) points.push(mid);
+  if (Math.abs(anchor[1] - rowY) > EPS) points.push(end);
   let dir: Dir = 0;
   if (points.length > 1) {
     const p = points[points.length - 2];
@@ -451,17 +468,25 @@ function stubEdgePenalty(ctx: GridContext, stub: Stub): number {
 }
 
 /** 占用集合里是否存在其它信号组（同组重叠允许，任何其它组即硬冲突） */
-function hasOtherGroup(owners: Set<number> | undefined, group: number): boolean {
-  if (!owners || owners.size === 0) return false;
+function hasOtherGroup(owners: number | Set<number> | undefined, group: number): boolean {
+  if (owners === undefined) return false;
+  if (typeof owners === 'number') return owners !== group;
   if (!owners.has(group)) return true;
   return owners.size > 1;
 }
 
+/** 1e-6 量化键：同坐标（EPS 内）的桩线段落入同一桶，避免浮点 key 分裂 */
+function looseBucketKey(coord: number): number {
+  return Math.round(coord * 1e6);
+}
+
 /**
- * 轴对齐线段是否与其它信号组已登记的单位网格段共线正长度重叠。
- * 线段不在格线上时 occupancy 无对应单位段（由 usedStubs 兜底检查）。
+ * 轴对齐线段是否与其它信号组已占用的线段共线正长度重叠。
+ * - 位于格线上的线段：按单位网格段 O(长度) 查 occupancy；
+ * - 非格线坐标的线段：按坐标分桶查 looseH/looseV（仅非格线桩线会进入）。
+ * 由于共线重叠要求坐标相同（EPS 内），格线坐标段与非格线坐标段不可能互相重叠。
  */
-function occupancyConflictsOtherGroup(
+function segmentConflictsOtherGroup(
   ctx: GridContext,
   a: Pt,
   b: Pt,
@@ -469,83 +494,57 @@ function occupancyConflictsOtherGroup(
 ): boolean {
   const { grid } = ctx;
   if (Math.abs(a[1] - b[1]) <= EPS) {
-    if (Math.abs(a[1] / grid - Math.round(a[1] / grid)) > EPS) return false;
-    const iy = Math.round(a[1] / grid);
-    if (iy < ctx.loY || iy > ctx.hiY) return false;
+    const y = a[1];
     const lo = Math.min(a[0], b[0]);
     const hi = Math.max(a[0], b[0]);
     if (hi - lo <= EPS) return false;
-    const ixLo = Math.max(ctx.loX, Math.floor(lo / grid));
-    const ixHi = Math.min(ctx.hiX - 1, Math.ceil(hi / grid) - 1);
-    for (let ix = ixLo; ix <= ixHi; ix += 1) {
-      if (Math.min((ix + 1) * grid, hi) - Math.max(ix * grid, lo) <= EPS) continue;
-      if (hasOtherGroup(ctx.occupancy.get(segmentKey(ix, iy, 1)), group)) return true;
+    if (Math.abs(y / grid - Math.round(y / grid)) <= EPS) {
+      const iy = Math.round(y / grid);
+      if (iy < ctx.loY || iy > ctx.hiY) return false;
+      const ixLo = Math.max(ctx.loX, Math.floor(lo / grid));
+      const ixHi = Math.min(ctx.hiX - 1, Math.ceil(hi / grid) - 1);
+      for (let ix = ixLo; ix <= ixHi; ix += 1) {
+        if (Math.min((ix + 1) * grid, hi) - Math.max(ix * grid, lo) <= EPS) continue;
+        if (hasOtherGroup(ctx.occupancy.get(segmentKey(ctx, ix, iy, 1)), group)) return true;
+      }
+      return false;
+    }
+    const bucket = ctx.looseH.get(looseBucketKey(y));
+    if (!bucket) return false;
+    for (const item of bucket) {
+      if (item.group === group || Math.abs(item.y - y) > EPS) continue;
+      if (Math.min(hi, item.hi) - Math.max(lo, item.lo) > EPS) return true;
     }
     return false;
   }
   if (Math.abs(a[0] - b[0]) <= EPS) {
-    if (Math.abs(a[0] / grid - Math.round(a[0] / grid)) > EPS) return false;
-    const ix = Math.round(a[0] / grid);
-    if (ix < ctx.loX || ix > ctx.hiX) return false;
+    const x = a[0];
     const lo = Math.min(a[1], b[1]);
     const hi = Math.max(a[1], b[1]);
     if (hi - lo <= EPS) return false;
-    const iyLo = Math.max(ctx.loY, Math.floor(lo / grid));
-    const iyHi = Math.min(ctx.hiY - 1, Math.ceil(hi / grid) - 1);
-    for (let iy = iyLo; iy <= iyHi; iy += 1) {
-      if (Math.min((iy + 1) * grid, hi) - Math.max(iy * grid, lo) <= EPS) continue;
-      if (hasOtherGroup(ctx.occupancy.get(segmentKey(ix, iy, 2)), group)) return true;
+    if (Math.abs(x / grid - Math.round(x / grid)) <= EPS) {
+      const ix = Math.round(x / grid);
+      if (ix < ctx.loX || ix > ctx.hiX) return false;
+      const iyLo = Math.max(ctx.loY, Math.floor(lo / grid));
+      const iyHi = Math.min(ctx.hiY - 1, Math.ceil(hi / grid) - 1);
+      for (let iy = iyLo; iy <= iyHi; iy += 1) {
+        if (Math.min((iy + 1) * grid, hi) - Math.max(iy * grid, lo) <= EPS) continue;
+        if (hasOtherGroup(ctx.occupancy.get(segmentKey(ctx, ix, iy, 2)), group)) return true;
+      }
+      return false;
+    }
+    const bucket = ctx.looseV.get(looseBucketKey(x));
+    if (!bucket) return false;
+    for (const item of bucket) {
+      if (item.group === group || Math.abs(item.x - x) > EPS) continue;
+      if (Math.min(hi, item.hi) - Math.max(lo, item.lo) > EPS) return true;
     }
     return false;
   }
   return false;
 }
 
-/** 线段是否与其它信号组已占用的任意线段（网格段或桩线段）共线正长度重叠 */
-function segmentConflictsOtherGroup(
-  ctx: GridContext,
-  a: Pt,
-  b: Pt,
-  group: number,
-): boolean {
-  if (occupancyConflictsOtherGroup(ctx, a, b, group)) return true;
-  for (const used of ctx.usedStubs) {
-    if (used.group === group) continue;
-    if (segmentsOverlap(a, b, used.a, used.b)) return true;
-  }
-  return false;
-}
-
-/** 桩线（含法向引线与竖直段）与其它信号组已占用线段共线重叠即丢弃该候选 */
-function stubConflictsOtherGroup(ctx: GridContext, stub: Stub, group: number): boolean {
-  for (const [a, b] of stubSegments(stub)) {
-    if (segmentConflictsOtherGroup(ctx, a, b, group)) return true;
-  }
-  return false;
-}
-
-/** A* 单位网格段（H: ix..ix+1 / V: iy..iy+1）是否与其它信号组已占用线段冲突 */
-function gridStepConflictsOtherGroup(
-  ctx: GridContext,
-  ix: number,
-  iy: number,
-  dir: Dir,
-  group: number,
-): boolean {
-  const key = segmentKey(ix, iy, dir);
-  if (hasOtherGroup(ctx.occupancy.get(key), group)) return true;
-  if (ctx.usedStubs.length === 0) return false;
-  const { grid } = ctx;
-  const a: Pt = [ix * grid, iy * grid];
-  const b: Pt = dir === 1 ? [(ix + 1) * grid, iy * grid] : [ix * grid, (iy + 1) * grid];
-  for (const used of ctx.usedStubs) {
-    if (used.group === group) continue;
-    if (segmentsOverlap(a, b, used.a, used.b)) return true;
-  }
-  return false;
-}
-
-/** 把一条落在格线上的线段拆成单位网格段登记到 occupancy（非格点线段忽略，由 usedStubs 兜底） */
+/** 把一条线段登记到占用索引：格线坐标拆成单位网格段，非格线坐标按精确坐标分桶 */
 function registerSegmentOccupancy(
   ctx: GridContext,
   a: Pt,
@@ -553,44 +552,63 @@ function registerSegmentOccupancy(
   group: number,
 ): void {
   const { grid } = ctx;
-  const add = (key: string): void => {
+  const add = (key: number): void => {
     const owners = ctx.occupancy.get(key);
-    if (owners) owners.add(group);
-    else ctx.occupancy.set(key, new Set([group]));
+    if (owners === undefined) ctx.occupancy.set(key, group);
+    else if (typeof owners === 'number') {
+      if (owners !== group) ctx.occupancy.set(key, new Set([owners, group]));
+    } else owners.add(group);
   };
   if (Math.abs(a[1] - b[1]) <= EPS) {
-    if (Math.abs(a[1] / grid - Math.round(a[1] / grid)) > EPS) return;
-    const iy = Math.round(a[1] / grid);
-    if (iy < ctx.loY || iy > ctx.hiY) return;
+    const y = a[1];
     const lo = Math.min(a[0], b[0]);
     const hi = Math.max(a[0], b[0]);
     if (hi - lo <= EPS) return;
+    if (Math.abs(y / grid - Math.round(y / grid)) > EPS) {
+      const key = looseBucketKey(y);
+      const bucket = ctx.looseH.get(key);
+      if (bucket) bucket.push({ y, lo, hi, group });
+      else ctx.looseH.set(key, [{ y, lo, hi, group }]);
+      return;
+    }
+    const iy = Math.round(y / grid);
+    if (iy < ctx.loY || iy > ctx.hiY) return;
     const ixLo = Math.max(ctx.loX, Math.floor(lo / grid));
     const ixHi = Math.min(ctx.hiX - 1, Math.ceil(hi / grid) - 1);
     for (let ix = ixLo; ix <= ixHi; ix += 1) {
       if (Math.min((ix + 1) * grid, hi) - Math.max(ix * grid, lo) <= EPS) continue;
-      add(segmentKey(ix, iy, 1));
+      add(segmentKey(ctx, ix, iy, 1));
     }
     return;
   }
   if (Math.abs(a[0] - b[0]) <= EPS) {
-    if (Math.abs(a[0] / grid - Math.round(a[0] / grid)) > EPS) return;
-    const ix = Math.round(a[0] / grid);
-    if (ix < ctx.loX || ix > ctx.hiX) return;
+    const x = a[0];
     const lo = Math.min(a[1], b[1]);
     const hi = Math.max(a[1], b[1]);
     if (hi - lo <= EPS) return;
+    if (Math.abs(x / grid - Math.round(x / grid)) > EPS) {
+      const key = looseBucketKey(x);
+      const bucket = ctx.looseV.get(key);
+      if (bucket) bucket.push({ x, lo, hi, group });
+      else ctx.looseV.set(key, [{ x, lo, hi, group }]);
+      return;
+    }
+    const ix = Math.round(x / grid);
+    if (ix < ctx.loX || ix > ctx.hiX) return;
     const iyLo = Math.max(ctx.loY, Math.floor(lo / grid));
     const iyHi = Math.min(ctx.hiY - 1, Math.ceil(hi / grid) - 1);
     for (let iy = iyLo; iy <= iyHi; iy += 1) {
       if (Math.min((iy + 1) * grid, hi) - Math.max(iy * grid, lo) <= EPS) continue;
-      add(segmentKey(ix, iy, 2));
+      add(segmentKey(ctx, ix, iy, 2));
+      const list = ctx.occVByIx.get(ix);
+      if (list) list.push({ iy, group });
+      else ctx.occVByIx.set(ix, [{ iy, group }]);
     }
   }
 }
 
-function segmentKey(ix: number, iy: number, dir: Dir): string {
-  return dir === 1 ? `H:${ix}:${iy}` : `V:${ix}:${iy}`;
+function segmentKey(ctx: GridContext, ix: number, iy: number, dir: Dir): number {
+  return dir === 1 ? iy * ctx.W + ix : ctx.W * ctx.H + iy * ctx.W + ix;
 }
 
 /** 稳定的二叉最小堆：(f, tie) 二元比较，tie 为单调递增序号 */
@@ -606,9 +624,9 @@ function createHeap(): {
   const less = (i: number, j: number): boolean =>
     priorities[i] < priorities[j] || (priorities[i] === priorities[j] && ties[i] < ties[j]);
   const swap = (i: number, j: number): void => {
-    [states[i], states[j]] = [states[j], states[i]];
-    [priorities[i], priorities[j]] = [priorities[j], priorities[i]];
-    [ties[i], ties[j]] = [ties[j], ties[i]];
+    const ts = states[i]; states[i] = states[j]; states[j] = ts;
+    const tp = priorities[i]; priorities[i] = priorities[j]; priorities[j] = tp;
+    const tt = ties[i]; ties[i] = ties[j]; ties[j] = tt;
   };
   return {
     push(state: number, priority: number): void {
@@ -664,6 +682,111 @@ function stubColumns(ctx: GridContext, baseIx: number, outward: number): number[
     if (!result.includes(ix)) result.push(ix);
   }
   return result;
+}
+
+/**
+ * 预计算一端端口桩线的障碍掩码，避免每个候选桩线都全量扫描所有节点矩形。
+ * - 法向水平引线：每列只判一次是否穿过 others 矩形；
+ * - 竖直段：每列用前缀和记录哪些行段被 others ∪ own 矩形阻断，
+ *   任意 [y0, y1] 区间的障碍判定降为 O(1)。
+ * 语义与 `stubIsBlocked` + `segmentIntersectsRect` 逐段判定完全等价。
+ */
+interface StubMask {
+  blocked: (a: Pt, b: Pt, lead: boolean) => boolean;
+}
+
+/**
+ * 预计算每列桩线的共线冲突过滤：
+ * - 水平法向引线在同一列上对所有候选行都相同，只需判一次；
+ * - 竖直段冲突按行做前缀和，任意 [anchor.y, rowY] 区间的冲突判定降为 O(1)。
+ * 与 segmentConflictsOtherGroup 逐段判定完全等价。
+ */
+interface StubColumnFilter {
+  columnIx: number;
+  leadConflict: boolean;
+  vertPrefix: Int32Array;
+}
+
+function buildStubColumnFilters(
+  ctx: GridContext,
+  anchor: Pt,
+  baseIx: number,
+  outward: number,
+  group: number,
+): StubColumnFilter[] {
+  const { grid, loY, H } = ctx;
+  return stubColumns(ctx, baseIx, outward).map((columnIx) => {
+    const x = columnIx * grid;
+    const leadConflict = segmentConflictsOtherGroup(ctx, anchor, [x, anchor[1]], group);
+    const rows = new Uint8Array(H);
+    const list = ctx.occVByIx.get(columnIx);
+    if (list) {
+      for (const item of list) {
+        if (item.group !== group) rows[item.iy - loY] = 1;
+      }
+    }
+    const vertPrefix = new Int32Array(H + 1);
+    for (let i = 0; i < H; i += 1) vertPrefix[i + 1] = vertPrefix[i] + rows[i];
+    return { columnIx, leadConflict, vertPrefix };
+  });
+}
+
+function stubColumnVertConflict(
+  ctx: GridContext,
+  filter: StubColumnFilter,
+  anchorY: number,
+  rowY: number,
+): boolean {
+  if (Math.abs(anchorY - rowY) <= EPS) return false;
+  const { grid, loY, hiY } = ctx;
+  const lo = Math.min(anchorY, rowY);
+  const hi = Math.max(anchorY, rowY);
+  const iyLo = Math.max(loY, Math.floor(lo / grid));
+  const iyHi = Math.min(hiY - 1, Math.ceil(hi / grid) - 1);
+  if (iyHi < iyLo) return false;
+  return filter.vertPrefix[iyHi - loY + 1]! - filter.vertPrefix[iyLo - loY]! > 0;
+}
+
+function buildStubMask(
+  ctx: GridContext,
+  anchor: Pt,
+  baseIx: number,
+  outward: number,
+  others: readonly RectLike[],
+  own: readonly RectLike[],
+): StubMask {
+  const { grid, loY, hiY, H } = ctx;
+  const columns = stubColumns(ctx, baseIx, outward);
+  const leadBlocked = new Map<number, boolean>();
+  const vertPrefix = new Map<number, Int32Array>();
+  for (const columnIx of columns) {
+    const x = columnIx * grid;
+    leadBlocked.set(columnIx, stubIsBlocked(anchor, [x, anchor[1]], others));
+    const blockedRows = new Uint8Array(H);
+    for (const rect of [...others, ...own]) {
+      if (!(x > rect.x + EPS && x < rect.x + rect.w - EPS)) continue;
+      const iyLo = Math.max(loY, Math.floor((rect.y + EPS) / grid));
+      const iyHi = Math.min(hiY - 1, Math.ceil((rect.y + rect.h - EPS) / grid) - 1);
+      for (let iy = iyLo; iy <= iyHi; iy += 1) blockedRows[iy - loY] = 1;
+    }
+    const prefix = new Int32Array(H + 1);
+    for (let iy = 0; iy < H; iy += 1) prefix[iy + 1] = prefix[iy] + blockedRows[iy];
+    vertPrefix.set(columnIx, prefix);
+  }
+  return {
+    blocked(a: Pt, b: Pt, lead: boolean): boolean {
+      const columnIx = Math.round(b[0] / grid);
+      if (lead) return leadBlocked.get(columnIx) ?? false;
+      const prefix = vertPrefix.get(columnIx);
+      if (!prefix) return false;
+      const lo = Math.min(a[1], b[1]);
+      const hi = Math.max(a[1], b[1]);
+      const iyLo = Math.max(loY, Math.floor(lo / grid));
+      const iyHi = Math.min(hiY - 1, Math.ceil(hi / grid) - 1);
+      if (iyHi < iyLo) return false;
+      return prefix[iyHi - loY + 1] - prefix[iyLo - loY] > 0;
+    },
+  };
 }
 
 /**
@@ -786,78 +909,87 @@ function searchPath(
   // 桩线：法向引线可穿越锚点自身模块，其余段对锚点模块与所有其它模块保持净距；
   // 网格段只被 gridRects 阻挡（所有节点含 margin 净距带）。二者分开，才能让桩线
   // 抵达锚点的同时把连线推离模块。
-  const startBlocked = (a: Pt, b: Pt, lead: boolean): boolean => {
-    if (!strict) return false;
-    if (stubIsBlocked(a, b, obstacles.startStub.others)) return true;
-    return !lead && stubIsBlocked(a, b, obstacles.startStub.own);
-  };
-  const endBlocked = (a: Pt, b: Pt, lead: boolean): boolean => {
-    if (!strict) return false;
-    if (stubIsBlocked(a, b, obstacles.endStub.others)) return true;
-    return !lead && stubIsBlocked(a, b, obstacles.endStub.own);
-  };
+  const startMask = strict
+    ? buildStubMask(ctx, start, startIx, START_OUTWARD, obstacles.startStub.others, obstacles.startStub.own)
+    : undefined;
+  const endMask = strict
+    ? buildStubMask(ctx, end, endIx, END_OUTWARD, obstacles.endStub.others, obstacles.endStub.own)
+    : undefined;
+  const startBlocked = (a: Pt, b: Pt, lead: boolean): boolean =>
+    startMask ? startMask.blocked(a, b, lead) : false;
+  const endBlocked = (a: Pt, b: Pt, lead: boolean): boolean =>
+    endMask ? endMask.blocked(a, b, lead) : false;
   const { blockedH, blockedV } = strict
     ? blockedSegments(ctx, obstacles.gridRects)
+    : { blockedH: new Uint8Array(0), blockedV: new Uint8Array(0) };
+  const { blockedH: nearH, blockedV: nearV } = strict && obstacles.softRects.length > 0
+    ? blockedSegments(ctx, obstacles.softRects)
     : { blockedH: new Uint8Array(0), blockedV: new Uint8Array(0) };
   // 同信号分支 X 形自我交叉：远大于绕行成本，优先选可避免交叉的路径
   const crossingPenalty = ctx.overlapPenalty;
 
-  const startCandidates = new Map<number, { stub: Stub; penalty: number }>();
-  for (const columnIx of stubColumns(ctx, startIx, START_OUTWARD)) {
+  const startFilters = buildStubColumnFilters(ctx, start, startIx, START_OUTWARD, group);
+  const startCandidates: Array<{ index: number; stub: Stub; penalty: number }> = [];
+  for (const filter of startFilters) {
+    const { columnIx, leadConflict } = filter;
+    if (leadConflict) continue;
     for (let iy = loY; iy <= hiY; iy += 1) {
-      const stub = buildStub(start, columnIx * grid, iy * grid, grid, startBlocked);
+      const rowY = iy * grid;
+      if (stubColumnVertConflict(ctx, filter, start[1], rowY)) continue;
+      const stub = buildStub(start, columnIx * grid, rowY, grid, startBlocked);
       if (!stub) continue;
-      if (stubConflictsOtherGroup(ctx, stub, group)) continue;
+      const penalty =
+        stubEdgePenalty(ctx, stub) +
+        stubCrossPenalty(ctx, stub, straight, crossingPenalty);
       const index = indexOf(columnIx, iy, ctx);
-      if (!startCandidates.has(index)) {
-        startCandidates.set(index, {
-          stub,
-          penalty:
-            stubEdgePenalty(ctx, stub) +
-            stubCrossPenalty(ctx, stub, straight, crossingPenalty),
-        });
-      }
+      startCandidates.push({ index, stub, penalty });
     }
   }
-  const endCandidates = new Map<number, EndCandidate>();
-  for (const columnIx of stubColumns(ctx, endIx, END_OUTWARD)) {
+  const endFilters = buildStubColumnFilters(ctx, end, endIx, END_OUTWARD, group);
+  const endCandidates: Array<{ index: number; stub: Stub; penalty: number }> = [];
+  const endByIndex = new Array<EndCandidate | undefined>(W * H);
+  for (const filter of endFilters) {
+    const { columnIx, leadConflict } = filter;
+    if (leadConflict) continue;
     for (let iy = loY; iy <= hiY; iy += 1) {
-      const stub = buildStub(end, columnIx * grid, iy * grid, grid, endBlocked);
+      const rowY = iy * grid;
+      if (stubColumnVertConflict(ctx, filter, end[1], rowY)) continue;
+      const stub = buildStub(end, columnIx * grid, rowY, grid, endBlocked);
       if (!stub) continue;
-      if (stubConflictsOtherGroup(ctx, stub, group)) continue;
+      const penalty =
+        stubEdgePenalty(ctx, stub) +
+        stubCrossPenalty(ctx, stub, straight, crossingPenalty);
       const index = indexOf(columnIx, iy, ctx);
-      if (!endCandidates.has(index)) {
-        endCandidates.set(index, {
-          stub,
-          penalty:
-            stubEdgePenalty(ctx, stub) +
-            stubCrossPenalty(ctx, stub, straight, crossingPenalty),
-        });
-      }
+      const candidate = { index, stub, penalty };
+      endCandidates.push(candidate);
+      endByIndex[index] = candidate;
     }
   }
-  if (startCandidates.size === 0 || endCandidates.size === 0) return null;
+  if (startCandidates.length === 0 || endCandidates.length === 0) return null;
 
   const goal = W * H * 3;
-  const dist = new Float64Array(goal + 1).fill(Infinity);
-  const prev = new Int32Array(goal + 1).fill(-1);
-  const visited = new Uint8Array(goal + 1);
+  const { dist, prev, visited } = ctx;
+  dist.fill(Infinity);
+  prev.fill(-1);
+  visited.fill(0);
   const heap = createHeap();
+  const rankBuf = new Int8Array(4);
+  const orderBuf = new Int8Array(4);
+  const bendPenalty = ctx.bendPenalty;
+  const nearOwnPenalty = ctx.nearOwnPenalty;
+  const keyOffset = loY * W + loX;
+  const vKeyOffset = W * H + keyOffset;
 
-  const heuristic = (index: number): number => {
-    const ix = loX + (index % W);
-    const iy = loY + Math.floor(index / W);
-    return Math.abs(ix - endIx) + Math.abs(iy - endIyApprox);
-  };
-  const bend = (from: Dir, to: Dir): number =>
-    from !== 0 && to !== 0 && from !== to ? ctx.bendPenalty : 0;
-
-  for (const [index, candidate] of startCandidates) {
+  for (const candidate of startCandidates) {
+    const { index } = candidate;
     const state = index * 3 + candidate.stub.dir;
     const initial = candidate.stub.cost + candidate.penalty;
     if (initial < dist[state]) {
       dist[state] = initial;
-      heap.push(state, initial + heuristic(index));
+      heap.push(
+        state,
+        initial + Math.abs(loX + (index % W) - endIx) + Math.abs(loY + Math.floor(index / W) - endIyApprox),
+      );
     }
   }
 
@@ -876,23 +1008,23 @@ function searchPath(
       if (chain.length === 0) return null;
       const first = Math.floor(chain[0] / 3);
       const last = Math.floor(chain[chain.length - 1] / 3);
-      const startCandidate = startCandidates.get(first);
-      const endCandidate = endCandidates.get(last);
+      const startCandidate = startCandidates.find((item) => item.index === first);
+      const endCandidate = endByIndex[last];
       if (!startCandidate || !endCandidate) return null;
-      return {
+          return {
         startStub: startCandidate.stub,
         endStub: endCandidate.stub,
         gridPath: chain.map((s) => Math.floor(s / 3)),
       };
     }
 
-    const index = Math.floor(state / 3);
+    const index = (state / 3) | 0;
     const dir = (state % 3) as Dir;
     const ix = loX + (index % W);
-    const iy = loY + Math.floor(index / W);
+    const iy = loY + ((index / W) | 0);
     const g = dist[state];
 
-    const terminal = endCandidates.get(index);
+    const terminal = endByIndex[index];
     if (terminal) {
       // 网格段直行进入同方向出口桩线：在终点格点直穿同组垂直走向的已有边
       const exitCross =
@@ -900,7 +1032,9 @@ function searchPath(
           ? straightVertexPenalty(straight, index, dir, crossingPenalty)
           : 0;
       const ng =
-        g + terminal.stub.cost + terminal.penalty + bend(dir, terminal.stub.dir) + exitCross;
+        g + terminal.stub.cost + terminal.penalty +
+        (dir !== 0 && terminal.stub.dir !== 0 && dir !== terminal.stub.dir ? bendPenalty : 0) +
+        exitCross;
       if (ng < dist[goal] - 1e-12) {
         dist[goal] = ng;
         prev[goal] = state;
@@ -909,46 +1043,50 @@ function searchPath(
     }
 
     const curDistance = Math.abs(ix - endIx) + Math.abs(iy - endIyApprox);
-    const steps: Array<[number, number, Dir]> = [
-      [1, 0, 1],
-      [-1, 0, 1],
-      [0, 1, 2],
-      [0, -1, 2],
-    ];
-    const rank = (step: [number, number, Dir]): number => {
-      const next = Math.abs(ix + step[0] - endIx) + Math.abs(iy + step[1] - endIyApprox);
-      return (next < curDistance ? 0 : 2) + (step[2] === dir ? 0 : 1);
-    };
-    steps.sort((a, b) => rank(a) - rank(b));
+    // 与原先 steps.sort((a,b)=>rank(a)-rank(b)) 的稳定排序完全等价：
+    // 按 rank 分桶并保持基础顺序 R/L/D/U，避免每次弹出都分配数组与比较器。
+    for (let k = 0; k < 4; k += 1) {
+      const next = Math.abs(ix + STEP_DX[k] - endIx) + Math.abs(iy + STEP_DY[k] - endIyApprox);
+      rankBuf[k] = (next < curDistance ? 0 : 2) + (STEP_DIR[k] === dir ? 0 : 1);
+      orderBuf[k] = k;
+    }
+    for (let k = 1; k < 4; k += 1) {
+      const o = orderBuf[k]!;
+      const r = rankBuf[o]!;
+      let j = k;
+      while (j > 0 && rankBuf[orderBuf[j - 1]!]! > r) {
+        orderBuf[j] = orderBuf[j - 1]!;
+        j -= 1;
+      }
+      orderBuf[j] = o;
+    }
 
-    for (const [dx, dy, stepDir] of steps) {
+    for (let k = 0; k < 4; k += 1) {
+      const s = orderBuf[k]!;
+      const dx = STEP_DX[s];
+      const dy = STEP_DY[s];
+      const stepDir: Dir = STEP_DIR[s];
       const nIx = ix + dx;
       const nIy = iy + dy;
       if (nIx < loX || nIx > hiX || nIy < loY || nIy > hiY) continue;
-      const slot = stepDir === 1
-        ? indexOf(Math.min(ix, nIx), iy, ctx)
-        : indexOf(ix, Math.min(iy, nIy), ctx);
+      const slot = stepDir === 1 ? (dx < 0 ? index - 1 : index) : (dy < 0 ? index - W : index);
       if (strict && (stepDir === 1 ? blockedH[slot] : blockedV[slot])) continue;
-      const stepIx = stepDir === 1 ? Math.min(ix, nIx) : ix;
-      const stepIy = stepDir === 2 ? Math.min(iy, nIy) : iy;
-      // 不同信号硬约束：与其它信号组已占用段（网格段或桩线段）共线重叠的单位步不可通行
-      if (gridStepConflictsOtherGroup(ctx, stepIx, stepIy, stepDir, group)) continue;
-      const near = strict && obstacles.softRects.length > 0 &&
-        obstacles.softRects.some((rect) => segmentIntersectsRect(
-          [ix * grid, iy * grid], [nIx * grid, nIy * grid], rect,
-        )) ? ctx.nearOwnPenalty : 0;
+      // 不同信号硬约束：与其它信号组已占用段共线重叠的单位步不可通行
+      if (hasOtherGroup(ctx.occupancy.get((stepDir === 1 ? keyOffset : vKeyOffset) + slot), group)) continue;
+      const near = (stepDir === 1 ? nearH[slot] : nearV[slot]) ? nearOwnPenalty : 0;
       // 沿同轴直行穿过当前格点：若该格点是同组已有边的垂直直穿点，则形成 X 交叉
       const cross =
         dir !== 0 && dir === stepDir
           ? straightVertexPenalty(straight, index, dir, crossingPenalty)
           : 0;
-      const ng = g + 1 + bend(dir, stepDir) + near + cross;
-      const nIndex = indexOf(nIx, nIy, ctx);
+      const ng = g + 1 +
+        (dir !== 0 && dir !== stepDir ? bendPenalty : 0) + near + cross;
+      const nIndex = index + dx + dy * W;
       const nState = nIndex * 3 + stepDir;
       if (ng < dist[nState] - 1e-12) {
         dist[nState] = ng;
         prev[nState] = state;
-        heap.push(nState, ng + heuristic(nIndex));
+        heap.push(nState, ng + Math.abs(nIx - endIx) + Math.abs(nIy - endIyApprox));
       }
     }
   }
@@ -995,16 +1133,12 @@ function registerOccupancy(ctx: GridContext, result: SearchResult, group: number
     const [bx, by] = coordsOf(gridPath[i], ctx);
     registerSegmentOccupancy(ctx, [ax, ay], [bx, by], group);
   }
-  // 桩线段同样登记占用：落在格线上的拆成单位网格段写入 occupancy（不同信号不可共线重叠），
-  // 同时保留 usedStubs 以覆盖非格点锚点（如半格端口 y）的桩线。
-  const startAnchor = result.startStub.points[0];
-  const endAnchor = result.endStub.points[0];
+  // 桩线段同样登记占用：格线坐标拆成单位网格段写入 occupancy，
+  // 非格线坐标（如半格端口 y 的水平引线）按精确坐标进入 looseH/looseV 索引。
   for (const [a, b] of stubSegments(result.startStub)) {
-    ctx.usedStubs.push({ a, b, group, anchor: startAnchor });
     registerSegmentOccupancy(ctx, a, b, group);
   }
   for (const [a, b] of stubSegments(result.endStub)) {
-    ctx.usedStubs.push({ a, b, group, anchor: endAnchor });
     registerSegmentOccupancy(ctx, a, b, group);
   }
 }
@@ -1354,4 +1488,204 @@ export function isRoutingFeasible(
   options: RoutingOptions = {},
 ): boolean {
   return evaluateOrthogonalRouting(nodes, edges, { ...options, stopOnInfeasible: true }).feasible;
+}
+
+/**
+ * 一次完整路由的快照，供增量路由复用。
+ * `nodes` / `edges` 为生成该快照时的输入（边按 id 排序），`result` 为完整路由结果。
+ */
+export interface RoutingSnapshot {
+  nodes: readonly CanvasNode[];
+  edges: readonly CanvasEdge[];
+  grid: number;
+  clearance: number;
+  margin: number;
+  /** 手工折点签名（selector 传入），用于识别 view.edges[].points 的变更 */
+  manualPointsKey?: string;
+  result: RoutingResult;
+}
+
+export function createRoutingSnapshot(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  options: RoutingOptions = {},
+  result: RoutingResult = evaluateOrthogonalRouting(nodes, edges, options),
+  manualPointsKey?: string,
+): RoutingSnapshot {
+  return {
+    nodes,
+    // 只保存路由输入字段（不含自动生成的 points），避免 selector 后续就地填充折点污染快照
+    edges: [...edges]
+      .sort((a, b) => compareId(a.id, b.id))
+      .map(({ id, source, sourceHandle, target, targetHandle, signal }) => ({
+        id, source, sourceHandle, target, targetHandle,
+        ...(signal !== undefined ? { signal } : {}),
+      })),
+    grid: finiteOrDefault(options.grid, GRID_SIZE, 1),
+    clearance: finiteOrDefault(options.clearance, 0, 0),
+    margin: finiteOrDefault(options.margin, GRID_SIZE, 0),
+    ...(manualPointsKey !== undefined ? { manualPointsKey } : {}),
+    result,
+  };
+}
+
+/** 边拓扑身份：points 由自动路由或手工覆盖产生，不参与拓扑一致性判定 */
+function sameCanvasEdge(a: CanvasEdge, b: CanvasEdge): boolean {
+  return (
+    a.id === b.id && a.source === b.source && a.sourceHandle === b.sourceHandle &&
+    a.target === b.target && a.targetHandle === b.targetHandle && a.signal === b.signal
+  );
+}
+
+function sameGeometry(a: CanvasNode, b: CanvasNode): boolean {
+  if (
+    a.id !== b.id || a.x !== b.x || a.y !== b.y ||
+    (a.w ?? DEFAULT_NODE_WIDTH) !== (b.w ?? DEFAULT_NODE_WIDTH) ||
+    (a.h ?? DEFAULT_NODE_HEIGHT) !== (b.h ?? DEFAULT_NODE_HEIGHT) ||
+    isThinCanvasNode(a) !== isThinCanvasNode(b)
+  ) return false;
+  const pa = a.ports;
+  const pb = b.ports;
+  if (pa.length !== pb.length) return false;
+  for (let i = 0; i < pa.length; i += 1) {
+    if (pa[i]!.name !== pb[i]!.name || pa[i]!.direction !== pb[i]!.direction) return false;
+  }
+  return true;
+}
+
+/** 缓存折线是否仍满足所有「变化节点」的严格障碍/净距规则 */
+function cachedPathRespectsChangedObstacles(
+  points: readonly Pt[],
+  edge: CanvasEdge,
+  changed: readonly Obstacle[],
+  ctx: GridContext,
+): boolean {
+  if (changed.length === 0 || points.length < 2) return true;
+  const last = points.length - 1;
+  for (let i = 1; i <= last; i += 1) {
+    const a = points[i - 1]!;
+    const b = points[i]!;
+    for (const rect of changed) {
+      const isSource = rect.id === edge.source;
+      const isTarget = rect.id === edge.target;
+      // 首/末段为端口法向引线，可穿越锚点所属节点的 margin 带
+      if ((i === 1 && isSource) || (i === last && isTarget)) continue;
+      const pad = isSource || isTarget ? rect.margin : ctx.clearance + rect.margin;
+      if (segmentIntersectsRect(a, b, inflateRect(rect, pad))) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 增量路由：以一次完整路由快照为基线，仅重算与几何变化节点相连的连线，
+ * 其余连线复用缓存折线并严格校验「新障碍 + 新占用」。
+ *
+ * 正确性保证：只要增量路径通过全部校验，即构成一组满足完整约束的严格路径，
+ * 因此 `feasible === true` 与全量路由等价；任何校验失败都回退到全量路由，
+ * 可行性结论与全量路由严格一致。路径顺序可能与全量路由不同，但同样是严格最优/可行解。
+ */
+export function evaluateOrthogonalRoutingIncremental(
+  nodes: readonly CanvasNode[],
+  edges: readonly CanvasEdge[],
+  snapshot: RoutingSnapshot,
+  options: RoutingOptions = {},
+  manualPointsKey?: string,
+): RoutingResult {
+  const grid = finiteOrDefault(options.grid, GRID_SIZE, 1);
+  const clearance = finiteOrDefault(options.clearance, 0, 0);
+  const margin = finiteOrDefault(options.margin, grid, 0);
+  const fallback = (): RoutingResult => evaluateOrthogonalRouting(nodes, edges, options);
+  if (
+    grid !== snapshot.grid || clearance !== snapshot.clearance || margin !== snapshot.margin ||
+    !snapshot.result.feasible || edges.length !== snapshot.edges.length ||
+    snapshot.result.edges.length !== snapshot.edges.length ||
+    (manualPointsKey !== undefined && manualPointsKey !== snapshot.manualPointsKey)
+  ) return fallback();
+
+  const ordered = [...edges].sort((a, b) => compareId(a.id, b.id));
+  const baseById = new Map(snapshot.nodes.map((node) => [node.id, node]));
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  if (byId.size !== baseById.size) return fallback();
+  // 节点集合、端口与薄型标记必须一致；仅几何（x/y/w/h）允许变化
+  const changedIds = new Set<string>();
+  for (const [id, node] of byId) {
+    const base = baseById.get(id);
+    if (!base || isThinCanvasNode(base) !== isThinCanvasNode(node) ||
+        base.ports.length !== node.ports.length) return fallback();
+    for (let i = 0; i < base.ports.length; i += 1) {
+      if (base.ports[i]!.name !== node.ports[i]!.name ||
+          base.ports[i]!.direction !== node.ports[i]!.direction) return fallback();
+    }
+    if (!sameGeometry(base, node)) changedIds.add(id);
+  }
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (!sameCanvasEdge(ordered[i]!, snapshot.edges[i]!)) return fallback();
+  }
+  // 边集合/端口/手工折点均一致，按 id 排序后的结果也一一对应
+  const cachedById = new Map(snapshot.result.edges.map((item) => [item.id, item.points]));
+  const groups = signalGroups(ordered, byId);
+  const affected = ordered.filter((edge) => changedIds.has(edge.source) || changedIds.has(edge.target));
+  if (affected.length > 20) return fallback(); // 变化面过大时全量路由更划算
+
+  const ctx = makeContext(nodes, edges.length, grid, clearance, margin);
+  const changedObstacles: Obstacle[] = ctx.obstacles.filter((rect) => changedIds.has(rect.id));
+  const affectedIds = new Set(affected.map((edge) => edge.id));
+  const straightByGroup = new Map<number, GroupStraight>();
+  const groupStraight = (group: number): GroupStraight => {
+    let straight = straightByGroup.get(group);
+    if (!straight) {
+      straight = { h: new Set<number>(), v: new Set<number>() };
+      straightByGroup.set(group, straight);
+    }
+    return straight;
+  };
+
+  // 1) 先登记全部未受影响边的占用与直穿顶点，保持与全量路由相同的约束强度
+  for (const edge of ordered) {
+    if (affectedIds.has(edge.id)) continue;
+    const points = cachedById.get(edge.id);
+    if (!points) return fallback();
+    const group = groups.get(edge.id) ?? 0;
+    for (let i = 1; i < points.length; i += 1) {
+      registerSegmentOccupancy(ctx, points[i - 1]!, points[i]!, group);
+    }
+    recordStraightVertices(groupStraight(group), points, ctx);
+  }
+
+  // 2) 仅对受影响边执行严格搜索并登记占用
+  const affectedPoints = new Map<string, Array<[number, number]>>();
+  for (const edge of affected) {
+    const group = groups.get(edge.id) ?? 0;
+    const start = resolveAnchor(byId.get(edge.source), edge.sourceHandle, true);
+    const end = resolveAnchor(byId.get(edge.target), edge.targetHandle, false);
+    const obstacles = edgeObstacles(ctx, edge.source, edge.target);
+    const straight = straightByGroup.get(group);
+    const strict = searchPath(ctx, start, end, obstacles, true, group, straight);
+    if (!strict) return fallback();
+    const points = assemble(strict, ctx);
+    if (!hasLeadExtensions(points, grid)) return fallback();
+    affectedPoints.set(edge.id, points);
+    registerOccupancy(ctx, strict, group);
+    recordStraightVertices(groupStraight(group), points, ctx);
+  }
+
+  // 3) 校验未受影响边：既不能侵入变化节点的新障碍，也不能与受影响边的新占用共线冲突
+  for (const edge of ordered) {
+    if (affectedIds.has(edge.id)) continue;
+    const points = cachedById.get(edge.id)!;
+    if (!cachedPathRespectsChangedObstacles(points, edge, changedObstacles, ctx)) return fallback();
+    const group = groups.get(edge.id) ?? 0;
+    for (let i = 1; i < points.length; i += 1) {
+      if (segmentConflictsOtherGroup(ctx, points[i - 1]!, points[i]!, group)) return fallback();
+    }
+  }
+
+  return {
+    feasible: true,
+    edges: ordered.map((edge) => ({
+      id: edge.id,
+      points: affectedPoints.get(edge.id) ?? cachedById.get(edge.id)!,
+    })),
+  };
 }
