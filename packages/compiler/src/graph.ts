@@ -19,6 +19,7 @@ import {
   hasErrors,
   makeDiagnostic,
 } from '../../contracts/src/index';
+import { shapeSize } from '../../contracts/src/shape';
 import type {
   BodyIRMap,
   BuildGraphResult,
@@ -515,13 +516,38 @@ function expandBody(ctx: Ctx, blockId: string, body: FunctionBodyIR): void {
       case 'return': {
         const refs = st.values.map((value) => operand(value, state.env));
         const prevFlag = state.ret;
-        for (let i = 0; i < state.outputs.length && i < refs.length; i += 1) {
-          const next = refs[i]!;
-          if (prevFlag === undefined) {
-            state.outputs[i] = next;
-          } else {
-            const prev = state.outputs[i] ?? litRef(0);
-            state.outputs[i] = mux(prevFlag, prev, next);
+        // 数组方言静态展开后，return 的每个标量分量对应一个输出端口的连续元素；
+        // 按各端口形状宽度分组取末分量接线，避免多输出端口只接到前 N 个分量。
+        const outShapes = (body as FunctionBodyIR & { outputShapes?: Record<string, string> }).outputShapes;
+        const widths = state.outputs.map((_, i) => {
+          const name = body.outputs[i];
+          const spec = name !== undefined ? outShapes?.[name] : undefined;
+          if (spec === undefined || spec === 'scalar') return 1;
+          try { return shapeSize(spec); } catch { return 1; }
+        });
+        const total = widths.reduce((sum, w) => sum + w, 0);
+        if (total === refs.length && refs.length > state.outputs.length) {
+          let cursor = 0;
+          for (let i = 0; i < state.outputs.length; i += 1) {
+            const next = refs[cursor + (widths[i] ?? 1) - 1];
+            cursor += widths[i] ?? 1;
+            if (next === undefined) continue;
+            if (prevFlag === undefined) {
+              state.outputs[i] = next;
+            } else {
+              const prev = state.outputs[i] ?? litRef(0);
+              state.outputs[i] = mux(prevFlag, prev, next);
+            }
+          }
+        } else {
+          for (let i = 0; i < state.outputs.length && i < refs.length; i += 1) {
+            const next = refs[i]!;
+            if (prevFlag === undefined) {
+              state.outputs[i] = next;
+            } else {
+              const prev = state.outputs[i] ?? litRef(0);
+              state.outputs[i] = mux(prevFlag, prev, next);
+            }
           }
         }
         state.ret = litRef(1);

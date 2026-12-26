@@ -192,18 +192,23 @@ function syntheticOutputNodes(
     const refs = replayExpandedReturnRefs(graph, body, node.id);
     if (refs === undefined) continue;
     const period = graph.F.find((f) => f.blockId === node.id)?.period ?? 'T_min';
+    // return 的标量分量按输出端口声明顺序排列；每个端口（含标量）消费对应长度的分量
+    let refCursor = 0;
     ports.outputs.forEach((port, index) => {
-      const spec = ports.outputShapes?.[index];
-      if (spec === undefined || spec === 'scalar') return;
-      let size: number;
-      try { size = shapeSize(spec); } catch { return; }
-      if (size <= 1 || refs.length < size) return;
+      const spec = ports.outputShapes?.[index] ?? 'scalar';
+      let size = 1;
+      if (spec !== 'scalar') {
+        try { size = shapeSize(spec); } catch { size = 1; }
+      }
+      const slice = refs.slice(refCursor, refCursor + size);
+      refCursor += size;
+      if (spec === 'scalar' || size <= 1 || slice.length < size) return;
       for (let k = 0; k < size; k += 1) {
         const id = `${node.id}:out:${port}__${k}`;
         out.push({
           id,
           op: 'identity',
-          in: [refs[k]!],
+          in: [slice[k]!],
           out: id,
           blockId: node.id,
           period,

@@ -415,6 +415,14 @@ interface GraphContext {
   expandedInputs: Map<string, { slot: number; size: number; shape: string }>;
   /** 数组方言非标量输出端口 → 合成标量节点与形状 */
   expandedOutputs: Map<string, { ids: string[]; size: number; shape: string }>;
+  /** 数组方言非标量输出端口（块限定 blockId:port）→ 合成标量节点与形状 */
+  expandedOutputByBlock: Map<string, {
+    ids: string[];
+    size: number;
+    shape: string;
+    blockId: string;
+    port: string;
+  }>;
 }
 
 function readExtras(graph: Elaborated): PlanGraphExtras {
@@ -621,7 +629,13 @@ function detectExpandedInputs(
     if (typeof token !== 'string') return;
     const hit = EXPANDED_SUFFIX.exec(token);
     if (!hit) return;
-    const port = hit[1]!;
+    let port = hit[1]!;
+    const owner = blockId !== undefined ? (blockId.split(/[:.]/)[0] ?? blockId) : undefined;
+    // 带块前缀的展开分量（如 ml_slice:A__0 / 端点 ml_index:v__0）剥离前缀后才是端口名
+    const sep = port.search(/[:.]/);
+    if (sep >= 0 && (owner === undefined || port.slice(0, sep) === owner)) {
+      port = port.slice(sep + 1);
+    }
     const index = Number(hit[2]);
     const shape = inputShapes[port];
     if (shape === undefined || shape === 'scalar') return;
@@ -633,7 +647,7 @@ function detectExpandedInputs(
       entry = { port, shape, size, blockIds: new Set<string>() };
       found.set(port, entry);
     }
-    if (blockId) entry.blockIds.add(blockId);
+    if (owner) entry.blockIds.add(owner);
   };
   for (const n of all) for (const token of n.in) visit(token, n.blockId);
   for (const e of edges) {
@@ -696,6 +710,37 @@ function detectExpandedOutputs(
     if (ids.every((id, k) => EXPANDED_SUFFIX.exec(id)![2] === String(k))) {
       result.set(port, { ids, size, shape });
     }
+  }
+  return result;
+}
+
+/** 按块限定收集数组方言输出端口的逐标量 identity 节点，避免多 Compute 同名端口互相覆盖 */
+function detectExpandedOutputsByBlock(
+  all: readonly WorkNode[],
+  outputShapes: Record<string, string>,
+): GraphContext['expandedOutputByBlock'] {
+  const result: GraphContext['expandedOutputByBlock'] = new Map();
+  const groups = new Map<string, Array<{ id: string; k: number }>>();
+  for (const n of all) {
+    const m = /^(.+):out:([^:]+)__(\d+)$/.exec(n.id);
+    if (!m) continue;
+    const key = `${m[1]}:${m[2]}`;
+    const list = groups.get(key) ?? [];
+    list.push({ id: n.id, k: Number(m[3]) });
+    groups.set(key, list);
+  }
+  for (const [key, list] of groups) {
+    list.sort((a, b) => a.k - b.k);
+    if (!list.every((item, k) => item.k === k)) continue;
+    const sep = key.lastIndexOf(':');
+    const blockId = key.slice(0, sep);
+    const port = key.slice(sep + 1);
+    const shape = outputShapes[port];
+    if (shape === undefined || shape === 'scalar') continue;
+    let size: number;
+    try { size = shapeSize(shape); } catch { continue; }
+    if (size !== list.length) continue;
+    result.set(key, { ids: list.map((item) => item.id), size, shape, blockId, port });
   }
   return result;
 }
@@ -986,45 +1031,50 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
   //    `kind:'state'` 边描述状态元件内部更新，不参与别名传播（否则 1/z 输出会被输入穿透）。
   const endpointProd = new Map<string, Ref>();
   const edgeProducers = new Map<string, Ref>();
-  const refOfKey = (key: string): Ref | undefined => lookup.get(key) ?? endpointProd.get(key);
-  const refOfEndpoint = (ep: GraphEndpoint): Ref | undefined => {
-    for (const key of endpointKeys(ep.id, ep.port)) {
-      const hit = lookup.get(key);
-      if (hit) return hit;
-    }
-    return endpointProd.get(canonicalEndpoint(ep));
-  };
-  let changed = true;
-  for (let pass = 0; pass <= edges.length + 1 && changed; pass += 1) {
-    changed = false;
-    for (const e of edges) {
-      if (e.kind === 'state') continue;
-      const prod = refOfEndpoint(e.from) ??
-        (e.signal !== undefined ? refOfKey(e.signal) : undefined);
-      if (prod === undefined) continue;
-      const toKey = canonicalEndpoint(e.to);
-      if (!lookup.has(toKey) && !endpointProd.has(toKey)) {
-        endpointProd.set(toKey, prod);
-        changed = true;
-      }
-      if (e.signal !== undefined && !lookup.has(e.signal) && !endpointProd.has(e.signal)) {
-        endpointProd.set(e.signal, prod);
-        changed = true;
-      }
-      edgeProducers.set(e.id, prod);
-    }
-  }
-
   // 只读视图：规范化端点键 + 端口别名 + signal，供 resolveRef / 分区边表使用。
   const edgeRefs = new Map<string, Ref>();
-  for (const [key, ref] of endpointProd) edgeRefs.set(key, ref);
-  for (const e of edges) {
-    const prod = edgeProducers.get(e.id);
-    if (prod === undefined) continue;
-    if (e.from.port !== undefined) addKey(edgeRefs, `${e.from.id}.${e.from.port}`, prod);
-    if (e.to.port !== undefined) addKey(edgeRefs, `${e.to.id}.${e.to.port}`, prod);
-    if (e.signal !== undefined) addKey(edgeRefs, e.signal, prod);
-  }
+  const propagateEdgeAliases = (): void => {
+    endpointProd.clear();
+    edgeProducers.clear();
+    edgeRefs.clear();
+    const refOfKey = (key: string): Ref | undefined => lookup.get(key) ?? endpointProd.get(key);
+    const refOfEndpoint = (ep: GraphEndpoint): Ref | undefined => {
+      for (const key of endpointKeys(ep.id, ep.port)) {
+        const hit = lookup.get(key);
+        if (hit) return hit;
+      }
+      return endpointProd.get(canonicalEndpoint(ep));
+    };
+    let changed = true;
+    for (let pass = 0; pass <= edges.length + 1 && changed; pass += 1) {
+      changed = false;
+      for (const e of edges) {
+        if (e.kind === 'state') continue;
+        const prod = refOfEndpoint(e.from) ??
+          (e.signal !== undefined ? refOfKey(e.signal) : undefined);
+        if (prod === undefined) continue;
+        const toKey = canonicalEndpoint(e.to);
+        if (!lookup.has(toKey) && !endpointProd.has(toKey)) {
+          endpointProd.set(toKey, prod);
+          changed = true;
+        }
+        if (e.signal !== undefined && !lookup.has(e.signal) && !endpointProd.has(e.signal)) {
+          endpointProd.set(e.signal, prod);
+          changed = true;
+        }
+        edgeProducers.set(e.id, prod);
+      }
+    }
+    for (const [key, ref] of endpointProd) edgeRefs.set(key, ref);
+    for (const e of edges) {
+      const prod = edgeProducers.get(e.id);
+      if (prod === undefined) continue;
+      if (e.from.port !== undefined) addKey(edgeRefs, `${e.from.id}.${e.from.port}`, prod);
+      if (e.to.port !== undefined) addKey(edgeRefs, `${e.to.id}.${e.to.port}`, prod);
+      if (e.signal !== undefined) addKey(edgeRefs, e.signal, prod);
+    }
+  };
+  propagateEdgeAliases();
 
   // 4.2) 数组方言展开输入 u__0..u__{N-1} → 单个 vec[N]/mat[R,C] 端口的连续标量槽位跨度
   const expandedInputs = new Map<string, { slot: number; size: number; shape: string }>();
@@ -1047,6 +1097,9 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
       for (const key of keys) addKey(lookup, key, ref);
     }
   }
+  // 展开输入注册后重跑别名传播：数组方言内部边（如 `v__0 → a`）此前因
+  // `block:port__k` 尚未进入 lookup 而无法建立标量输出端口的生产者映射。
+  propagateEdgeAliases();
 
   // 4.5) 字面量绑定槽位：仅当字面量直接作为状态输入 / 模型输出 / 输出端口的
   //      生产者（如 0 输入 Compute `return 2`）时，才分配 kind:'constant' 固定槽位；
@@ -1254,6 +1307,7 @@ function collectContext(graph: Elaborated, rateInfo?: RateInfo, diagnostics: Dia
     ),
     expandedInputs,
     expandedOutputs: detectExpandedOutputs(all, g.outputShapes ?? {}),
+    expandedOutputByBlock: detectExpandedOutputsByBlock(all, g.outputShapes ?? {}),
   };
 }
 
@@ -1471,14 +1525,25 @@ function partitionContexts(graph: Elaborated, ctx: GraphContext): PartitionConte
   if (parts && parts.length > 0) {
     return parts.map((p) => {
       const wanted = new Set(p.nodes.map((n) => n.id));
-      // 数组方言在 optimize 前注入的合成输出标量节点及其上游算子须随所属块纳入分区
+      // 数组方言在 optimize 前注入的合成输出标量节点及其上游算子须随所属块纳入分区；
+      // 纯索引/切片 Compute 在 F 中无算子节点，按离散周期将其合成输出纳入离散分区
       const synthetic = ctx.all.filter((n) => n.id.includes(':out:') && n.blockId !== undefined &&
-        p.nodes.some((orig) => orig.blockId === n.blockId));
+        (p.nodes.some((orig) => orig.blockId === n.blockId) ||
+          (p.kind === 'discrete' && n.period === p.period)));
       const byId = new Map(ctx.all.map((n) => [n.id, n]));
+      const addWithDeps = (id: string): void => {
+        if (wanted.has(id)) return;
+        const node = byId.get(id);
+        if (node === undefined || isPseudoNode(node)) return;
+        wanted.add(id);
+        for (const token of node.in) {
+          if (typeof token === 'string') addWithDeps(token);
+        }
+      };
       for (const node of synthetic) {
         wanted.add(node.id);
         for (const token of node.in) {
-          if (typeof token === 'string' && byId.has(token)) wanted.add(token);
+          if (typeof token === 'string') addWithDeps(token);
         }
       }
       return {
@@ -1533,9 +1598,11 @@ function partitionSources(ctx: GraphContext, pc: PartitionContext): Source[] {
   return ctx.sources.filter((s) => {
     if (pc.kind === 'continuous' && s.kind === 'unitdelay-state' && !referenced.has(s.slot)) return false;
     if (pc.kind === 'discrete' && s.kind === 'integrator-state') return false;
-    // 离散分区始终保留全部 1/z 状态源槽位：即使某状态只被探针/观测器读取（未进入闭包），
+    // 离散分区保留全部 1/z 状态源槽位：即使某状态只被探针/观测器读取（未进入闭包），
+    // 或数组方言向量输入经展开槽位读取（边表别名不指向状态源 ID），
     // 其固定槽位也不能缺失，否则解释器按槽位序对齐 stateLayout 离散数组会整体错位。
-    if (pc.kind === 'discrete' && s.kind === 'unitdelay-state' && ctx.hasSignalStores) return true;
+    if (pc.kind === 'discrete' && s.kind === 'unitdelay-state' &&
+        (ctx.hasSignalStores || Object.keys(ctx.slotShapes).length > 0)) return true;
     if (pc.kind === 'continuous' && s.kind === 'unitdelay-state' && referenced.has(s.slot)) return true;
     if (s.kind === 'input' || s.kind === 'constant' || s.kind === 'zoh-latch' || s.kind === 'guard-hold') return true;
     return !hasLegal || legal.has(s.id);
@@ -1591,33 +1658,53 @@ function findSinkTokens(ctx: GraphContext, pc: PartitionContext): Array<{ name: 
         (e.to.port === 'u' && (e.to.id === s.blockId || e.to.id === s.id)) ||
         endpointKeys(e.to.id, e.to.port).includes(`${s.blockId}.u`);
       if (!isDelayInput) continue;
+      // 数组方言 Compute 的非标量输出端口：写回必须绑定行主序连续分量起始节点，
+      // 而非端口名别名在 lookup 中命中的首个标量算子（否则整段状态只拿到单个分量）。
+      const fromId = String(e.from.id);
+      const fromBlock = fromId.split(':')[0] ?? fromId;
+      const colon = fromId.indexOf(':');
+      const fromPort = e.from.port ?? (colon >= 0 ? fromId.slice(colon + 1) : undefined);
+      const expanded = fromPort !== undefined
+        ? ctx.expandedOutputByBlock.get(`${fromBlock}:${fromPort}`)
+        : undefined;
+      if (expanded !== undefined) {
+        token = expanded.ids[0];
+        break;
+      }
       const hit = edgeProducerToken(ctx, e, new Set(pc.nodes.map((n) => n.id)));
       if (hit !== undefined) {
         const ref = refOfToken(ctx, String(hit));
         // 不得把 1/z 自己的状态源当作写回值（GAP-02）
-        if (ref?.kind === 'source' && ctx.sources[ref.slot]?.id === s.id) continue;
+        const src = ref?.kind === 'source' ? ctx.sources[ref.slot] : undefined;
+        const srcBlock = (src as (Source & { blockId?: string }) | undefined)?.blockId;
+        if (src !== undefined && (src.id === s.id || srcBlock === s.blockId)) continue;
         token = hit;
         break;
       }
     }
-    // 2) roots 中的 ${blockId}.u 端点
+    // 2) roots 中属于本状态块的 ${blockId}.u 端点（不可借其它块的 u 端点回退）
     if (token === undefined) {
       for (const r of pc.roots) {
-        if (r.id === s.blockId || r.id === `${s.blockId}.u` || r.port === 'u') {
-          for (const key of endpointKeys(r.id, r.port)) {
-            const ref = refOfToken(ctx, key);
-            if (ref && (ref.kind === 'node' ||
-              (ref.kind === 'source' && ctx.sources[ref.slot]?.id !== s.id))) { token = key; break; }
-          }
-          if (token !== undefined) break;
+        if (r.id !== s.blockId && r.id !== s.id &&
+            !r.id.startsWith(`${s.blockId}:`) && !r.id.startsWith(`${s.blockId}.`)) continue;
+        for (const key of endpointKeys(r.id, r.port)) {
+          const ref = refOfToken(ctx, key);
+          const src = ref?.kind === 'source' ? ctx.sources[ref.slot] : undefined;
+          const srcBlock = (src as (Source & { blockId?: string }) | undefined)?.blockId;
+          if (ref && (ref.kind === 'node' ||
+            (ref.kind === 'source' && src !== undefined &&
+              src.id !== s.id && srcBlock !== s.blockId))) { token = key; break; }
         }
+        if (token !== undefined) break;
       }
     }
+    // 无上游输入的 1/z 保持自身状态初值，禁止回退到无关分区节点（否则污染常量源）
+    if (token === undefined) continue;
     tokens.push({
       name: `${s.blockId}.next`,
       blockId: s.blockId,
       period: s.period,
-      token: token ?? (pc.nodes.length > 0 ? pc.nodes[pc.nodes.length - 1].id : s.id),
+      token,
     });
   }
   return tokens;
@@ -1777,9 +1864,13 @@ function buildPartitionPlan(
   });
   const outputs = outputSpecs(graph, ctx, pc, ordered.length === 0);
   // sinks / outputs 是 nodes 之后的独立阶段；其引用计入 last_use 的尾部。
+  // 数组方言输出端口的全部合成分量作为整体存活，避免线性扫描回收单个分量槽位。
   const tailUses: Operand[] = [
     ...sinkTokens.map((s) => s.token),
     ...outputs.filter((o) => o.token !== undefined).map((o) => o.token as Operand),
+    ...[...ctx.expandedOutputByBlock.values()]
+      .filter((info) => info.ids.every((id) => ids.has(id)))
+      .flatMap((info) => info.ids as Operand[]),
   ];
   const lastUse = computeLastUse(ordered, (t) => resolveRef(ctx, t), tailUses);
 
@@ -1808,14 +1899,32 @@ function buildPartitionPlan(
   // 保证端口 y 的 vec[N]/mat[R,C] 分量按行主序连续存放；标量模型不触发。
   const vectorOutputSlots = new Map<string, number>();
   const vectorOutputShapes = new Map<string, { size: number; shape: string }>();
+  const vectorShapesBySlot = new Map<number, string>();
+  const vectorAssigned = new Set<string>();
   let vectorCursor = assign.slots;
-  for (const [port, info] of ctx.expandedOutputs) {
+  for (const [key, info] of ctx.expandedOutputByBlock) {
     if (!info.ids.every((id) => ids.has(id))) continue;
+    const base = vectorCursor;
+    info.ids.forEach((id, k) => {
+      assign.slotById.set(id, base + k);
+      vectorAssigned.add(id);
+    });
+    vectorCursor += info.size;
+    vectorOutputSlots.set(key, base);
+    vectorOutputShapes.set(key, { size: info.size, shape: info.shape });
+    vectorShapesBySlot.set(base, info.shape);
+    // 兼容按裸端口名检索模型输出的既有路径；同名端口不互相覆盖
+    if (!vectorOutputSlots.has(info.port)) vectorOutputSlots.set(info.port, base);
+    if (!vectorOutputShapes.has(info.port)) vectorOutputShapes.set(info.port, { size: info.size, shape: info.shape });
+  }
+  for (const [port, info] of ctx.expandedOutputs) {
+    if (!info.ids.every((id) => ids.has(id) && !vectorAssigned.has(id))) continue;
     const base = vectorCursor;
     info.ids.forEach((id, k) => assign.slotById.set(id, base + k));
     vectorCursor += info.size;
     vectorOutputSlots.set(port, base);
     vectorOutputShapes.set(port, { size: info.size, shape: info.shape });
+    vectorShapesBySlot.set(base, info.shape);
   }
 
   const toOperand = (token: Operand): Operand => {
@@ -1858,14 +1967,18 @@ function buildPartitionPlan(
     };
   });
 
-  const sizeAtSlot = (slot: number): number => {
-    const shape = ctx.slotShapes[slot];
+  const sizeAtSlot = (slotOrShape: number | string): number => {
+    const shape = typeof slotOrShape === 'string' ? slotOrShape : ctx.slotShapes[slotOrShape];
     return shape !== undefined ? shapeSize(shape) : 1;
   };
 
   const sinks: Sink[] = sinkTokens.map((s) => {
     const slot = toSlot(s.token);
-    const size = sizeAtSlot(slot);
+    // 写回跨度以目标状态自身形状为准：标量状态即使订阅了向量源槽位的首个分量，
+    // 也不能继承源槽位的向量宽度，否则 C99 / 类型化执行会越界写相邻状态。
+    const state = ctx.states.find((st) => st.blockId === s.blockId);
+    const stateShape = state !== undefined ? ctx.stateShapes.get(state.id) : undefined;
+    const size = sizeAtSlot(stateShape ?? vectorShapesBySlot.get(slot) ?? slot);
     return {
       name: s.name,
       slot,
