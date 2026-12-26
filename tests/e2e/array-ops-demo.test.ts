@@ -8,7 +8,7 @@
  * 验收维度：
  * - .odem 严格白名单解析、Schema 校验与 canonicalize 往返等价
  * - 直接从 .odem 读取各 Compute 正文与输入常量，双前端语言级求值逐位匹配独立期望值
- * - 整模型求解后 24 个观测探针波形非零且逐元素匹配独立期望值
+ * - 整模型求解后 26 个观测探针波形非零且逐元素匹配独立期望值
  * - 整模型编译无错，C99 生成不变式与解释执行 / C99 逐位等价
  */
 import { describe, expect, it } from 'vitest';
@@ -97,6 +97,14 @@ const OPS: OpSpec[] = [
     outputs: [{ name: 'sA', shape: 'mat[2,3]', expected: [2, 4, 6, 8, 10, 12] }],
   },
   {
+    id: 'bcast',
+    title: '标量广播加法：标量 + 向量',
+    inputs: ['s', 'v'],
+    odepy: 'def f(s: float64, v: vec[3,float64]) -> (y: vec[3,float64]):\n    y = s + v\n    return y',
+    matlab: 'function [y] = f(s: float64, v: vec[3,float64])\n    y = s + v;\nend',
+    outputs: [{ name: 'y', shape: 'vec[3]', expected: [3, 4, 5] }],
+  },
+  {
     id: 'add',
     title: '向量加法与矩阵加法',
     inputs: ['v', 'w', 'A', 'B'],
@@ -181,12 +189,14 @@ function buildDemoDocument(): ModelDocument {
   const nodes: Array<{ id: string; x: number; y: number; w: number; h: number; icon?: string; style?: string; label: string }> = [];
   const annotations: Array<{ id: string; text: string; x: number; y: number }> = [];
 
-  // 输入常量源：无输入连线的 UnitDelay 以 x0 每拍保持原值，解释执行与 C99 一致
-  for (const name of Object.keys(INPUTS)) {
+  // 输入常量源：Constant 块以 value 直接给出标量 / 向量 / 矩阵常量（无状态、无写回）
+  // Constant 为薄型（高 30、中心吸附格线），y 取值兼顾画布相对方位在等比扩大后保持不变
+  const constantY = [40, 140, 240, 300, 400];
+  Object.keys(INPUTS).forEach((name, idx) => {
     const id = `src_${name}`;
-    blocks.push(block(id, 'UnitDelay', { x0: INPUTS[name], ts: H }));
-    nodes.push({ id, x: 20, y: 40 + Object.keys(INPUTS).indexOf(name) * 100, w: 140, h: 40, icon: '1/z', label: `常量 ${name}` });
-  }
+    blocks.push(block(id, 'Constant', { value: INPUTS[name] }));
+    nodes.push({ id, x: 20, y: constantY[idx]!, w: 140, h: 40, icon: 'C', label: `常量 ${name}` });
+  });
 
   OPS.forEach((op, row) => {
     const y = 40 + row * 160;
@@ -311,7 +321,8 @@ describe('demo-array-ops 端到端（Python/NumPy 与 MATLAB 双风格）', () =
           if (l.to.block !== computeId) continue;
           const src = byId.get(l.from.block);
           if (src?.id.startsWith('src_')) {
-            inputMap[l.to.port] = src.params.x0 as number | number[] | number[][];
+            expect(src.type, `常量源 ${src.id}`).toBe('Constant');
+            inputMap[l.to.port] = src.params.value as number | number[] | number[][];
           }
         }
         expect(Object.keys(inputMap).sort(), computeId).toEqual([...op.inputs].sort());
@@ -329,7 +340,7 @@ describe('demo-array-ops 端到端（Python/NumPy 与 MATLAB 双风格）', () =
     }
   });
 
-  it('整模型求解后 24 个观测探针波形非零且逐元素匹配独立期望值', () => {
+  it('整模型求解后 26 个观测探针波形非零且逐元素匹配独立期望值', () => {
     const { doc } = loadDemo();
     const { executable } = compileDemo(doc);
     const solver = createEulerSolver(executable, {
@@ -345,7 +356,7 @@ describe('demo-array-ops 端到端（Python/NumPy 与 MATLAB 双风格）', () =
         }
       }
     }
-    expect(expected.size).toBe(24);
+    expect(expected.size).toBe(26);
 
     const readProbes = (frame: ReturnType<typeof solver.step>): Record<string, number | number[]> => {
       const spans = frame.probeSpans ?? {};
@@ -375,6 +386,12 @@ describe('demo-array-ops 端到端（Python/NumPy 与 MATLAB 双风格）', () =
     expect(gen.invariantIssues).toEqual([]);
     expect(checkC99Invariants(gen.code)).toEqual([]);
     expect(checkCodegenOrder(gen.code)).toEqual([]);
+    // 标量状态写回必须严格 1 条赋值，不得继承所订阅向量源槽位的宽度而覆盖相邻状态
+    for (const sink of computePlan.sinks ?? []) {
+      const writes = gen.code.split('\n').filter((line) =>
+        /s->x_d\[\d+\] = v\[/.test(line) && line.includes(`block: ${sink.blockId} |`));
+      expect(writes, `${sink.blockId} 写回条数`).toHaveLength(sink.size ?? 1);
+    }
     const eq = runEquivalenceCase({
       id: 'array-ops-demo',
       title: '双前端数组运算 C99 等价性',

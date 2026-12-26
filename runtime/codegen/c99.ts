@@ -1244,7 +1244,9 @@ function emitCompute(ctx: CodegenContext, builder: CodeBuilder): void {
     let target: string;
     const stateRef = ctx.discrete.lookupEntry({ id: sink.name, blockId: sink.blockId });
     const index = stateRef?.index ?? ctx.discrete.fallback();
-    const span = store !== undefined ? 1 : Math.max(spanOf(plan, sink), stateRef?.size ?? 1);
+    // 写回跨度只由目标状态自身形状决定：标量状态订阅向量源槽位的首个分量时，
+    // 不得继承源槽位的向量宽度，否则会越界覆盖相邻 1/z 状态（C99 与解释执行分歧）。
+    const span = store !== undefined ? 1 : Math.max(spanSizeOf(sink), stateRef?.size ?? 1);
     const mask = groups[groupIndex(groups, { period: sink.period, id: sink.name, blockId: sink.blockId })].mask;
     const sinkGuard = (sink as GuardedSink).guard ??
       (sink.blockId !== undefined ? inferGuardOfId(sink.blockId, ctx.guards) : undefined) ??

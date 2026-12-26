@@ -384,6 +384,40 @@ describe('T13 离散分区边界与不变式', () => {
     expect(result.report.warnings).not.toContain('W_DYNAMIC_FLOW');
   });
 
+  it('标量 1/z 写回不继承向量源槽位宽度（s + v 广播与多 Compute 共存回归）', () => {
+    const plan: ComputePlan = {
+      ...discretePlan,
+      flow: { unrolled: true, warnings: [] },
+      nodes: [],
+      sources: [
+        { slot: 0, kind: 'unitdelay-state', id: 'src_s:y', name: 'y', period: 'T_min' },
+        { slot: 1, kind: 'unitdelay-state', id: 'src_v:y', name: 'y', period: 'T_min', size: 3, shape: 'vec[3]' },
+      ],
+      slotShapes: { 1: 'vec[3]' },
+      sinks: [
+        { name: 'ud_scalar.next', slot: 1, kind: 'unitdelay', blockId: 'ud_scalar', period: 'T_min' },
+      ],
+      outputs: [],
+    };
+    const exec: Partial<ExecutablePlan> = {
+      stateLayout: {
+        continuous: [],
+        discrete: [
+          { id: 'ud_scalar:y', index: 0, blockId: 'ud_scalar', slot: 0 },
+          { id: 'ud_next:y', index: 1, blockId: 'ud_next', slot: 1 },
+        ],
+        zoh: [],
+      },
+      tick: { rateGroups: [{ period: 'T_min', k: 1 }] },
+    };
+    const result = generateC99(plan, exec);
+    const writes = result.code.split('\n')
+      .filter((line) => /s->x_d\[\d+\] = v\[/.test(line) && /ud_scalar/.test(line));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toContain('s->x_d[0] = v[1];');
+    expect(result.code).not.toContain('s->x_d[1] = v[2];');
+  });
+
   it('R4 回归：含 Compute 函数体（add/mul、lit 字面量、编译器常量）的离散分区成功生成 C99', () => {
     const result = generateC99(computeBodyPlan, computeBodyExecutable);
     // 伪算子只进 constants / 固定常量源，FunctionSpec 模板是唯一运算符出口
