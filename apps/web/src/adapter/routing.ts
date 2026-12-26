@@ -1553,19 +1553,44 @@ function sameGeometry(a: CanvasNode, b: CanvasNode): boolean {
   return true;
 }
 
-/** 缓存折线是否仍满足所有「变化节点」的严格障碍/净距规则 */
-function cachedPathRespectsChangedObstacles(
+/** 把一条已确定的折线登记到占用索引与同组直穿顶点表 */
+function registerPathOccupancy(
+  ctx: GridContext,
+  points: readonly Pt[],
+  group: number,
+  straight: GroupStraight,
+): void {
+  for (let i = 1; i < points.length; i += 1) {
+    registerSegmentOccupancy(ctx, points[i - 1]!, points[i]!, group);
+  }
+  recordStraightVertices(straight, points, ctx);
+}
+
+/** 折线是否与其它信号组的已占用段共线重叠 */
+function pathConflictsOtherGroup(
+  ctx: GridContext,
+  points: readonly Pt[],
+  group: number,
+): boolean {
+  for (let i = 1; i < points.length; i += 1) {
+    if (segmentConflictsOtherGroup(ctx, points[i - 1]!, points[i]!, group)) return true;
+  }
+  return false;
+}
+
+/** 折线是否仍满足给定节点障碍集合的严格障碍/净距规则 */
+function pathRespectsObstacles(
   points: readonly Pt[],
   edge: CanvasEdge,
-  changed: readonly Obstacle[],
+  rects: readonly Obstacle[],
   ctx: GridContext,
 ): boolean {
-  if (changed.length === 0 || points.length < 2) return true;
+  if (rects.length === 0 || points.length < 2) return true;
   const last = points.length - 1;
   for (let i = 1; i <= last; i += 1) {
     const a = points[i - 1]!;
     const b = points[i]!;
-    for (const rect of changed) {
+    for (const rect of rects) {
       const isSource = rect.id === edge.source;
       const isTarget = rect.id === edge.target;
       // 首/末段为端口法向引线，可穿越锚点所属节点的 margin 带
@@ -1577,13 +1602,98 @@ function cachedPathRespectsChangedObstacles(
   return true;
 }
 
+/** 折线是否存在 180° 折返（局部缝合可能产生回折，直接拒绝以免视觉退化） */
+function hasReversal(points: readonly Pt[]): boolean {
+  for (let i = 2; i < points.length; i += 1) {
+    const a = points[i - 2]!;
+    const b = points[i - 1]!;
+    const c = points[i]!;
+    if ((b[0] - a[0]) * (c[0] - b[0]) < -EPS ||
+        (b[1] - a[1]) * (c[1] - b[1]) < -EPS) return true;
+  }
+  return false;
+}
+
 /**
- * 增量路由：以一次完整路由快照为基线，仅重算与几何变化节点相连的连线，
- * 其余连线复用缓存折线并严格校验「新障碍 + 新占用」。
+ * 端点局部缝合：保留旧折线的中间主干，只按新锚点重建首尾引线。
+ * 移动幅度较小时可直接得到一条合法严格路径，省去 A* 全图搜索。
+ */
+function stitchPath(
+  oldPoints: readonly Pt[],
+  start: Pt,
+  end: Pt,
+  grid: number,
+): Array<[number, number]> | null {
+  if (oldPoints.length < 2) return null;
+  const first = oldPoints[1]!;
+  const prev = oldPoints[oldPoints.length - 2]!;
+  const pts: Pt[] = [start, [start[0] + grid, start[1]]];
+  if (Math.abs(pts[1]![1] - first[1]) > EPS) pts.push([pts[1]![0], first[1]]);
+  for (let i = 1; i < oldPoints.length - 1; i += 1) pts.push(oldPoints[i]!);
+  const endLead: Pt = [end[0] - grid, end[1]];
+  if (Math.abs(endLead[0] - prev[0]) > EPS) pts.push([endLead[0], prev[1]]);
+  pts.push(endLead, end);
+  const result = compress(pts);
+  if (hasReversal(result)) return null;
+  return result;
+}
+
+/**
+ * 在严格约束下简化折线：尝试合并相邻折点（含直角重连），消除旧主干遗留的阶梯弯折。
+ * 每次替换都重新校验障碍、净距与跨组占用，因此输出仍是严格可行路径。
+ */
+function simplifyPath(
+  points: readonly Pt[],
+  edge: CanvasEdge,
+  ctx: GridContext,
+  group: number,
+  grid: number,
+): Array<[number, number]> {
+  let cur: Array<[number, number]> = points.map((p) => [p[0], p[1]]);
+  const accepted = (candidate: readonly Pt[]): boolean =>
+    hasLeadExtensions(candidate, grid) &&
+    !hasReversal(candidate) &&
+    pathRespectsObstacles(candidate, edge, ctx.obstacles, ctx) &&
+    !pathConflictsOtherGroup(ctx, candidate, group);
+  for (let pass = 0; pass < 3; pass += 1) {
+    let changed = false;
+    for (let i = 1; i < cur.length - 2 && !changed; i += 1) {
+      const a = cur[i - 1]!;
+      const d = cur[i + 2]!;
+      const options: Pt[][] = [];
+      if (Math.abs(a[0] - d[0]) <= EPS || Math.abs(a[1] - d[1]) <= EPS) {
+        options.push([a, d]);
+      } else {
+        options.push([a, [d[0], a[1]], d], [a, [a[0], d[1]], d]);
+      }
+      for (const option of options) {
+        const next = compress([...cur.slice(0, i - 1), ...option, ...cur.slice(i + 3)]);
+        if (next.length >= cur.length || !accepted(next)) continue;
+        cur = next;
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+  return cur;
+}
+
+/** 级联重路由上限：超过轮数或重路由边数则退回全量，避免拖动时无限迭代 */
+const MAX_CASCADE_ROUNDS = 5;
+const MAX_CASCADE_EDGES = 30;
+
+/**
+ * 增量路由：以一次完整路由快照为基线，按「冲突广播」逐轮局部重路由。
  *
- * 正确性保证：只要增量路径通过全部校验，即构成一组满足完整约束的严格路径，
- * 因此 `feasible === true` 与全量路由等价；任何校验失败都回退到全量路由，
- * 可行性结论与全量路由严格一致。路径顺序可能与全量路由不同，但同样是严格最优/可行解。
+ * 每轮仅处理 dirty 边：先尝试端点局部缝合 + 严格约束下的折线简化，失败才做严格 A*，
+ * 其余边复用缓存折线并登记占用；新路径提交后，扫描所有边找出侵入变化节点障碍
+ * 或与其它信号新占用共线重叠的连线，将其加入下一轮 dirty 继续调整，直到冲突收敛。
+ *
+ * 正确性保证：收敛时全部边同时满足「新障碍/净距 + 跨组零共线重叠」，
+ * 构成一组严格可行解，可直接用于渲染；`feasible === false` 时必已回退全量路由，
+ * 与全量判定一致。由于全量路由按 id 贪心占用通道，极少数顺序敏感布局下增量
+ * 可能找到全量贪心未能找到的严格解，此时以增量严格解为准。
  */
 export function evaluateOrthogonalRoutingIncremental(
   nodes: readonly CanvasNode[],
@@ -1624,68 +1734,99 @@ export function evaluateOrthogonalRoutingIncremental(
   }
   // 边集合/端口/手工折点均一致，按 id 排序后的结果也一一对应
   const cachedById = new Map(snapshot.result.edges.map((item) => [item.id, item.points]));
+  const current = new Map(cachedById);
   const groups = signalGroups(ordered, byId);
   const affected = ordered.filter((edge) => changedIds.has(edge.source) || changedIds.has(edge.target));
   if (affected.length > 20) return fallback(); // 变化面过大时全量路由更划算
 
+  // 复用同一份网格上下文与 A* 缓冲，避免每轮重复分配大数组
   const ctx = makeContext(nodes, edges.length, grid, clearance, margin);
   const changedObstacles: Obstacle[] = ctx.obstacles.filter((rect) => changedIds.has(rect.id));
-  const affectedIds = new Set(affected.map((edge) => edge.id));
-  const straightByGroup = new Map<number, GroupStraight>();
-  const groupStraight = (group: number): GroupStraight => {
-    let straight = straightByGroup.get(group);
-    if (!straight) {
-      straight = { h: new Set<number>(), v: new Set<number>() };
-      straightByGroup.set(group, straight);
-    }
-    return straight;
-  };
 
-  // 1) 先登记全部未受影响边的占用与直穿顶点，保持与全量路由相同的约束强度
-  for (const edge of ordered) {
-    if (affectedIds.has(edge.id)) continue;
-    const points = cachedById.get(edge.id);
-    if (!points) return fallback();
-    const group = groups.get(edge.id) ?? 0;
-    for (let i = 1; i < points.length; i += 1) {
-      registerSegmentOccupancy(ctx, points[i - 1]!, points[i]!, group);
-    }
-    recordStraightVertices(groupStraight(group), points, ctx);
-  }
-
-  // 2) 仅对受影响边执行严格搜索并登记占用
-  const affectedPoints = new Map<string, Array<[number, number]>>();
-  for (const edge of affected) {
-    const group = groups.get(edge.id) ?? 0;
-    const start = resolveAnchor(byId.get(edge.source), edge.sourceHandle, true);
-    const end = resolveAnchor(byId.get(edge.target), edge.targetHandle, false);
-    const obstacles = edgeObstacles(ctx, edge.source, edge.target);
-    const straight = straightByGroup.get(group);
-    const strict = searchPath(ctx, start, end, obstacles, true, group, straight);
-    if (!strict) return fallback();
-    const points = assemble(strict, ctx);
-    if (!hasLeadExtensions(points, grid)) return fallback();
-    affectedPoints.set(edge.id, points);
-    registerOccupancy(ctx, strict, group);
-    recordStraightVertices(groupStraight(group), points, ctx);
-  }
-
-  // 3) 校验未受影响边：既不能侵入变化节点的新障碍，也不能与受影响边的新占用共线冲突
-  for (const edge of ordered) {
-    if (affectedIds.has(edge.id)) continue;
-    const points = cachedById.get(edge.id)!;
-    if (!cachedPathRespectsChangedObstacles(points, edge, changedObstacles, ctx)) return fallback();
-    const group = groups.get(edge.id) ?? 0;
-    for (let i = 1; i < points.length; i += 1) {
-      if (segmentConflictsOtherGroup(ctx, points[i - 1]!, points[i]!, group)) return fallback();
+  // 初始 dirty：端点随移动节点变化的边，以及缓存折线已侵入新障碍的边
+  let dirty = new Set<string>(affected.map((edge) => edge.id));
+  if (changedObstacles.length > 0) {
+    for (const edge of ordered) {
+      if (dirty.has(edge.id)) continue;
+      if (!pathRespectsObstacles(current.get(edge.id)!, edge, changedObstacles, ctx)) {
+        dirty.add(edge.id);
+      }
     }
   }
 
-  return {
-    feasible: true,
-    edges: ordered.map((edge) => ({
-      id: edge.id,
-      points: affectedPoints.get(edge.id) ?? cachedById.get(edge.id)!,
-    })),
-  };
+  let reroutedCount = 0;
+  for (let round = 0; round < MAX_CASCADE_ROUNDS; round += 1) {
+    // 1) 清空上一轮占用，登记所有非 dirty 边的占用与直穿顶点作为本轮严格搜索的约束
+    ctx.occupancy.clear();
+    ctx.looseH.clear();
+    ctx.looseV.clear();
+    ctx.occVByIx.clear();
+    const straightByGroup = new Map<number, GroupStraight>();
+    const groupStraight = (group: number): GroupStraight => {
+      let straight = straightByGroup.get(group);
+      if (!straight) {
+        straight = { h: new Set<number>(), v: new Set<number>() };
+        straightByGroup.set(group, straight);
+      }
+      return straight;
+    };
+    for (const edge of ordered) {
+      if (dirty.has(edge.id)) continue;
+      const points = current.get(edge.id);
+      if (!points) return fallback();
+      const group = groups.get(edge.id) ?? 0;
+      registerPathOccupancy(ctx, points, group, groupStraight(group));
+    }
+
+    // 2) 按 id 顺序处理 dirty 边：先尝试端点局部缝合（保留旧主干），
+    //    失败再做严格 A* 搜索并登记占用，顺序与全量路由一致
+    for (const edge of ordered) {
+      if (!dirty.has(edge.id)) continue;
+      const group = groups.get(edge.id) ?? 0;
+      const straight = groupStraight(group);
+      const start = resolveAnchor(byId.get(edge.source), edge.sourceHandle, true);
+      const end = resolveAnchor(byId.get(edge.target), edge.targetHandle, false);
+      const stitched = stitchPath(current.get(edge.id)!, start, end, grid);
+      if (stitched && hasLeadExtensions(stitched, grid) &&
+          pathRespectsObstacles(stitched, edge, ctx.obstacles, ctx) &&
+          !pathConflictsOtherGroup(ctx, stitched, group)) {
+        const simplified = simplifyPath(stitched, edge, ctx, group, grid);
+        current.set(edge.id, simplified);
+        registerPathOccupancy(ctx, simplified, group, straight);
+        continue;
+      }
+      const obstacles = edgeObstacles(ctx, edge.source, edge.target);
+      const strict = searchPath(ctx, start, end, obstacles, true, group, straight);
+      if (!strict) return fallback();
+      const rerouted = assemble(strict, ctx);
+      if (!hasLeadExtensions(rerouted, grid)) return fallback();
+      current.set(edge.id, rerouted);
+      registerOccupancy(ctx, strict, group);
+      recordStraightVertices(straight, rerouted, ctx);
+    }
+    reroutedCount += dirty.size;
+    if (reroutedCount > MAX_CASCADE_EDGES) return fallback();
+
+    // 3) 广播：找出侵入新障碍或与其它信号新占用共线重叠的连线，进入下一轮
+    const nextDirty = new Set<string>();
+    for (const edge of ordered) {
+      const points = current.get(edge.id)!;
+      if (!pathRespectsObstacles(points, edge, changedObstacles, ctx)) {
+        nextDirty.add(edge.id);
+        continue;
+      }
+      if (pathConflictsOtherGroup(ctx, points, groups.get(edge.id) ?? 0)) {
+        nextDirty.add(edge.id);
+      }
+    }
+    if (nextDirty.size === 0) {
+      return {
+        feasible: true,
+        edges: ordered.map((edge) => ({ id: edge.id, points: current.get(edge.id)! })),
+      };
+    }
+    if (nextDirty.size === dirty.size && [...nextDirty].every((id) => dirty.has(id))) return fallback();
+    dirty = nextDirty;
+  }
+  return fallback();
 }

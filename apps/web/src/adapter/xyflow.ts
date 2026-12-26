@@ -704,7 +704,8 @@ export function evaluateCanvasMove(
     return { feasible: false, nodes, routed: [] };
   }
   const snapshot = routingSnapshotOf(canvas);
-  const routed = snapshot
+  // 基线本身不可行时无法复用缓存折线，直接走提前退出的全量严格判定
+  const routed = snapshot && snapshot.result.feasible
     ? evaluateOrthogonalRoutingIncremental(nodes, canvas.edges, snapshot, { grid })
     : evaluateOrthogonalRouting(nodes, canvas.edges, {
         grid,
