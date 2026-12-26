@@ -122,6 +122,9 @@ export type FlowEdge = Edge<FlowEdgeData>;
 const RESIZE_MIN_WIDTH = 100;
 const RESIZE_MIN_HEIGHT = 80;
 
+/** 滚轮缩放下限：库默认 minZoom=0.5，放宽到其 1/3（1/6≈0.167）以进一步缩小模块 */
+const MIN_ZOOM = 0.5 / 3;
+
 export interface CanvasSelection {
   nodeIds: readonly string[];
   edgeIds: readonly string[];
@@ -1472,6 +1475,7 @@ export function createFlowBridge(
         deleteKeyCode: null,
         fitView: true,
         fitViewOptions: { padding: 0.12, maxZoom: 1 },
+        minZoom: MIN_ZOOM,
       }, GRID_BACKGROUND),
     );
   };

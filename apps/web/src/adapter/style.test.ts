@@ -518,6 +518,8 @@ describe('浅色网格线：由 viewport 变换驱动，线身穿过实际 flow 
     expect(brightness(color)).toBeGreaterThan(brightness('#dbe3f0'));
     expect(source).toMatch(/snapGrid:\s*\[GRID_SIZE,\s*GRID_SIZE\]/);
     expect(source).toMatch(/fitViewOptions: \{ padding: 0\.12, maxZoom: 1 \}/);
+    expect(source).toMatch(/const MIN_ZOOM = 0\.5 \/ 3;/);
+    expect(source).toMatch(/minZoom: MIN_ZOOM,/);
   });
 
   it('CSS：固定 CSS 点阵/网格已移除，底色/边框/圆角/overflow 保留', () => {
